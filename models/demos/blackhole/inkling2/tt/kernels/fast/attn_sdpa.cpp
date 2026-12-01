@@ -340,6 +340,10 @@ FORCE_INLINE uint32_t poll_rows(uint32_t g, uint32_t b, uint32_t l1) {
         if (n > b) {
             return n;
         }
+        // Brief backoff (~95 ns) so SDPA workers do not saturate the 8 front cores' L1 ports while K/V writes run.
+        const uint32_t t0 = get_timestamp_32b();
+        while (get_timestamp_32b() - t0 < 128u) {
+        }
     }
 }
 

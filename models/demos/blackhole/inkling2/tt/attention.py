@@ -76,7 +76,7 @@ import math
 import torch
 import ttnn
 
-from .common import CK_HIFI2, CK_HIFI4, DRAM, WeightCache, free
+from .common import CK_HIFI2, CK_HIFI4, CK_LOFI, DRAM, WeightCache, free
 from .precision import attn_tag, attn_weight, attn_weight_map
 
 NEG = -30000.0      # masked logit (exp(NEG - max) == 0 in fp32)
@@ -433,17 +433,18 @@ class Inkling2Attention:
             ttnn.fill_cache(r, self.zero_slot, s)
 
     def _ck(self, dtype):
-        return CK_HIFI2 if dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b) else CK_HIFI4
+        if dtype == ttnn.bfloat4_b:
+            return CK_LOFI
+        return CK_HIFI2 if dtype == ttnn.bfloat8_b else CK_HIFI4
 
     def _project(self, xq, xk, xv):
         """-> qg [.., 6144] (q | gate), kv_lin [.., 2048] (Wk xk | Wv xv), rs [.., 768], dyn [.., 64] (None on
         sliding layers)."""
         lin = lambda x, w, ck: ttnn.linear(x, w, dtype=ttnn.bfloat16, compute_kernel_config=ck,  # noqa: E731
                                            memory_config=DRAM)
-        ck_big = self._ck(self.policy["proj"])
         rs = lin(xq, self.w_rs, CK_HIFI4)
         if self.w_k is None:  # fused [q|gate|k|v]
-            y = lin(xq, self.w_big, ck_big)
+            y = lin(xq, self.w_big, self._ck(self.w_big.dtype))
             T = y.shape[-2]
             qg = ttnn.slice(y, [0, 0, 0, 0], [1, 1, T, 2 * self.qw])
             kv = ttnn.slice(y, [0, 0, 0, 2 * self.qw], [1, 1, T, 2 * self.qw + 2 * self.kvw])
@@ -451,9 +452,9 @@ class Inkling2Attention:
             return qg, kv, rs, None
         if self.fused:  # split by the weight precision map: xq is xk is xv
             xk = xv = xq
-        qg = lin(xq, self.w_big, ck_big)
-        k = lin(xk, self.w_k, ck_big)
-        v = lin(xv, self.w_v, ck_big)
+        qg = lin(xq, self.w_big, self._ck(self.w_big.dtype))
+        k = lin(xk, self.w_k, self._ck(self.w_k.dtype))
+        v = lin(xv, self.w_v, self._ck(self.w_v.dtype))
         kv = ttnn.concat([k, v], dim=-1)
         free(k, v)
         dyn = None
@@ -634,17 +635,16 @@ class Inkling2Attention:
         full layers, else None), and the tensors to free after the attention."""
         lin = lambda x, w, ck: ttnn.linear(x, w, dtype=ttnn.bfloat16, compute_kernel_config=ck,  # noqa: E731
                                            memory_config=DRAM)
-        ck_big = self._ck(self.policy["proj"])
         rs = lin(xq, self.w_rs, CK_HIFI4)
         if self.w_k is None:  # fused [q | gate | k | v]
-            y = lin(xq, self.w_big, ck_big)
+            y = lin(xq, self.w_big, self._ck(self.w_big.dtype))
             c0 = 2 * self.qw // 32
             return y, (y, c0), (y, c0 + self.kvw // 32), rs, None, None, (y, rs)
         if self.fused:  # split by the weight precision map: xq is xk is xv
             xk = xv = xq
-        qg = lin(xq, self.w_big, ck_big)
-        k = lin(xk, self.w_k, ck_big)
-        v = lin(xv, self.w_v, ck_big)
+        qg = lin(xq, self.w_big, self._ck(self.w_big.dtype))
+        k = lin(xk, self.w_k, self._ck(self.w_k.dtype))
+        v = lin(xv, self.w_v, self._ck(self.w_v.dtype))
         kd = vd = None
         if self.full:
             kd = lin(xk, self.w_kd, CK_HIFI4)
@@ -675,15 +675,18 @@ class Inkling2Attention:
                    nblocks=self.max_seq_len // BLOCK if self.full else 0, slotted=slotted, pt=pt)
         fl.conv_update(k_lin, v_lin, ring, self.state[slot], pos, slotted=slotted)  # after the K / V front's reads
         free(kd, vd)
+        need_shift = (start_pos % 32) != 0
         if self.full:
-            attn = fl(qg, rs, kc, vc, self.bias_tbl, pos, sliding=False, zero_block=self.nblocks, pt=pt)
+            attn = fl(qg, rs, kc, vc, self.bias_tbl, pos, sliding=False, zero_block=self.nblocks, pt=pt,
+                      need_shift=need_shift)
         else:
             kn, vn = kv
-            attn = fl(qg, rs, kc, vc, self.bias_tbl, pos, sliding=True, kn=kn, vn=vn, slotted=slotted)
+            attn = fl(qg, rs, kc, vc, self.bias_tbl, pos, sliding=True, kn=kn, vn=vn, slotted=slotted,
+                      need_shift=need_shift)
             fl.ring_write(kn, vn, kc, vc, pos, slotted=slotted)
             free(kn, vn)
         free(*owned)
-        y = ttnn.linear(attn, self.w_o, dtype=ttnn.bfloat16, compute_kernel_config=self._ck(self.policy["o"]),
+        y = ttnn.linear(attn, self.w_o, dtype=ttnn.bfloat16, compute_kernel_config=self._ck(self.w_o.dtype),
                         memory_config=DRAM)
         ttnn.deallocate(attn)
         return y

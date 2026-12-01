@@ -89,7 +89,7 @@ MAX_SEQS = 16  # batched serving: sequence slots (MoE rows / LM head ids per dec
 class LayerGlue:
     """Per-layer glue weights and state of one decoder layer (all passes)."""
 
-    def __init__(self, device, cfg: Inkling2Config, src, layer: int):
+    def __init__(self, device, cfg: Inkling2Config, src, layer: int, alloc_state: bool = True):
         p = f"model.llm.layers.{layer}"
         t = src.tensor
         self.layer = layer
@@ -105,8 +105,10 @@ class LayerGlue:
             self.in_norm = RMSNorm(device, t(f"{p}.attn_norm.weight"), cfg.eps)
         self.post_attn_norm = RMSNorm(device, t(f"{p}.mlp_norm.weight"), cfg.eps)
         passes = cfg.passes(layer)
-        self.attn_conv = ShortConv(device, t(f"{p}.attn_sconv.weight"), passes, cfg.conv_kernel)
-        self.mlp_conv = ShortConv(device, t(f"{p}.mlp_sconv.weight"), passes, cfg.conv_kernel)
+        self.attn_conv = ShortConv(device, t(f"{p}.attn_sconv.weight"), passes, cfg.conv_kernel,
+                                   alloc_state=alloc_state)
+        self.mlp_conv = ShortConv(device, t(f"{p}.mlp_sconv.weight"), passes, cfg.conv_kernel,
+                                  alloc_state=alloc_state)
         self.gates = {}
         if self.loop:
             for kind, ck in GATE_NAMES:
@@ -255,10 +257,11 @@ class Inkling2Model:
 
             self.bt = BatchTables(mesh_device, cfg, max_seq_len)
         self.slot_listeners = []
+        use_fast_glue = os.environ.get("INK_GLUE", "fast") != "ttnn"
         self.glue, self.attn, self.moe = [], [], []
         for layer in range(cfg.n_layers):
             log(f"loading layer {layer}")
-            self.glue.append(LayerGlue(mesh_device, cfg, source, layer))
+            self.glue.append(LayerGlue(mesh_device, cfg, source, layer, alloc_state=not use_fast_glue))
             self.attn.append(self._attention(layer))
             self.moe.append(self._moe(layer))
         self.app_hook = None  # tests: app_hook(app_idx, layer, pass_idx, h_out_dev) after every application (prefill)
@@ -271,12 +274,13 @@ class Inkling2Model:
                     for j in range(cfg.n_loop_layers) for _, ck in GATE_NAMES]
             return torch.cat(cols, 1).reshape(1, 1, H, -1)
 
-        self.msg_wdm = self.cache.get("msg_gate_down_m", msg_wdm, ttnn.bfloat16)
+        self._msg_wdm_fn = msg_wdm
+        self.msg_wdm = None if use_fast_glue else self.cache.get("msg_gate_down_m", msg_wdm, ttnn.bfloat16)
         self._emb = ttnn.to_device(self.decode_inputs_host(0), mesh_device, memory_config=DRAM)  # trace input
         self._traces = {}  # bucket -> (trace id, device logits)
         self._reset_tid = None  # capture_reset_trace()
         self.fast_glue = self.rows_glue = None  # fused glue (INK_GLUE=ttnn: the ttnn glue path for everything)
-        if os.environ.get("INK_GLUE", "fast") != "ttnn":
+        if use_fast_glue:
             from .fast.glue import FastGlue
             from .fast.glue_rows import RowsGlue
 
@@ -513,6 +517,8 @@ class Inkling2Model:
         run(loop, 0, None, pre_h)
         for p in range(1, cfg.loop_passes):
             # passes 2.. restart from the pre-loop hidden / block states, with messages from the previous pass
+            if self.msg_wdm is None:
+                self.msg_wdm = self.cache.get("msg_gate_down_m", self._msg_wdm_fn, ttnn.bfloat16)
             msgs = Messages(self.msg, S, pre_S.n, h, self.msg_wdm)
             ttnn.deallocate(h)
             S.free_from(pre_S.n)
@@ -580,6 +586,56 @@ class Inkling2Model:
         the final hidden [1, 1, Tp, H]; batched speculation: the drafter's context; it runs before the next at())."""
         n = torch.as_tensor(token_ids).numel()
         return self._prefill(token_ids, start_pos, chunk, [n - 1], slot, page_row, at, tap, on_chunk)[0]
+
+    def prefill_packed(self, items, Tp: int) -> list[torch.Tensor]:
+        """Packed short-prompt prefill of G >= 2 single-chunk items (each <= Tp tokens, G * Tp in warmup_shapes):
+        items = [(token_ids, start_pos, slot, page_row, tap, on_chunk), ...] -> list of FP32 last-token logits."""
+        if not self.batched or self.rows_glue is None:
+            raise RuntimeError("prefill_packed requires batched mode with RowsGlue")
+        G = len(items)
+        rg = self.rows_glue
+        meta = []
+        xs = []
+        for ids, start, slot, page_row, tap, on_chunk in items:
+            ids_t = torch.as_tensor(ids, dtype=torch.int64).reshape(-1)
+            n = int(ids_t.numel())
+            if not 1 <= n <= Tp:
+                raise ValueError(f"prefill_packed: item length {n} outside 1..{Tp}")
+            xs.append(self.chunk_input(ids_t, Tp))
+            meta.append((int(start), n, int(slot), page_row, tap, on_chunk))
+
+        def select_slot(g):
+            st, valid, sl, pr, _, _ = meta[g]
+            self._prefill_target(sl, pr)
+            rg.set_pos(st, valid, sl)
+
+        def attend(g, layer, p, xq, xk, xv):
+            st, valid, _, _, _, _ = meta[g]
+            return self.attn[layer].prefill(xq, xk, xv, st, valid, p)
+
+        def moe_packed(layer, Z):
+            return self.moe[layer](Z, decode=False)
+
+        has_tap = any(m[4] is not None for m in meta) or self.app_hook is not None
+
+        def hook(g, app, layer, p, h):
+            tp_fn = meta[g][4] or self.app_hook
+            if tp_fn is not None:
+                tp_fn(app, layer, p, h)
+
+        pf = self.fast_glue.prefetch if self.fast_glue is not None else None
+        with pf.released() if pf is not None else contextlib.nullcontext():
+            fins = rg.forward_packed(xs, select_slot, attend, moe_packed, hook=hook if has_tap else None)
+        for x in xs:
+            ttnn.deallocate(x)
+        out_logits = []
+        for g, fin in enumerate(fins):
+            st, valid, sl, _, _, on_chunk = meta[g]
+            if on_chunk is not None:
+                on_chunk(st, valid, fin)
+            out_logits.append(self.rows_logits(fin, [valid - 1])[0])
+            ttnn.deallocate(fin)
+        return out_logits
 
     def prefill_logits(self, token_ids, positions, start_pos: int = 0, chunk: int | None = None, *, slot: int = 0,
                        page_row=None) -> torch.Tensor:
@@ -722,6 +778,19 @@ class Inkling2Model:
             if start > 0:
                 self.reset()
                 self.prefill(torch.ones(Tp, dtype=torch.int64), start, chunk=chunk, **kw)
+        if self.batched and self.rows_glue is not None:
+            # Compile concat / slice shapes used by prefill_packed before decode traces are captured.
+            H = self.cfg.hidden
+            warmed = set(self.warmup_shapes(chunk))
+            for Tp in (32, 64, 96, 128, 160, 192, 224, 256):
+                for G in range(2, min(self.max_num_seqs, chunk // Tp) + 1):
+                    if G * Tp in warmed:
+                        zs = [ttnn.empty([1, 1, Tp, H], dtype=BF16, layout=ttnn.TILE_LAYOUT, device=self.device,
+                                         memory_config=DRAM) for _ in range(G)]
+                        Z = ttnn.concat(zs, dim=2, memory_config=DRAM)
+                        s0 = ttnn.slice(Z, [0, 0, 0, 0], [1, 1, Tp, H], memory_config=DRAM)
+                        s1 = ttnn.slice(Z, [0, 0, Tp, 0], [1, 1, 2 * Tp, H], memory_config=DRAM)
+                        free(s0, s1, Z, *zs)
         self.reset()
 
     # ------------------------------------------------------------------ decode

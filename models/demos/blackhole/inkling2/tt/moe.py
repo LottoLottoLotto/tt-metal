@@ -336,7 +336,7 @@ class Inkling2MoE:
         x_tiles = 8 * rt // TILE + 2  # x tiles covering one router core's k slice (upper bound)
         slots = self.slots(R)
         rp = R + R % 2
-        rtk = R > 8  # router-side top-k (moe_decode.cpp RTK): a router core finishes one row, workers get records
+        rtk = R >= 5  # router-side top-k (moe_decode.cpp RTK): faster for R >= 5 (B=6..16), keeps R <= 4 fast for spec verify
         rg = 1 if rtk else ((R + 1) // 2 if G == 2 else R)  # rows finished per router core (gather regions)
         rows_area = R * 128 if rtk else R * 2 * self.E * 4  # cb_rows: records [R][128 B] | rows [R][sel | scores]
         wr = 4 if R <= 4 else (8 if R <= 8 else 16)  # row weights per slot entry (the SwiGLU's 4-row SFPU groups)

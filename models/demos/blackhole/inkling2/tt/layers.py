@@ -391,19 +391,29 @@ class ShortConv:
     in place (trace-safe copies).  Prefill reads row 0 of the states as the chunk's left context and writes back the
     chunk's last three valid rows (gathered by a device row index)."""
 
-    def __init__(self, device, w: torch.Tensor, passes: int, kernel: int = 4):
+    def __init__(self, device, w: torch.Tensor, passes: int, kernel: int = 4, alloc_state: bool = True):
         H = w.shape[0]
         w = w.float().reshape(H, kernel)
-        self.H, self.K = H, kernel
+        self.device, self.H, self.K, self._passes = device, H, kernel, passes
         scale = 1.0 / math.sqrt(kernel + 1)
         taps = [w[:, j] * scale for j in range(kernel)]
         taps[-1] = (w[:, -1] + 1.0) * scale
         self.taps = [to_dev(t.reshape(1, 1, 1, H), device, F32) for t in taps]  # prefill: broadcast over rows
         self.taps32 = [to_dev(t.reshape(1, 1, 1, H).expand(1, 1, 32, H), device, F32) for t in taps]  # decode
-        self.s = [[to_dev(torch.zeros(1, 1, 32, H), device, F32) for _ in range(kernel - 1)] for _ in range(passes)]
+        self._s = ([[to_dev(torch.zeros(1, 1, 32, H), device, F32) for _ in range(kernel - 1)] for _ in range(passes)]
+                   if alloc_state else None)
+
+    @property
+    def s(self):
+        if self._s is None:
+            self._s = [[to_dev(torch.zeros(1, 1, 32, self.H), self.device, F32) for _ in range(self.K - 1)]
+                       for _ in range(self._passes)]
+        return self._s
 
     def reset(self):
-        for st in self.s:
+        if self._s is None:
+            return
+        for st in self._s:
             for t in st:
                 ttnn.mul(t, 0.0, output_tensor=t)
 

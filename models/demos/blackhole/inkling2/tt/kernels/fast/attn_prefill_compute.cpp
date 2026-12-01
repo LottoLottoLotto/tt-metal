@@ -266,43 +266,44 @@ void finalize_qr() {
 }
 
 // cb_fin = cb_out * sigmoid(gate) as ttnn.mul(gate, out, input_tensor_a_activations=[SIGMOID]) on BF16 tensors:
-// sigmoid with the 16-bit-DEST numerics rounded to BF16 (-> cb_x), then the FP32 product rounded to BF16 (RNE)
+// pa::sigmoid16 already rounds sigmoid(gate) to exact BF16 (RNE) in FP32 DEST, so we multiply directly in DEST
+// without an L1 cb_x round-trip and batch 2 tiles per half-DEST (regs 0..1 = gate, 2..3 = out).
 void gate_out() {
     cb_wait_front(cb_out, q_chunk_tiles);
     cb_wait_front(cb_g, q_chunk_tiles);
     cb_reserve_back(cb_fin, q_chunk_tiles);
-    for (uint32_t i = 0; i < q_chunk_tiles; ++i) {
+    pack_reconfig_data_format(cb_fin);
+    for (uint32_t i = 0; i < q_chunk_tiles; i += 2) {
+        const uint32_t n = (i + 2 <= q_chunk_tiles) ? 2 : 1;
         tile_regs_acquire();
         reconfig_data_format_srca(cb_g);
         copy_tile_to_dst_init_short(cb_g);
-        copy_tile(cb_g, i, 0);
+        for (uint32_t j = 0; j < n; ++j) {
+            copy_tile(cb_g, i + j, j);
+        }
         sigmoid_tile_init();
-        pa::sigmoid16(0);
-        tile_regs_commit();
-        cb_reserve_back(cb_x, 1);
-        pack_reconfig_data_format(cb_x);
-        tile_regs_wait();
-        pack_tile(0, cb_x);
-        tile_regs_release();
-        cb_push_back(cb_x, 1);
-        cb_wait_front(cb_x, 1);
-        tile_regs_acquire();
-        reconfig_data_format_srca(cb_x);
-        copy_tile_to_dst_init_short(cb_x);
-        copy_tile(cb_x, 0, 0);
+        for (uint32_t j = 0; j < n; ++j) {
+            pa::sigmoid16(j);
+        }
         reconfig_data_format_srca(cb_out);
         copy_tile_to_dst_init_short(cb_out);
-        copy_tile(cb_out, i, 1);
+        for (uint32_t j = 0; j < n; ++j) {
+            copy_tile(cb_out, i + j, 2 + j);
+        }
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        for (uint32_t j = 0; j < n; ++j) {
+            mul_binary_tile(j, 2 + j, j);
+        }
         pa::rne16_init();
-        pa::rne16(0);
+        for (uint32_t j = 0; j < n; ++j) {
+            pa::rne16(j);
+        }
         tile_regs_commit();
-        pack_reconfig_data_format(cb_fin);
         tile_regs_wait();
-        pack_tile(0, cb_fin);
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile(j, cb_fin);
+        }
         tile_regs_release();
-        cb_pop_front(cb_x, 1);
     }
     cb_push_back(cb_fin, q_chunk_tiles);
     cb_pop_front(cb_out, q_chunk_tiles);
@@ -378,21 +379,38 @@ void add_bias(uint32_t ch, uint32_t nvt, uint32_t p0, uint32_t w0, int32_t tmin)
     pack_reconfig_data_format(cb_qk);
     add_tiles_init(cb_qk, cb_bias);
     cb_wait_front(cb_qk, qk_chunk_tiles);
+    uint32_t pend_i[4], pend_b[4];
+    uint32_t n_pend = 0;
+    auto flush_bias = [&]() {
+        if (n_pend == 0) {
+            return;
+        }
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < n_pend; ++k) {
+            add_tiles(cb_qk, cb_bias, pend_i[k], pend_b[k], k);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < n_pend; ++k) {
+            pack_tile<true>(k, cb_qk, pend_i[k]);
+        }
+        tile_regs_release();
+        n_pend = 0;
+    };
     for (uint32_t r = 0; r < Sq; ++r) {
         for (uint32_t c = 0; c < Sk; ++c) {
             const uint32_t b = bias_index(r, ch * Sk + c, nvt, p0, w0, tmin);
             if (b == kNone) {
                 continue;
             }
-            const uint32_t i = r * Sk + c;
-            tile_regs_acquire();
-            add_tiles(cb_qk, cb_bias, i, b, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile<true>(0, cb_qk, i);
-            tile_regs_release();
+            pend_i[n_pend] = r * Sk + c;
+            pend_b[n_pend] = b;
+            if (++n_pend == 4) {
+                flush_bias();
+            }
         }
     }
+    flush_bias();
     cb_pop_front(cb_qk, qk_chunk_tiles);
     cb_reserve_back(cb_qk, qk_chunk_tiles);
     cb_push_back(cb_qk, qk_chunk_tiles);

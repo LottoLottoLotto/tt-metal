@@ -701,15 +701,22 @@ class SpecDecoder:
         a, pnew = g[k], pos + n
         self._observe(k, R)
         self._account(R, n)
-        R2 = self.next_R = self.pick()
-        # commit the n rows (ttnn glue), next block with the R2 - 1 drafts of the next verify
-        t.write_commit(n)
-        dr.inp.write_pairs(pre[k] + dr.inp.host_anchor(self._block_input(a), a))
-        c3 = time.perf_counter()
-        self._run(self._after_key(R, R2 - 1), lambda: self._commit_draft(R, R2 - 1))
         self.anchor, self.pos = a, pnew
         self.active = self.fits(pnew) and not self.handoff
-        self.drafts = self._queue_next(R2 - 1)
+        if self.active:
+            R2 = self.next_R = self.pick()
+            # commit the n rows (ttnn glue), next block with the R2 - 1 drafts of the next verify
+            t.write_commit(n)
+            dr.inp.write_pairs(pre[k] + dr.inp.host_anchor(self._block_input(a), a))
+            c3 = time.perf_counter()
+            self._run(self._after_key(R, R2 - 1), lambda: self._commit_draft(R, R2 - 1))
+            self.drafts = self._queue_next(R2 - 1)
+        else:
+            c3 = time.perf_counter()
+            if self.m.rows_glue is None:
+                t.write_commit(n)
+                self.ops[R].commit()
+            self.drafts = []
         c4 = time.perf_counter()
         st = self.stats
         st["cycles"] += 1
@@ -968,6 +975,31 @@ class BatchSpec:
         self.seqs[slot].reset()
         return self.m.prefill(token_ids, start, slot=slot, page_row=page_row, at=at, tap=tap, on_chunk=on_chunk)
 
+    def prefill_packed(self, items, Tp: int) -> list[torch.Tensor]:
+        """Packed short-prompt prefill of G >= 2 sequences + each sequence's drafter context.
+        items = [(token_ids, start, slot, page_row), ...] -> list of last-token logits."""
+        packed = []
+        for token_ids, start, slot, page_row in items:
+            self.seqs[slot].reset()
+            feats = {}
+
+            def make_cbs(f=feats, sl=slot, pr=page_row):
+                def tap(app, layer, p, h):
+                    if app in FEATURE_APPS:
+                        f[app] = ttnn.clone(h)
+
+                def on_chunk(pos, n, out):
+                    fl = [f.pop(a) for a in FEATURE_APPS]
+                    if pos % 64 == 0:
+                        self.dr.context_fill(fl + [out], pos, slot=sl, page_row=pr)
+                    free(*fl)
+
+                return tap, on_chunk
+
+            tap_fn, oc_fn = make_cbs()
+            packed.append((token_ids, start, slot, page_row, tap_fn, oc_fn))
+        return self.m.prefill_packed(packed, Tp)
+
     def _capacity(self, r: BatchRow) -> int:
         """Positions < this have KV blocks in the row's page row: vLLM allocated the blocks of the scheduled token
         and `lookahead` more (clamped to max_seq_len); later columns hold stale block ids (vLLM never clears a block
@@ -1038,6 +1070,53 @@ class BatchSpec:
         self._t_last = None
 
     # ------------------------------------------------------------------ steps
+    def can_async_plain(self, rows) -> bool:
+        """True when BatchSpec will run a single plain device step with no queued tokens (safe for async overlap)."""
+        if any(self.seqs[r.slot].queue for r in rows):
+            return False
+        all_ok = all(self._eligible(r) for r in rows)
+        mode = self._mode(len(rows)) if all_ok else "plain"
+        return mode == "plain"
+
+    def decode_submit(self, rows, self_feed: bool = False):
+        """Async plain batched step (when can_async_plain(rows) holds): returns (ev, finalize, R, kind)."""
+        B = len(rows)
+        st = self.stats
+        st["steps"] += 1
+        st["device_steps"] += 1
+        st["rows"] += B
+        all_ok = all(self._eligible(r) for r in rows)
+        if not all_ok:
+            st["plain_fallback"] += 1
+        for r in rows:
+            seq = self.seqs[r.slot]
+            seq.drafts = []
+            if not self_feed:
+                seq.front, seq.anchor = int(r.pos), int(r.token)
+
+        def ctx(Rb):
+            src = list(range(B)) + [0] * (Rb - B)
+            self.dr.ctx_rows_inp[Rb].write([rows[i].slot for i in src], [rows[i].pos for i in src],
+                                           [rows[i].pages for i in src])
+            self._run(("ctx", Rb), lambda: self._ctx(Rb))
+
+        ev, fin, R, kind = self.dec.step_submit(rows, after=ctx, self_feed=self_feed)
+
+        def finalize() -> list[int]:
+            toks = fin()
+            for r, tok in zip(rows, toks):
+                seq = self.seqs[r.slot]
+                seq.front = int(r.pos) + 1
+                seq.anchor = tok
+            st["emitted"] += B
+            self._account(B, "plain", B)
+            if st["steps"] % self.LOG_EVERY == 0:
+                self.log(f"batched spec: {st}, tok/s per (sequences, mode) "
+                         f"{({f'{b}:{md}': round(v, 1) for (b, md), v in sorted(self.rate.items())})}")
+            return toks
+
+        return ev, finalize, R, kind
+
     def decode(self, rows) -> list[int]:
         """vLLM's decode step: rows = one BatchRow per running sequence (slot, its input token / position as vLLM
         sees them, page row, sampling) -> the next token of each (from the sequence's queue or a device step)."""
@@ -1088,9 +1167,11 @@ class BatchSpec:
             cap[r.slot] = self._capacity(r)
             toks = [seq.anchor] + seq.drafts
             room = cap[r.slot] - 1 - seq.front  # rows must stay below the covered positions
-            if len(toks) - 1 > room or self.dec.buckets[-1] - len(rows) - (len(part) - len(groups) - 1) < len(toks):
-                st["cut"] += len(toks) > 1
-                toks = toks[:1]
+            max_toks = min(len(toks), max(1, room + 1),
+                           self.dec.buckets[-1] - len(rows) - (len(part) - len(groups) - 1))
+            if max_toks < len(toks):
+                st["cut"] += 1
+                toks = toks[:max_toks]
             groups.append((r, len(rows), len(toks)))
             for j, t in enumerate(toks):
                 rows.append(BatchRow(r.slot, t, seq.front + j, r.pages, r.sampling, owner=r.owner,
@@ -1137,6 +1218,21 @@ class BatchSpec:
                 elif room < 1:
                     st["cap_limited"] += 1  # the page row does not cover the next block (no vLLM lookahead?)
         t2 = time.perf_counter()
+        draft_budget = self.dec.buckets[-1] - len(part)
+        if draft_budget <= 0:
+            drafting = []
+        elif sum(m for _, _, m in drafting) > draft_budget:
+            ms = [m for _, _, m in drafting]
+            excess = sum(ms) - draft_budget
+            while excess > 0:
+                hi = max(ms)
+                for idx in range(len(ms) - 1, -1, -1):
+                    if ms[idx] == hi and excess > 0:
+                        ms[idx] -= 1
+                        excess -= 1
+            drafting = [(r, sel, m) for (r, sel, _), m in zip(drafting, ms) if m > 0]
+        if 1 < len(drafting) <= self.MAX_USERS:
+            drafting = self.dr.users_inp.align_users(drafting)
         for i in range(0, len(drafting), self.MAX_USERS):
             self._draft_pass(drafting[i:i + self.MAX_USERS])
         st["verify_s"] += t1 - t0
@@ -1181,7 +1277,10 @@ class BatchSpec:
     def _block_input(self, a: int) -> torch.Tensor:
         """Drafter block input [8, H] BF16 (SpecDecoder._block_input)."""
         m = self.m
-        x0 = self.dr.mask_embed.expand(DBLOCK, m.cfg.hidden).clone()
+        base = getattr(self, "_block_base", None)
+        if base is None:
+            base = self._block_base = self.dr.mask_embed.expand(DBLOCK, m.cfg.hidden).contiguous()
+        x0 = base.clone()
         e = m.embed.table[a].float()
         x0[0] = (e * torch.rsqrt(e.pow(2).mean() + m.cfg.eps) * self.dr.embed_norm_w).to(torch.bfloat16)
         return x0

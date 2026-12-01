@@ -79,6 +79,22 @@ inline void rows_affine(const uint x, const uint, const uint) {
     }
 }
 
+template <uint32_t C>
+inline void rows_clamp(const uint x, const uint, const uint) {
+    const sfpi::vFloat hi = __builtin_bit_cast(float, C);
+    const sfpi::vFloat lo = -hi;
+#pragma GCC unroll 8
+    for (int d = 0; d < kRowsIt; d++) {
+        sfpi::vFloat v = sfpi::dst_reg[x * kRowsTile];
+        v_if(v > hi) { v = hi; }
+        v_endif;
+        v_if(v < lo) { v = lo; }
+        v_endif;
+        sfpi::dst_reg[x * kRowsTile] = v;
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif
 
@@ -99,6 +115,10 @@ ALWI void rne(uint32_t x) { ROWS_BIN(rows_rne, x, x, x); }
 template <uint32_t A, uint32_t B>
 ALWI void affine(uint32_t x) {
     MATH((_llk_math_eltwise_binary_sfpu_params_(::ckernel::sfpu::rows_affine<A, B>, x, x, x, VectorMode::RC)));
+}
+template <uint32_t C>
+ALWI void clamp(uint32_t x) {
+    MATH((_llk_math_eltwise_binary_sfpu_params_(::ckernel::sfpu::rows_clamp<C>, x, x, x, VectorMode::RC)));
 }
 
 ALWI void exp(uint32_t x) {

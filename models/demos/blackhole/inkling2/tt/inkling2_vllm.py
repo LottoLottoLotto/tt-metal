@@ -118,13 +118,38 @@ def _embed_mode(mesh_device, table_bytes: int, later_bytes: int = 0) -> str:
     return "device" if _free_dram(mesh_device) - table_bytes - later_bytes >= EMBED_RESERVE_GIB * 2 ** 30 else "host"
 
 
+class _AsyncDecodeHandle:
+    """Deferred host readback handle returned by decode_forward(..., read_from_device=False)."""
+
+    def __init__(self, events, finalize, P: int, B: int, slots, positions, greedy: bool, owner_list: list):
+        self.events = events
+        self._finalize = finalize
+        self.P = P
+        self.B = B
+        self.slots = slots
+        self.positions = positions
+        self.greedy = greedy
+        self._owner_list = owner_list
+        self.result = None
+
+    def finish(self) -> torch.Tensor:
+        if self.result is None:
+            toks = self._finalize()
+            out = torch.zeros(self.P, dtype=torch.int32)
+            out[:self.B] = torch.as_tensor(toks, dtype=torch.int32)
+            self.result = out
+            if self in self._owner_list:
+                self._owner_list.remove(self)
+        return self.result
+
+
 class Inkling2ForCausalLM:
     """vLLM-compatible wrapper for Inkling2LoopForConditionalGeneration (text) on one Blackhole P150."""
 
     model_capabilities = {
         # exact prefix resume (NOTES-prefix.md): vllm_tt_plugin.prefix_resume with the runtime's device snapshots
         "supports_prefix_caching": True,
-        "supports_async_decode": False,
+        "supports_async_decode": True,
         # greedy unpenalized steps: device argmax; eligible sampled / penalized steps: exact device sampler
         "supports_sample_on_device": True,
         "supports_greedy_only_sample_on_device": True,
@@ -150,6 +175,9 @@ class Inkling2ForCausalLM:
         self.batch = None
         self.bspec = None
         self.prefix = None  # prefix_cache.PrefixCache (exact prefix resume; None: off)
+        self._pending_async: list[_AsyncDecodeHandle] = []
+        self._slot_last_tok: list[int | None] = [None] * max_num_seqs
+        self._last_tok: int | None = None
         if max_num_seqs > 1:
             from .fast.batch_decode import BatchDecoder
 
@@ -383,6 +411,7 @@ class Inkling2ForCausalLM:
             start_pos = [0] * Bp
         model, V, pc = self.model, self.model.cfg.unpadded_vocab, self.prefix
         out = torch.full((Bp, 1, self.vocab_size), float("-inf"), dtype=torch.float32)
+        rows_meta = []
         for i in range(Bp):
             s = self.phys[int(empty_slots[i])]
             start, end = int(start_pos[i]), int(prompt_lens[i])
@@ -402,11 +431,39 @@ class Inkling2ForCausalLM:
             self.slot_pos[s] = None  # until the chunk is in
             final = bool(final_rows[i]) if final_rows is not None else True
             at = self._prefix_at(row_tokens, end, final, start if resumed else -1, s, page_table[i], rid)
+            rows_meta.append((i, s, start, end, self._page_row(page_table[i]), at))
+
+        # Pack fresh short prompts that share the exact same serial Tp (-(-end // 32) * 32 <= 256) so MoE weight
+        # reads are shared while every prompt's padded shape stays identical to serial prefill.
+        warmed = set(model.warmup_shapes())
+        done = set()
+        for Tp in (32, 64, 96, 128, 160, 192, 224, 256):
+            cand = [m for m in rows_meta
+                    if m[0] not in done and m[2] == 0 and -(-m[3] // 32) * 32 == Tp and m[5] is None]
+            while len(cand) >= 2:
+                max_g = min(len(cand), model.prefill_chunk // Tp)
+                G = next((g for g in range(max_g, 1, -1) if g * Tp in warmed), 0)
+                if G < 2:
+                    break
+                grp, cand = cand[:G], cand[G:]
+                if self.bspec is not None:
+                    lgs = self.bspec.prefill_packed([(tokens[i, st:en], st, s, pr) for i, s, st, en, pr, _ in grp], Tp)
+                else:
+                    lgs = model.prefill_packed([(tokens[i, st:en], st, s, pr, None, None)
+                                                for i, s, st, en, pr, _ in grp], Tp)
+                for (i, s, _, en, _, _), lg in zip(grp, lgs):
+                    self.slot_pos[s] = en
+                    self.batch.invalidate(s)
+                    out[i, 0, :V] = lg
+                    done.add(i)
+
+        for i, s, start, end, pr, at in rows_meta:
+            if i in done:
+                continue
             if self.bspec is not None:  # + the drafter's context of the chunk's rows
-                logits = self.bspec.prefill(tokens[i, start:end], start, s, self._page_row(page_table[i]), at=at)
+                logits = self.bspec.prefill(tokens[i, start:end], start, s, pr, at=at)
             else:
-                logits = model.prefill(tokens[i, start:end], start, slot=s, page_row=self._page_row(page_table[i]),
-                                       at=at)
+                logits = model.prefill(tokens[i, start:end], start, slot=s, page_row=pr, at=at)
             self.slot_pos[s] = end
             self.batch.invalidate(s)
             out[i, 0, :V] = logits
@@ -423,6 +480,7 @@ class Inkling2ForCausalLM:
         rows (_prefill_batched)."""
         if sampling_params is not None:
             raise ValueError("Inkling-2-Mini samples prefill logits on the host (sample_on_device_mode decode_only)")
+        self._drain_async()
         if self.batch is not None:
             return self._prefill_batched(tokens, page_table, prompt_lens, start_pos, empty_slots,
                                          prefill_request_ids, prefill_final_rows)
@@ -555,16 +613,44 @@ class Inkling2ForCausalLM:
         self._spec_queue = [(pos + 1 + i, em[i], em[i + 1]) for i in range(len(em) - 1)]
         return em[0]
 
+    def _drain_async(self):
+        if not self._pending_async:
+            return
+        import ttnn
+
+        for h in list(self._pending_async):
+            for ev in h.events:
+                ttnn.event_synchronize(ev)
+            h.finish()
+
+    def read_decode_output(self, tt_out, async_read=False):
+        if isinstance(tt_out, _AsyncDecodeHandle):
+            if not async_read:
+                import ttnn
+
+                for ev in tt_out.events:
+                    ttnn.event_synchronize(ev)
+                return tt_out.finish()
+            return tt_out, tt_out.events
+        return (tt_out, []) if async_read else tt_out
+
+    def process_decode_output_host(self, tt_out, is_tokens=True):
+        if isinstance(tt_out, _AsyncDecodeHandle):
+            return tt_out.finish()
+        return tt_out
+
     def _decode_batched(self, tokens, start_pos, page_table, enable_trace, sampling_params, exact_sampling,
-                        slot_remap):
+                        slot_remap, read_from_device=True):
         """One BatchDecoder step of the B real rows (front-packed; pad rows start_pos -1) -> token ids int32 [P]
-        (all-greedy `sampling_params` or `exact_sampling` rows) or logits [P, 1, vocab] (host sampling)."""
+        (all-greedy `sampling_params` or `exact_sampling` rows) or logits [P, 1, vocab] (host sampling), or an
+        _AsyncDecodeHandle when read_from_device=False on an eligible plain batched decode step."""
         from .fast.batch_decode import BatchRow
 
         tokens = torch.as_tensor(tokens).reshape(-1)
         start_pos = torch.as_tensor(start_pos).reshape(-1)
         P, S = int(tokens.numel()), self.max_num_seqs
         if slot_remap is not None:  # logical slot i takes the state of logical slot remap[i]; no device copy
+            self._drain_async()
             remap = [int(r) for r in torch.as_tensor(slot_remap).reshape(-1)]
             if sorted(remap) != list(range(S)):
                 raise ValueError(f"Inkling-2-Mini: slot_remap {remap} is not a permutation of 0..{S - 1}")
@@ -582,9 +668,22 @@ class Inkling2ForCausalLM:
                 float(t) != 0.0 for t in list(sampling_params.temperature)[:B]):
             raise ValueError("Inkling-2-Mini: device sampling without exact_sampling rows is greedy only")
         pages = torch.as_tensor(page_table)[:B].clone()  # private copy: the rows are kept as the decoder's mirror
+        on_device = exact_sampling is not None or sampling_params is not None
+        # Under vLLM async scheduling (steady_decode_fast_path), step N+1 may arrive before vLLM applies step N's
+        # output tokens to its host input_batch, so start_pos[b] == slot_pos[s] - 1 and tokens[b] is stale.
+        # Always drain pending step N BEFORE writing single-buffered BatchTables (`self.bt`) for step N+1:
+        # this preserves 100% overlap of step N's device execution with vLLM's CPU scheduler between steps while
+        # preventing `self.bt.write()` from racing with in-flight device layers.
+        self._drain_async()
+        stale_async = (not read_from_device and on_device and all(
+            self.slot_pos[self.phys[b]] == int(start_pos[b]) + 1 for b in range(B)))
         rows = []
         for b in range(B):
             s, pos = self.phys[b], int(start_pos[b])
+            tok = int(tokens[b])
+            if stale_async:
+                pos = self.slot_pos[s]
+                tok = int(self._slot_last_tok[s])
             if self.slot_pos[s] != pos:
                 raise RuntimeError(f"Inkling-2-Mini decode row {b} at position {pos} but its slot {s} holds "
                                    f"{self.slot_pos[s]} tokens")
@@ -594,11 +693,33 @@ class Inkling2ForCausalLM:
             req = exact_sampling[b] if exact_sampling is not None else None
             if req is not None:
                 kw = dict(sampling=self._sampling(req), owner=req.owner, outputs=req.outputs, prompt=req.prompt or ())
-            rows.append(BatchRow(slot=s, token=int(tokens[b]), pos=pos, pages=self._page_row(pages[b]), **kw))
-        if exact_sampling is not None or sampling_params is not None:
+            rows.append(BatchRow(slot=s, token=tok, pos=pos, pages=self._page_row(pages[b]), **kw))
+        if not read_from_device and on_device and (self.bspec is None or self.bspec.can_async_plain(rows)):
+            slots = [r.slot for r in rows]
+            positions = [r.pos for r in rows]
+            submit = self.bspec.decode_submit if self.bspec is not None else self.batch.step_submit
+            ev, fin, _, kind = submit(rows, self_feed=False)
+
+            def fin_and_record(f=fin, sls=slots):
+                toks = f()
+                for sl, tk in zip(sls, toks):
+                    self._slot_last_tok[sl] = int(tk)
+                return toks
+
+            handle = _AsyncDecodeHandle([ev], fin_and_record, P, B, slots, positions, kind == "greedy",
+                                        self._pending_async)
+            self._pending_async.append(handle)
+            for r in rows:
+                self.slot_pos[r.slot] += 1
+            return handle
+        self._drain_async()
+        if on_device:
             out = torch.zeros(P, dtype=torch.int32)
             step = self.bspec.decode if self.bspec is not None else self.batch.step
-            out[:B] = torch.as_tensor(step(rows), dtype=torch.int32)
+            toks = step(rows)
+            for r, tk in zip(rows, toks):
+                self._slot_last_tok[r.slot] = int(tk)
+            out[:B] = torch.as_tensor(toks, dtype=torch.int32)
         else:
             lg = self.bspec.decode_logits(rows) if self.bspec is not None else self.batch.step_logits(rows)
             out = torch.zeros((P, 1, self.vocab_size), dtype=torch.float32)
@@ -616,19 +737,22 @@ class Inkling2ForCausalLM:
         prompt) -> the exact on-device vLLM sampler).  Batched: every running sequence (_decode_batched)."""
         if self.batch is not None:
             return self._decode_batched(tokens, start_pos, page_table, enable_trace, sampling_params,
-                                        exact_sampling, slot_remap)
+                                        exact_sampling, slot_remap, read_from_device=read_from_device)
         tokens = torch.as_tensor(tokens).reshape(-1)
         start_pos = torch.as_tensor(start_pos).reshape(-1)
         pos = int(start_pos[0])
         if any(int(p) >= 0 for p in start_pos[1:]):
             raise ValueError("Inkling-2-Mini decodes one sequence at a time")
+        token = int(tokens[0])
+        if not read_from_device and self.pos is not None and pos == self.pos - 1 and self._last_tok is not None:
+            pos = self.pos
+            token = self._last_tok
         if pos != self.pos:
             raise RuntimeError(f"Inkling-2-Mini decode at position {pos} but the runtime holds {self.pos} tokens of "
                                "the current sequence")
         if pos >= self.max_seq_len:
             raise ValueError(f"position {pos} beyond max_seq_len {self.max_seq_len}")
         model = self.model
-        token = int(tokens[0])
         dec = self.decoder if enable_trace and self.traced else None
         on_device = exact_sampling is not None or sampling_params is not None
         if on_device:
@@ -651,6 +775,7 @@ class Inkling2ForCausalLM:
                     dec.set_sampling(None)
                 nxt = dec.decode(token, pos)
             self.pos = pos + 1
+            self._last_tok = int(nxt)
             out = torch.zeros(tokens.numel(), dtype=torch.int32)  # padded rows (none expected at max_num_seqs 1)
             out[0] = nxt
             return out

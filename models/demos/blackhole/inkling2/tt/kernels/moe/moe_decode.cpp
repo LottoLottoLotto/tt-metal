@@ -187,7 +187,7 @@ constexpr uint32_t tile_bytes = INK_CTA("w_tile_bytes");
 constexpr uint32_t RN = (R + 1) / 2;                  // rows selected on the stream side / routed by group 0
 constexpr uint32_t row_bytes = 2 * E * 4;             // [sel | scores] FP32
 constexpr uint32_t act_pages = inter_tiles / group;   // per slot
-constexpr bool RTK = R > 8;                           // router-side top-k + weights (records), see the header
+constexpr bool RTK = R >= 5;                          // router-side top-k + weights (records), see the header
 constexpr uint32_t rec_bytes = 128;                   // RTK record: [ids | 0 | w | w f2], 8 words each
 constexpr uint32_t rows_area = RTK ? R * rec_bytes : R * row_bytes;  // cb_rows: rows / records, then flags, counters
 static_assert(top_k <= 16 && R >= 1 && R <= 16 && RP % 2 == 0 && RP >= R && WR >= R);

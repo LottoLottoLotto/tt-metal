@@ -38,7 +38,7 @@ import ttnn
 
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import PerCoreRuntimeArgsDescriptor, UnifiedKernelDescriptor
 
-from ..common import CK_HIFI2, CK_HIFI4
+from ..common import CK_HIFI2, CK_HIFI4, CK_LOFI
 from .common import DRAM, KERNELS, TILE_BYTES, CachedProgram, cb_descriptors, f32_bits, grid_cores, row_ranges, \
     unified_kernels
 from .decode_matmul import Preset, StreamDecodeMatmul, cached_stream_weight
@@ -185,13 +185,14 @@ class AttnDecodeFast:
         # a key
         wtag = getattr(attn, "wtag", "")
         gx = d.compute_with_storage_grid_size().x
+        ck_for = lambda dt: CK_LOFI if dt == ttnn.bfloat4_b else CK_HIFI2  # noqa: E731
         if self.mixed:  # q|gate (xq) on PRESETS["qg"] workers, k|v (xk | xv) on the next PRESETS["kv"] workers
             pq, pk = PRESETS["qg"], PRESETS["kv"]
             w_qg = cached_stream_weight(wc, f"{key}.qg.perm6{wtag}", pq, qg, attn.w_big.dtype)
             w_kv = cached_stream_weight(wc, f"{key}.kv{wtag}", pk,
                                         lambda: torch.cat([_torch(attn.w_k), _torch(attn.w_v)], dim=1), attn.w_k.dtype)
-            self.mm_big = StreamDecodeMatmul(d, w_qg, pq, CK_HIFI2)
-            self.mm_kv = StreamDecodeMatmul(d, w_kv, pk, CK_HIFI2, segments=(0, 32),
+            self.mm_big = StreamDecodeMatmul(d, w_qg, pq, ck_for(attn.w_big.dtype))
+            self.mm_kv = StreamDecodeMatmul(d, w_kv, pk, ck_for(attn.w_k.dtype), segments=(0, 32),
                                             first_core=len(self.mm_big.core_args))
             self.big_groups = [(self.mm_big, QG_PERM), (self.mm_kv, None)]  # (matmul, physical -> logical column)
             self.gate_cols = (12, 6, 6)  # attn_sdpa.cpp gate_stride / gate_div / gate_off of QG_PERM
@@ -201,7 +202,7 @@ class AttnDecodeFast:
             big_dt = ttnn.bfloat4_b if all(t.dtype == ttnn.bfloat4_b for t in parts) else ttnn.bfloat8_b
             w_big = cached_stream_weight(wc, f"{key}.big.perm{wtag}", pb, big, big_dt)
             col_seg = None if self.fused else [0 if c < 192 else (1 if c < 224 else 2) for c in BIG_PERM]
-            self.mm_big = StreamDecodeMatmul(d, w_big, pb, CK_HIFI2, col_seg=col_seg)
+            self.mm_big = StreamDecodeMatmul(d, w_big, pb, ck_for(big_dt), col_seg=col_seg)
             self.mm_kv = None
             self.big_groups = [(self.mm_big, BIG_PERM)]
             self.gate_cols = (8, 3, 5)  # BIG_PERM
@@ -212,9 +213,9 @@ class AttnDecodeFast:
                                            segments=(0, 16, 17) if self.full else (0,),
                                            first_core=-(-n_big // gx) * gx)
         w_o = cached_stream_weight(wc, f"{key}.o{wtag}", PRESETS["o"], lambda: _torch(attn.w_o), o_dt)
-        self.mm_o = StreamDecodeMatmul(d, w_o, PRESETS["o"], CK_HIFI2, pad_zero=True, x_rm=True)
+        self.mm_o = StreamDecodeMatmul(d, w_o, PRESETS["o"], ck_for(o_dt), pad_zero=True, x_rm=True)
         # verify: the same weight on tile input rows 0..R-1 (att_rows), output rows >= R zero
-        self.mm_o_rows = StreamDecodeMatmul(d, w_o, PRESETS["o"], CK_HIFI2, pad_zero=True)
+        self.mm_o_rows = StreamDecodeMatmul(d, w_o, PRESETS["o"], ck_for(o_dt), pad_zero=True)
         # ---- 2. front constants: fp32 taps tiles (g * 4 + lag; rows 0-3 k chunks, 4-7 v chunks)
         taps = [_torch(t).float().reshape(-1) for t in attn.taps]  # lag-indexed [2048]
         tt = torch.zeros(32, 32 * 32)

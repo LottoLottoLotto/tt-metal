@@ -666,3 +666,87 @@ class RowsGlue:
         for t in own:
             ttnn.deallocate(t)
         return fin
+
+    def forward_packed(self, xs, select_slot, attend, moe_packed, hook=None):
+        """Packed short-prompt prefill of G >= 2 sequences of the same padded length Tp:
+        each sequence runs its own slot-isolated glue + attention, while all G sequences share ONE MoE call per
+        layer application (concat [G * Tp, H] -> moe_packed -> slice). Bitwise identical to G serial forward() calls."""
+        m, cfg, dev, H = self.m, self.cfg, self.dev, self.H
+        G = len(xs)
+        Tp = xs[0].shape[-2]
+        nr = Tp // 32
+        L = self.layout(nr)
+        zeros = lambda dt=BF16: _empty(dev, Tp, H, dt)  # noqa: E731
+        states = []
+        for g in range(G):
+            SC = _empty(dev, 32, Tp, F32)
+            r = zeros(F32)
+            X = [xs[g]] + [zeros() for _ in self.boundaries[1:]]
+            hbuf = [zeros(), zeros()]
+            xo = [zeros() for _ in range(3)]
+            z, h_end, fin = zeros(), zeros(), zeros()
+            own = [SC, r, *X[1:], *hbuf, *xo, z, h_end]
+            states.append([SC, r, X, hbuf, xo, z, h_end, fin, own, None, None, xs[g]])  # .., msgs, mo, h_in
+        prev = None
+        apps = cfg.applications()
+        for i, (layer, p) in enumerate(apps):
+            full = cfg.is_full(layer)
+            zs = []
+            for g in range(G):
+                select_slot(g)
+                SC, r, X, hbuf, xo, z, h_end, fin, own, msgs, mo, h_in = states[g]
+                if layer == cfg.loop_start and p > 0:
+                    self.end(L, nr, p, prev, mo, r, h_end)
+                    ttnn.deallocate(mo)
+                    if hook is not None:
+                        hook(g, i - 1, prev[0], prev[1], h_end)
+                    if msgs is not None:
+                        msgs.free()
+                    msgs = _Msgs(m.msg, X[2], h_end)
+                    h_in, mo = X[1], None
+                if layer == cfg.loop_end and msgs is not None:
+                    msgs.free()
+                    msgs = None
+                h = h_in if h_in is not None else (X[self.ns(layer)] if cfg.is_boundary(layer) else hbuf[i % 2])
+                outs = xo[: (3 if full else 1)]
+                kw = dict(mo=mo, r=r, prev=None if (layer == cfg.loop_start and p > 0) else prev)
+                if msgs is not None:
+                    self.pre_gated(L, nr, i, layer, p, X, SC, h, msgs, xo, **kw)
+                    outs = xo
+                else:
+                    self.pre(L, nr, i, layer, p, X, SC, h, outs=outs, **kw)
+                xq, xk, xv = (outs[0], outs[1], outs[2]) if len(outs) == 3 else (outs[0],) * 3
+                if mo is not None:
+                    ttnn.deallocate(mo)
+                    if hook is not None:
+                        hook(g, i - 1, prev[0], prev[1], h)
+                a = attend(g, layer, p, xq, xk, xv)
+                if msgs is not None:
+                    self.mid_gated(L, nr, i, layer, p, X, SC, a, h, r, msgs, z)
+                else:
+                    self.mid(L, nr, i, layer, p, X, SC, a, h, r, out=z)
+                ttnn.deallocate(a)
+                states[g][9], states[g][10], states[g][11] = msgs, None, None
+                zs.append(z)
+            Z = ttnn.concat(zs, dim=2, memory_config=DRAM)
+            M = moe_packed(layer, Z)
+            ttnn.deallocate(Z)
+            for g in range(G):
+                states[g][10] = ttnn.slice(M, [0, 0, g * Tp, 0], [1, 1, (g + 1) * Tp, H], memory_config=DRAM)
+            ttnn.deallocate(M)
+            prev = (layer, p)
+        fins = []
+        for g in range(G):
+            select_slot(g)
+            SC, r, X, hbuf, xo, z, h_end, fin, own, msgs, mo, _ = states[g]
+            hl = hbuf[len(apps) % 2]
+            self.final(L, nr, prev, mo, r, X, SC, hl, fin)
+            ttnn.deallocate(mo)
+            if hook is not None:
+                hook(g, len(apps) - 1, prev[0], prev[1], hl)
+            if msgs is not None:
+                msgs.free()
+            for t in own:
+                ttnn.deallocate(t)
+            fins.append(fin)
+        return fins

@@ -169,7 +169,7 @@ class FlashPrefill:
         return s
 
     def __call__(self, qg, rs, k_src, v_src, table, pos, *, sliding: bool, kn=None, vn=None, zero_block: int = 0,
-                 qg_col0: int = 0, slotted: bool = False, pt=None):
+                 qg_col0: int = 0, slotted: bool = False, pt=None, need_shift: bool = True):
         """qg [1, 1, Tp, W]: column tiles qg_col0 .. + 192 = q | gate projections (q_scale folded), rs [1, 1, Tp,
         768] (per head [Wr x (16) | 0 | Ws x | 0 ..], r_scale folded), pos: the chunk position device tensor ->
         gated attention [1, 1, Tp, 3072] BF16 (the o_proj input).  Full layers: k_src / v_src = the paged caches
@@ -185,7 +185,8 @@ class FlashPrefill:
                     and (slotted or k_src.shape[0] == 1))
         else:
             kn, vn = k_src, v_src
-        self._shift(table, pos)
+        if need_shift:
+            self._shift(table, pos)
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, Tp, NQH * 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                              self.device, ttnn.DRAM_MEMORY_CONFIG)
         ins = [qg, rs, k_src, v_src, table, self.shifted, pos, self.tau, out] + ([kn, vn] if sliding else [])

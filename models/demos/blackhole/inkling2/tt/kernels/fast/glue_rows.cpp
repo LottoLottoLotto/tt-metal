@@ -879,6 +879,7 @@ ALWI void finish_a() {
         cp(CB_MF, 0, 1);
         rows::sfpu_init();
         rows::mul(1, 0, 1);
+        rows::clamp<0x42A00000u>(1);  // |x| <= 80: keep exp(x) finite (bitwise no-op on normal logits)
         rows::exp(1);
         cp(CB_CONST, K_MASK, 2);
         rows::sfpu_init();

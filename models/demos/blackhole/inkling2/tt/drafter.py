@@ -906,8 +906,36 @@ class UserInputs:
                                        dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                        memory_config=DRAM) for _ in range(MAX_USERS)] for k in kinds}
         self._pt_rows = {}  # (kind, u) -> host block row last written
+        self._ring_pt = {}  # slot -> cached (blocks, host _hi32 pt tensor)
+        self._last_slots = [None] * MAX_USERS  # last sequence slot written to user index u
         self.anchor_id = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32,
                                          layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM)
+
+    def align_users(self, users):
+        """Reorder <= MAX_USERS tuples (r, sel, m) so sequences that already occupy a device slot u stay at u,
+        avoiding redundant page-table H2D uploads in write()."""
+        U = len(users)
+        placed = [None] * U
+        rem = []
+        for item in users:
+            slot = item[0].slot
+            idx = next((u for u in range(U) if self._last_slots[u] == slot and placed[u] is None), None)
+            if idx is not None:
+                placed[idx] = item
+            else:
+                rem.append(item)
+        it = iter(rem)
+        return [p if p is not None else next(it) for p in placed]
+
+    def _ring_entry(self, slot: int):
+        entry = self._ring_pt.get(slot)
+        if entry is None:
+            dr = self.dr
+            blocks = slot * RING + torch.arange(dr.W, dtype=torch.int64) % RING
+            pt = blocks[None, :] * dr.nkv + torch.arange(dr.nkv, dtype=torch.int64)[:, None]
+            entry = (blocks, _hi32(pt))
+            self._ring_pt[slot] = entry
+        return entry
 
     def write(self, users):
         """users: U <= 4 tuples (slot, p, anchor, x0 [8, H], sel_row, page_row): user u's block rows at positions
@@ -936,14 +964,21 @@ class UserInputs:
                 for k in phys:
                     phys[k][r * U + u] = dr.phys(k, slot, p + r, page_row)
             pairs.append((_hi32([p + BLOCK - 1] * BLOCK), self.cur[u]))
+            self._last_slots[u] = slot
             for k in self.pt:
-                blocks = (slot * RING + torch.arange(dr.W, dtype=torch.int64) % RING if k == "ring"
-                          else dr.page_blocks(page_row))
-                last = self._pt_rows.get((k, u))
-                if last is None or not torch.equal(last, blocks):
-                    self._pt_rows[(k, u)] = blocks
-                    pt = blocks[None, :] * nkv + torch.arange(nkv, dtype=torch.int64)[:, None]
-                    pairs.append((_hi32(pt), self.pt[k][u]))
+                if k == "ring":
+                    blocks, pt_h = self._ring_entry(slot)
+                    last = self._pt_rows.get((k, u))
+                    if last is None or not torch.equal(last, blocks):
+                        self._pt_rows[(k, u)] = blocks
+                        pairs.append((pt_h, self.pt[k][u]))
+                else:
+                    blocks = dr.page_blocks(page_row)
+                    last = self._pt_rows.get((k, u))
+                    if last is None or not torch.equal(last, blocks):
+                        self._pt_rows[(k, u)] = blocks
+                        pt = blocks[None, :] * nkv + torch.arange(nkv, dtype=torch.int64)[:, None]
+                        pairs.append((_hi32(pt), self.pt[k][u]))
         cos, sin = rope_tables(pos, dr.D, dr.theta)
         c, s = _rope_rows(cos, sin)
         bf = lambda t, rows, w: ttnn.from_torch(t.reshape(1, 1, rows, w), dtype=BF16,  # noqa: E731

@@ -236,10 +236,11 @@ class BatchDecoder:
             w = self._words[key] = spec.words(slot=slot, nocommit=nocommit)
         return w
 
-    def _prepare(self, rows: Sequence[BatchRow], greedy_only: bool = False, groups: bool = False):
+    def _prepare(self, rows: Sequence[BatchRow], greedy_only: bool = False, groups: bool = False,
+                 skip_tok: bool = False):
         """Host writes so that the device's next replay decodes `rows` (+ pads) -> (R, kind).  groups (verify, batched
         speculation): a slot may hold several rows, consecutive in `rows` at consecutive positions (a verify group);
-        sampled rows are drawn without history commits (unpenalized only)."""
+        sampled rows are drawn without history commits (unpenalized only).  skip_tok: async steady self-feed."""
         B = len(rows)
         R = self.bucket(B)
         slots = [int(r.slot) for r in rows]
@@ -261,12 +262,13 @@ class BatchDecoder:
                 raise ValueError(f"position {r.pos + 1} reaches max_seq_len {self.model.max_seq_len}")
         src = list(range(B)) + [0] * (R - B)
         self.bt.write(slots, [int(r.pos) for r in rows], [r.pages for r in rows], R)
-        toks = [int(rows[i].token) for i in src]
-        if self._tok is None or self._tok[:R] != toks:
-            self._write_tok(toks + (self._tok[R:] if self._tok is not None else [0] * (32 - R)))
-        if self.table is None and self._emb_toks != toks:
-            ttnn.copy_host_to_device_tensor(self.model.embed.rows(toks, 32), self.emb)
-            self._emb_toks = toks
+        if not skip_tok:
+            toks = [int(rows[i].token) for i in src]
+            if self._tok is None or self._tok[:R] != toks:
+                self._write_tok(toks + (self._tok[R:] if self._tok is not None else [0] * (32 - R)))
+            if self.table is None and self._emb_toks != toks:
+                ttnn.copy_host_to_device_tensor(self.model.embed.rows(toks, 32), self.emb)
+                self._emb_toks = toks
         kinds = [kind_of(r.sampling) for r in rows]
         kind = "greedy" if greedy_only else max(kinds, key=KINDS.index)
         if kind != "greedy":
@@ -283,6 +285,59 @@ class BatchDecoder:
         return R, kind
 
     # ------------------------------------------------------------------ steps
+    def step_submit(self, rows: Sequence[BatchRow], after=None, self_feed: bool = False):
+        """Non-blocking device step submission for vllm_tt_plugin async decode overlap.
+        Returns (ev, finalize, R, kind): caller waits on `ev` (ttnn.event_synchronize) and calls `finalize()` -> toks[:B]."""
+        R, kind = self._prepare(rows, skip_tok=self_feed)
+        B = len(rows)
+        if R not in self._main:
+            raise RuntimeError(f"no batch decode trace for bucket {R}: BatchDecoder.capture()")
+        dev = self.device
+        ttnn.execute_trace(dev, self._main[R][0], cq_id=0, blocking=False)
+        ttnn.execute_trace(dev, self._tail[(R, kind)], cq_id=0, blocking=False)
+        self.bt.advanced(R)
+        self.stats["steps"] += 1
+        src = self.tok if kind == "greedy" else self.sel
+        h = ttnn.from_device(src, blocking=False)
+        ev = ttnn.record_event(dev, 0)
+        if after is not None:
+            after(R)
+
+        def finalize() -> list[int]:
+            if kind == "greedy":
+                toks = [int(x) for x in ttnn.to_torch(h).reshape(-1)[:R].tolist()]
+                if self._tok is None:
+                    self._tok = [0] * 32
+                self._tok[:R] = toks
+                return toks[:B]
+            sel = ttnn.to_torch(h).reshape(MAX_ROWS, 16)[:R, :2].to(torch.int64)
+            toks = [int(x) for x in sel[:, 0].tolist()]
+            inexact = [bool(int(f) & R_INEXACT) for f in sel[:, 1].tolist()]
+            redraw = [b for b in range(B) if inexact[b]]
+            if redraw:
+                lg = self._read_logits(R)
+                for b in redraw:
+                    r = rows[b]
+                    toks[b] = host_sample(lg[b], r.sampling, r.outputs, r.prompt, r.pos + 1,
+                                          P_HOST if r.sampling.full else P_SAMPLE)
+                    self.stats["redraws"] += 1
+                for b in range(B, R):  # pads follow row 0
+                    toks[b] = toks[0]
+                self._write_tok(toks + (self._tok[R:] if self._tok is not None else [0] * (32 - R)))
+            else:
+                if self._tok is None:
+                    self._tok = [0] * 32
+                self._tok[:R] = toks
+            if self.sampler is not None:
+                for b in range(B):
+                    r = rows[b]
+                    if r.sampling is not None and kind_of(r.sampling) != "greedy" and r.sampling.penalized \
+                            and not inexact[b]:
+                        self.sampler.note_committed(r.slot, r.owner, len(r.outputs) + 1)
+            return toks[:B]
+
+        return ev, finalize, R, kind
+
     def step(self, rows: Sequence[BatchRow], after=None) -> list[int]:
         """One device step of every row -> the next token of each row (greedy, or sampled with its RowSampling).
         after(R): more device work enqueued behind the step before the host waits for its tokens (verify())."""
@@ -381,7 +436,11 @@ class BatchDecoder:
                 toks[b] = host_sample(lg[b], r.sampling, (), r.prompt, r.pos + 1,
                                       P_HOST if r.sampling.full else P_SAMPLE)
                 self.stats["redraws"] += 1
-        self._tok[:R] = toks
+            # the device token row still holds its inexact draws: a next step whose rows equal the mirror would
+            # not rewrite it and would embed them (step() writes back the same way)
+            self._write_tok(toks + self._tok[R:])
+        else:
+            self._tok[:R] = toks
         return toks[:B]
 
     def _read_logits(self, R: int) -> torch.Tensor:

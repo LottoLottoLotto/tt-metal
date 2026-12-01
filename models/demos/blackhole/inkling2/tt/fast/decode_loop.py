@@ -174,13 +174,19 @@ class TokenDecoder:
         if self.sampler is not None:
             self.sampler.set_params([RowSampling(temperature=1.0, top_k=20, top_p=0.95, seed=1).words()])
             self.sampler.invalidate()
-        for b in buckets or m.buckets:
+        bs = buckets or m.buckets
+        # Compile every bucket's main, tail, and host-fallback untilize ops before ANY trace capture (model.py rule 2).
+        for b in bs:
             tb = m._use_bucket(b)
-            for mode in self.modes:  # compile everything once
+            for mode in self.modes:
                 tb.update(0)
                 lg = self._main_ops(b)
                 self._tail_ops(b, mode, lg)
+                if mode == self.modes[0]:
+                    ttnn.deallocate(ttnn.to_layout(lg, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM))
                 ttnn.deallocate(lg)
+        for b in bs:
+            tb = m._use_bucket(b)
             tb.update(0)
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
             lg = self._main_ops(b)
@@ -192,7 +198,6 @@ class TokenDecoder:
                 ttnn.end_trace_capture(self.device, tid, cq_id=0)
                 self._tail[(b, mode)] = tid
             # host-sampling fallback: the logits untilized on the device (a TILE read untilizes on the host: ~5 ms)
-            ttnn.deallocate(ttnn.to_layout(lg, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM))
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
             rm = ttnn.to_layout(lg, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
@@ -343,4 +348,5 @@ class TokenDecoder:
     def logits(self) -> torch.Tensor:
         """FP32 logits [unpadded_vocab] of the last replayed step (host read; debugging / host fallbacks)."""
         b = self.model.bucket(self.pos - 1)
-        return ttnn.to_torch(self._main[b][1]).float().reshape(-1)[: self.V]
+        ttnn.execute_trace(self.device, self._rm[b][0], cq_id=0, blocking=False)
+        return ttnn.to_torch(self._rm[b][1]).float().reshape(-1)[: self.V]

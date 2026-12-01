@@ -35,8 +35,9 @@ N_TABLE = 16         # table cores (experts per table core = E / N_TABLE)
 N_SEND = 8           # router weight senders (each reads w_tiles / N_SEND tiles and multicasts them to every core)
 META_WORDS = 512     # meta page: counts [E], group starts [E + 1] (uint32)
 W_BUFFERS = 3        # weight units in the stream ring (one ahead)
-# groups per row block (x / act tiles held in L1): gate/up 147 KB per group, down 74 KB per group
-ROW_BLOCK = {"gate_up": {ttnn.bfloat4_b: 4, ttnn.bfloat8_b: 3}, "down": {ttnn.bfloat4_b: 8, ttnn.bfloat8_b: 6}}
+# groups per row block (x / act tiles held in L1): gate/up 147 KB per group, down 74 KB per group.
+# BFP4 weights use half the L1 of BFP8, so gate_up fits 6 (~1.30 MB) and down fits 12 (~1.11 MB) in 1.5 MB L1.
+ROW_BLOCK = {"gate_up": {ttnn.bfloat4_b: 6, ttnn.bfloat8_b: 3}, "down": {ttnn.bfloat4_b: 12, ttnn.bfloat8_b: 6}}
 PROFILE = bool(int(os.environ.get("INK_MOE_PROFILE", "0")))
 
 

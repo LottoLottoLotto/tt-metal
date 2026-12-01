@@ -1603,7 +1603,8 @@ ALWI void mix_finish(uint32_t NS) {
     glue::sfpu_init();
     glue::mul(1, 3, 1);
     glue::add(1, 4, 1);  // M
-    glue::mul(0, 1, 0);  // logits of the normed states
+    glue::mul(0, 1, 0);           // logits of the normed states
+    glue::clamp<0x42A00000u>(0);  // |x| <= 80: keep exp(x) finite (bitwise no-op on normal logits)
     glue::exp(0);
     cp(CB_CONST, K_MASK, 3);
     glue::sfpu_init();

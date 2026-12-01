@@ -26,6 +26,7 @@ def compute_config(fidelity=ttnn.MathFidelity.HiFi4, fp32_acc: bool = True, pack
 
 CK_HIFI4 = compute_config(ttnn.MathFidelity.HiFi4)                      # fp32/bf16 matmuls, LM head
 CK_HIFI2 = compute_config(ttnn.MathFidelity.HiFi2)                      # BFP8-weight matmuls
+CK_LOFI = compute_config(ttnn.MathFidelity.LoFi)                        # BFP4-weight matmuls (exact with BF16)
 CK_NORM = compute_config(ttnn.MathFidelity.HiFi4, packer_l1_acc=False)  # norms / elementwise
 
 
