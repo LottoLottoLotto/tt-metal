@@ -89,6 +89,7 @@ INKLING2_PREFIX_SNAPSHOTS (auto default | N: device prefix snapshots, kvplan), I
 from __future__ import annotations
 
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -121,7 +122,8 @@ def _embed_mode(mesh_device, table_bytes: int, later_bytes: int = 0) -> str:
 class _AsyncDecodeHandle:
     """Deferred host readback handle returned by decode_forward(..., read_from_device=False)."""
 
-    def __init__(self, events, finalize, P: int, B: int, slots, positions, greedy: bool, owner_list: list):
+    def __init__(self, events, finalize, P: int, B: int, slots, positions, greedy: bool, owner_list: list,
+                 owner_lock: threading.Lock):
         self.events = events
         self._finalize = finalize
         self.P = P
@@ -130,16 +132,20 @@ class _AsyncDecodeHandle:
         self.positions = positions
         self.greedy = greedy
         self._owner_list = owner_list
+        self._owner_lock = owner_lock
+        self._lock = threading.Lock()
         self.result = None
 
     def finish(self) -> torch.Tensor:
-        if self.result is None:
-            toks = self._finalize()
-            out = torch.zeros(self.P, dtype=torch.int32)
-            out[:self.B] = torch.as_tensor(toks, dtype=torch.int32)
-            self.result = out
-            if self in self._owner_list:
-                self._owner_list.remove(self)
+        with self._lock:
+            if self.result is None:
+                toks = self._finalize()
+                out = torch.zeros(self.P, dtype=torch.int32)
+                out[:self.B] = torch.as_tensor(toks, dtype=torch.int32)
+                self.result = out
+                with self._owner_lock:
+                    if self in self._owner_list:
+                        self._owner_list.remove(self)
         return self.result
 
 
@@ -176,6 +182,7 @@ class Inkling2ForCausalLM:
         self.bspec = None
         self.prefix = None  # prefix_cache.PrefixCache (exact prefix resume; None: off)
         self._pending_async: list[_AsyncDecodeHandle] = []
+        self._async_lock = threading.Lock()
         self._slot_last_tok: list[int | None] = [None] * max_num_seqs
         self._last_tok: int | None = None
         if max_num_seqs > 1:
@@ -614,11 +621,13 @@ class Inkling2ForCausalLM:
         return em[0]
 
     def _drain_async(self):
-        if not self._pending_async:
+        with self._async_lock:
+            pending = list(self._pending_async)
+        if not pending:
             return
         import ttnn
 
-        for h in list(self._pending_async):
+        for h in pending:
             for ev in h.events:
                 ttnn.event_synchronize(ev)
             h.finish()
@@ -707,8 +716,9 @@ class Inkling2ForCausalLM:
                 return toks
 
             handle = _AsyncDecodeHandle([ev], fin_and_record, P, B, slots, positions, kind == "greedy",
-                                        self._pending_async)
-            self._pending_async.append(handle)
+                                        self._pending_async, self._async_lock)
+            with self._async_lock:
+                self._pending_async.append(handle)
             for r in rows:
                 self.slot_pos[r.slot] += 1
             return handle

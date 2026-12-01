@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: © 2026 Lottolabs
-# SPDX-License-Identifier: Apache-2.0
 """Speculative decoding for Inkling-2-Mini on one P150: the bundled block drafter (tt/drafter.py) + a multi-row
 target VERIFY step + greedy or sampled acceptance + exact commit of the accepted rows' state.
 
@@ -1083,6 +1081,7 @@ class BatchSpec:
         B = len(rows)
         st = self.stats
         st["steps"] += 1
+        step_no = st["steps"]
         st["device_steps"] += 1
         st["rows"] += B
         all_ok = all(self._eligible(r) for r in rows)
@@ -1101,8 +1100,13 @@ class BatchSpec:
             self._run(("ctx", Rb), lambda: self._ctx(Rb))
 
         ev, fin, R, kind = self.dec.step_submit(rows, after=ctx, self_feed=self_feed)
+        done = False
+        cached_toks = None
 
         def finalize() -> list[int]:
+            nonlocal done, cached_toks
+            if done:
+                return cached_toks
             toks = fin()
             for r, tok in zip(rows, toks):
                 seq = self.seqs[r.slot]
@@ -1110,9 +1114,11 @@ class BatchSpec:
                 seq.anchor = tok
             st["emitted"] += B
             self._account(B, "plain", B)
-            if st["steps"] % self.LOG_EVERY == 0:
+            if step_no % self.LOG_EVERY == 0:
                 self.log(f"batched spec: {st}, tok/s per (sequences, mode) "
                          f"{({f'{b}:{md}': round(v, 1) for (b, md), v in sorted(self.rate.items())})}")
+            cached_toks = toks
+            done = True
             return toks
 
         return ev, finalize, R, kind

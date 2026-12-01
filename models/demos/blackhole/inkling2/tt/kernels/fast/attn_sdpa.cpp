@@ -1,7 +1,3 @@
-// SPDX-FileCopyrightText: © 2026 Lottolabs
-//
-// SPDX-License-Identifier: Apache-2.0
-
 // Inkling2 decode SDPA (fast/attn_decode.py SDPADecodeInk), adapted from the LFM2.5 kernel (lfm2/tt/fast/kernels/
 // attn_sdpa.cpp): 24 q heads / 8 kv heads (GQA 3), head_dim 128, BF16 or BFP8 K/V, one sequence, ROWS query rows
 // (named arg "rows": 1 = decode, up to 8 = speculative verify; row b at its own position cur_pos[b], so consecutive
@@ -395,7 +391,6 @@ FORCE_INLINE void reader(uint32_t c) {
     const auto cur_pos = dram(3, 4);
     const auto tbl = dram(4, kTblPage);
     const auto consts = dram(5, kBf16);
-    const auto P = dram(8, kBf16);
     const uint32_t rep = c % kConstReps;
     const uint32_t scratch = get_write_ptr(cScratch);
     noc_async_read(get_noc_addr(0, cur_pos, 0), scratch, 64);
