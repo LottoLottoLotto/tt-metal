@@ -74,15 +74,26 @@ def _check(device, name, tensor, width, rows=None):
 
 def _compute():
     return ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-        fp32_dest_acc_en=True, packer_l1_acc=False,
+        math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=True,
     )
 
 
 def _linear(hidden, weight, output, config):
+    depth, width = int(weight.shape[-2]) // 32, int(weight.shape[-1]) // 32
+    grid = hidden.device().compute_with_storage_grid_size()
+    per_core_n = -(-width // (grid.x * grid.y))
+    pconfig = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(grid.x, grid.y),
+        in0_block_w=max(d for d in range(1, 33) if depth % d == 0),
+        out_subblock_h=1,
+        out_subblock_w=max(d for d in range(1, 5) if per_core_n % d == 0),
+        per_core_M=1, per_core_N=per_core_n,
+        fuse_batch=True, fused_activation=None, mcast_in0=True,
+    )
     return ttnn.linear(
         hidden, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        compute_kernel_config=config, optional_output_tensor=output,
+        program_config=pconfig, compute_kernel_config=config, optional_output_tensor=output,
     )
 
 
@@ -92,21 +103,28 @@ def retile_heads(device, pairs, rows):
     to place source tile t at (t // group) * stride + offset + t % group of an existing tensor.
     Destination rows >= rows are zeroed."""
     outputs, args, tensors, total = [], [], [], 0
-    for source, target in pairs:
-        tiles = int(source.padded_shape[-1]) // 32 * int(source.padded_shape[-3])
+    for item in pairs:
+        if len(item) == 3:
+            source, target, src_offset = item
+        else:
+            source, target = item
+            src_offset = 0
         if (source.layout != ttnn.TILE_LAYOUT or source.dtype != ttnn.bfloat16 or int(source.padded_shape[-2]) != 32
                 or source.memory_config() != ttnn.DRAM_MEMORY_CONFIG):
             raise ValueError("DFlash retile requires one DRAM BF16 tile row per head")
         if isinstance(target, tuple) and isinstance(target[0], ttnn.Tensor):
             output, group, stride, offset = target
+            tiles = int(source.padded_shape[-1]) // 32 * int(source.padded_shape[-3])
         else:
             output = _empty(device, target)
-            if int(output.padded_shape[-1]) // 32 * int(output.padded_shape[-3]) != tiles or int(output.padded_shape[-2]) != 32:
+            tiles = int(output.padded_shape[-1]) // 32 * int(output.padded_shape[-3])
+            src_tiles = int(source.padded_shape[-1]) // 32 * int(source.padded_shape[-3])
+            if src_offset + tiles > src_tiles or int(output.padded_shape[-2]) != 32:
                 raise ValueError("DFlash retile source and destination tile counts differ")
             outputs.append(output)
             group, stride, offset = tiles, tiles, 0
         tensors.append(output)
-        args.extend((int(source.buffer_address()), int(output.buffer_address()), tiles, group, stride, offset))
+        args.extend((int(source.buffer_address()), int(output.buffer_address()), tiles, group, stride, offset, src_offset))
         total += tiles
     workers = min(_WORKERS, total)
     coordinates, cores = _cores(device, workers)
@@ -120,7 +138,7 @@ def retile_heads(device, pairs, rows):
     cb = ttnn.CBDescriptor(total_size=4096, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(
         0, ttnn.bfloat16, 2048, ttnn.TileDescriptor(ttnn.Tile((32, 32))))])
     program = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=[cb], semaphores=[])
-    ttnn.generic_op([source for source, _ in pairs] + tensors, program)
+    ttnn.generic_op([item[0] for item in pairs] + tensors, program)
     return outputs
 
 
@@ -148,7 +166,10 @@ class NativeDynamicConv:
         self.device = device
         self.cache_prefix = str(cache_prefix)
         self.base = _upload(device, base_kernel_torch.reshape(1, 1, 4, _HIDDEN))
-        self.projection = _upload(device, projection_weight_torch.T)
+        self.projection = ttnn.from_torch(
+            projection_weight_torch.T.contiguous(), device=device, dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
         self.config = _compute()
         self._buffers = {}
         self._released = False

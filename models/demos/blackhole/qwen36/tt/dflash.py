@@ -137,8 +137,8 @@ class NativeDFlash:
             fp32_dest_acc_en=True, packer_l1_acc=True,
         )
         self.sdpa_config = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=(grid.x, grid.y), exp_approx_mode=False,
-            q_chunk_size=32, k_chunk_size=32,
+            compute_with_storage_grid_size=(grid.x, grid.y), exp_approx_mode=True,
+            q_chunk_size=32, k_chunk_size=128,
         )
         self._matmul_configs = {}
         prefix = str(Path(cache_prefix) / DRAFT_SHA256 / "native_bf16")
@@ -164,7 +164,7 @@ class NativeDFlash:
             math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
             fp32_dest_acc_en=True, packer_l1_acc=False,
         )
-        policy = os.environ.get("QWEN36_DFLASH_DRAFT_WEIGHT_DTYPE", "bfp8")
+        policy = os.environ.get("QWEN36_DFLASH_DRAFT_WEIGHT_DTYPE", "bfp4")
         if policy not in ("bfp8", "bfp4", "bfp4_all"):
             raise ValueError("QWEN36_DFLASH_DRAFT_WEIGHT_DTYPE must be bfp8, bfp4 or bfp4_all")
         weight_dtype = ttnn.bfloat8_b if policy == "bfp8" else ttnn.bfloat4_b
@@ -195,6 +195,17 @@ class NativeDFlash:
                     ("v_proj", 1024, 5120), ("o_proj", 5120, 4096),
                 ):
                     layer[name] = linear(f"{p}.self_attn.{name}.weight", out_width, in_width)
+                q_raw = raw(f"{p}.self_attn.q_proj.weight", (4096, 5120))
+                k_raw = raw(f"{p}.self_attn.k_proj.weight", (1024, 5120))
+                v_raw = raw(f"{p}.self_attn.v_proj.weight", (1024, 5120))
+                layer["qkv_proj"] = self._upload(
+                    torch.cat((q_raw, k_raw, v_raw), dim=0).T.contiguous().reshape(1, 1, 5120, 6144),
+                    dtype=weight_dtype,
+                )
+                layer["kv_proj"] = self._upload(
+                    torch.cat((k_raw, v_raw), dim=0).T.contiguous().reshape(1, 1, 5120, 2048),
+                    dtype=weight_dtype,
+                )
                 for name, out_width, in_width, dtype in (
                     ("gate_proj", 17408, 5120, None), ("up_proj", 17408, 5120, None),
                     ("down_proj", 5120, 17408, down_dtype),
@@ -247,22 +258,23 @@ class NativeDFlash:
         tensor = ttnn.reshape(tensor, (1, 1, rows, width))
         return ttnn.to_memory_config(tensor, DRAM)
 
-    def _linear(self, hidden, weight, output=None):
-        """Draft weights: whole-grid 1D multicast with deep K blocks, HiFi2/FP32 accumulation."""
+    def _linear(self, hidden, weight, output=None, fused_activation=None):
+        """Draft weights: whole-grid 1D multicast with deep K blocks, LoFi/FP32 accumulation."""
         depth, width = int(weight.shape[-2]) // 32, int(weight.shape[-1]) // 32
-        config = self._matmul_configs.get((depth, width))
+        key = (depth, width, fused_activation)
+        config = self._matmul_configs.get(key)
         if config is None:
             grid = self.device.compute_with_storage_grid_size()
             per_core_n = -(-width // (grid.x * grid.y))
             config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                 compute_with_storage_grid_size=(grid.x, grid.y),
-                in0_block_w=max(d for d in range(1, 9) if depth % d == 0),
+                in0_block_w=max(d for d in range(1, 33) if depth % d == 0),
                 out_subblock_h=1,
                 out_subblock_w=max(d for d in range(1, 5) if per_core_n % d == 0),
                 per_core_M=1, per_core_N=per_core_n,
-                fuse_batch=True, fused_activation=None, mcast_in0=True,
+                fuse_batch=True, fused_activation=fused_activation, mcast_in0=True,
             )
-            self._matmul_configs[(depth, width)] = config
+            self._matmul_configs[key] = config
         compute = self.linear_compute
         if weight.dtype == ttnn.bfloat4_b and (depth, width) == (544, 160):
             compute = self.down_bfp4_compute
@@ -309,12 +321,11 @@ class NativeDFlash:
     @staticmethod
     def _rope(hidden, tables):
         cos, sin = tables
-        first = hidden[:, :, :, :64]
-        second = hidden[:, :, :, 64:]
-        rotated = ttnn.concat([ttnn.neg(second, memory_config=DRAM), first], dim=-1, memory_config=DRAM)
-        # Separate BF16 products and BF16 add: no fused multiply-add contraction.
-        return ttnn.add(ttnn.multiply(hidden, cos, memory_config=DRAM),
-                         ttnn.multiply(rotated, sin, memory_config=DRAM), memory_config=DRAM)
+        rows = int(hidden.shape[-2])
+        out = ttnn.experimental.rotary_embedding(hidden, cos, sin, memory_config=DRAM)
+        if int(out.shape[-2]) != rows:
+            out = out[:, :, :rows, :]
+        return out
 
     def _heads(self, *projections):
         """[1,1,B,H*128] projections -> [1,H,B,128] heads (same tiles as nlp_create_qkv_heads)."""
@@ -322,9 +333,13 @@ class NativeDFlash:
         return retile_heads(self.device, [(p, (1, int(p.shape[-1]) // 128, rows, 128)) for p in projections], rows)
 
     def _context_kv(self, layer, hidden, tables):
-        key = self._linear(hidden, layer["k_proj"])
-        value = self._linear(hidden, layer["v_proj"])
-        key, value = self._heads(key, value)
+        kv = self._linear(hidden, layer["kv_proj"])
+        rows = int(kv.shape[-2])
+        key, value = retile_heads(self.device, [
+            (kv, (1, 8, rows, 128), 0),
+            (kv, (1, 8, rows, 128), 32),
+        ], rows)
+        ttnn.deallocate(kv)
         return self._rope(self._norm(key, layer["k_norm"]), tables), value
 
     def _project_rows(self, features, weight):
@@ -447,11 +462,13 @@ class NativeDFlash:
             residual = hidden
             normalized = self._norm(hidden, layer["input_norm"])
             branch, dynamic = layer["attention_conv"].prepare(normalized)
-            q, k, v = self._heads(
-                self._linear(branch, layer["q_proj"]),
-                self._linear(branch, layer["k_proj"]),
-                self._linear(branch, layer["v_proj"]),
-            )
+            qkv = self._linear(branch, layer["qkv_proj"])
+            q, k, v = retile_heads(self.device, [
+                (qkv, (1, 32, self.block_size, 128), 0),
+                (qkv, (1, 8, self.block_size, 128), 128),
+                (qkv, (1, 8, self.block_size, 128), 160),
+            ], self.block_size)
+            ttnn.deallocate(qkv)
             q = self._rope(self._norm(q, layer["q_norm"]), tables)
             k = self._rope(self._norm(k, layer["k_norm"]), tables)
             key, value = self.cache.attention_inputs(index, k, v)
@@ -467,7 +484,7 @@ class NativeDFlash:
             residual = hidden
             normalized = self._norm(hidden, layer["post_norm"])
             branch, dynamic = layer["mlp_conv"].prepare(normalized)
-            gate = ttnn.silu(self._linear(branch, layer["gate_proj"]), memory_config=DRAM)
+            gate = self._linear(branch, layer["gate_proj"], fused_activation=ttnn.UnaryOpType.SILU)
             up = self._linear(branch, layer["up_proj"])
             branch = self._linear(ttnn.multiply(gate, up, memory_config=DRAM), layer["down_proj"])
             branch = layer["mlp_conv"].finish(branch, dynamic)

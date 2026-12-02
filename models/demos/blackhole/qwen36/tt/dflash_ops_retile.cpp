@@ -16,18 +16,19 @@ void kernel_main() {
     const uint32_t scratch = get_write_ptr(0);
     uint32_t first = 0;
     for (uint32_t p = 0; p < pairs; ++p) {
-        const uint32_t tiles = get_common_arg_val<uint32_t>(6 * p + 2);
-        const uint32_t group = get_common_arg_val<uint32_t>(6 * p + 3);
-        const uint32_t stride = get_common_arg_val<uint32_t>(6 * p + 4);
-        const uint32_t offset = get_common_arg_val<uint32_t>(6 * p + 5);
-        const auto source = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(6 * p), 2048);
-        const auto destination = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(6 * p + 1), 2048);
+        const uint32_t tiles = get_common_arg_val<uint32_t>(7 * p + 2);
+        const uint32_t group = get_common_arg_val<uint32_t>(7 * p + 3);
+        const uint32_t stride = get_common_arg_val<uint32_t>(7 * p + 4);
+        const uint32_t offset = get_common_arg_val<uint32_t>(7 * p + 5);
+        const uint32_t src_offset = get_common_arg_val<uint32_t>(7 * p + 6);
+        const auto source = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(7 * p), 2048);
+        const auto destination = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(7 * p + 1), 2048);
         // Global tile index g = first + t is owned by worker g % workers.
         uint32_t t = (worker + workers - first % workers) % workers;
         uint32_t slot = 0;
         for (; t < tiles; t += workers) {
             const uint32_t buffer = scratch + slot * 2048;
-            noc_async_read(source.get_noc_addr(t), buffer, 2048);
+            noc_async_read(source.get_noc_addr(src_offset + t), buffer, 2048);
             noc_async_read_barrier();
             if constexpr (rows < 32) {
                 auto words = reinterpret_cast<volatile uint32_t*>(buffer);

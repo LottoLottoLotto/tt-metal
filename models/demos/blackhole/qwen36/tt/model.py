@@ -357,7 +357,7 @@ class Qwen36Model:
         vocab, tail = int(head.shape[0]), self._DFLASH_TAIL_START
         if main % 32 or not 0 < main < tail or vocab % 32 or vocab <= tail:
             raise ValueError("QWEN36_DFLASH_DRAFT_VOCAB must be a tile multiple below the special-token tail")
-        precision = os.environ.get("QWEN36_DFLASH_DRAFT_HEAD_DTYPE", "bfp8")
+        precision = os.environ.get("QWEN36_DFLASH_DRAFT_HEAD_DTYPE", "bfp4")
         dtype = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b}[precision]
         subset = torch.cat([head[:main], head[tail:]], dim=0).T.contiguous()
         weight = ttnn.as_tensor(
