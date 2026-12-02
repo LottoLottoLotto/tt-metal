@@ -214,7 +214,7 @@ class Qwen36DecoderLayer:
         return output, candidates
 
     def verify_many(self, x, cos, sin, position_tensor, page_table, fork_position=0,
-                    verify_rows=None, verify_groups=None, final_norm=None):
+                    verify_rows=None, verify_groups=None, final_norm=None, pre_normed=None, next_norm=None):
         """One shared tiled layer pass with transactional state for every prefix.
 
         verify_rows/verify_groups select direct live-KV attention (MTP chains).
@@ -223,7 +223,7 @@ class Qwen36DecoderLayer:
         rows = int(x.shape[-2])
         if not 3 <= rows <= 32:
             raise ValueError("Wider verification requires 3..32 positions")
-        attn_input = self._decode_norm(self.attention_norm, x)
+        attn_input = pre_normed if pre_normed is not None else self._decode_norm(self.attention_norm, x)
         if self.is_full_attention:
             attn_output, candidates = self.attention.verify_many(
                 attn_input, cos, sin, position_tensor, page_table, fork_position=fork_position,
@@ -240,19 +240,25 @@ class Qwen36DecoderLayer:
         )
         ttnn.deallocate(ff_input)
         ff_output = ttnn.reshape(ff_output, [1, rows, ff_output.shape[-1]])
+        if next_norm is not None:
+            next_normed, output = self._decode_residual_norm(next_norm, h, ff_output)
+            ttnn.deallocate(h)
+            ttnn.deallocate(ff_output)
+            return output, candidates, next_normed
         output = ttnn.add(h, ff_output) if final_norm is None else final_norm(h, ff_output)
         ttnn.deallocate(h)
         ttnn.deallocate(ff_output)
         return output, candidates
 
-    def users_forward(self, x, cos, sin, positions, page_table, groups, users, final_norm=None):
+    def users_forward(self, x, cos, sin, positions, page_table, groups, users,
+                      final_norm=None, pre_normed=None, next_norm=None):
         """Multi-user decode: row t of x [1,U,5120] is user t (verify_many arithmetic per row).
 
         Attention writes each user's K/V at positions[t] through page_table[t]; GDN layers read and
         update users[gdn_index] = (recurrent_states, conv_states) of every row in place, or, for a
         shared verify round, users = ("groups", (slot states, slot convs, candidate states, row map))."""
         rows = int(x.shape[-2])
-        attn_input = self._decode_norm(self.attention_norm, x)
+        attn_input = pre_normed if pre_normed is not None else self._decode_norm(self.attention_norm, x)
         if self.is_full_attention:
             from models.demos.blackhole.qwen36.tt.attention.batched import users_forward
 
@@ -268,6 +274,11 @@ class Qwen36DecoderLayer:
         ff_output = self.feed_forward.forward(ttnn.reshape(ff_input, [1, 1, rows, ff_input.shape[-1]]))
         ttnn.deallocate(ff_input)
         ff_output = ttnn.reshape(ff_output, [1, rows, ff_output.shape[-1]])
+        if next_norm is not None:
+            next_normed, output = self._decode_residual_norm(next_norm, h, ff_output)
+            ttnn.deallocate(h)
+            ttnn.deallocate(ff_output)
+            return output, next_normed
         output = ttnn.add(h, ff_output) if final_norm is None else final_norm(h, ff_output)
         ttnn.deallocate(h)
         ttnn.deallocate(ff_output)
@@ -338,6 +349,8 @@ class Qwen36DecoderLayer:
         valid_len=None,
         gdn_collect=False,
         final_norm=None,
+        pre_normed=None,
+        next_norm=None,
     ):
         _norm_mode = Mode.PREFILL if mode == "prefill" else Mode.DECODE
         if self.num_devices > 1:
@@ -364,11 +377,14 @@ class Qwen36DecoderLayer:
             os.environ.get("QWEN36_GENERIC_BASELINE") != "1"
             and mode == "decode" and self.num_devices == 1 and x.shape[0] == 1
         )
-        attn_input = (
-            self._decode_norm(self.attention_norm, x)
-            if single_request_decode
-            else self.attention_norm(x, mode=_norm_mode, norm_config=_attn_norm_config)
-        )
+        if pre_normed is not None:
+            attn_input = pre_normed
+        else:
+            attn_input = (
+                self._decode_norm(self.attention_norm, x)
+                if single_request_decode
+                else self.attention_norm(x, mode=_norm_mode, norm_config=_attn_norm_config)
+            )
 
         if self.num_devices > 1:
             # TP modules: input is the gathered (full-dim) norm output [1,1,B/S,dim];
@@ -438,6 +454,11 @@ class Qwen36DecoderLayer:
         ff_output = self.feed_forward.forward(ff_input)
         ttnn.deallocate(ff_input)
 
+        if next_norm is not None and single_request_decode:
+            next_normed, output = self._decode_residual_norm(next_norm, h, ff_output)
+            ttnn.deallocate(h)
+            ttnn.deallocate(ff_output)
+            return output, next_normed
         if final_norm is None:
             output = ttnn.add(h, ff_output)
         else:

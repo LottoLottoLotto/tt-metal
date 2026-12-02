@@ -235,7 +235,7 @@ class Qwen36ForCausalLM(Generator, SupportsMultiModal):
             grid_thw = torch.stack([g.to(dtype=torch.int32) for g in grid_thw], dim=0)
         return pixel_values, grid_thw.reshape(-1, 3)
 
-    def _compute_vision_tokens(self, model, kwargs, tokens, skip_before=0):
+    def _compute_vision_tokens(self, model, kwargs, tokens, skip_before=0, skip_after=None):
         """Run the vision tower for this (single-user, B=1) request, if it carries images or video.
 
         Mirrors the Qwen3-VL generator's multimodal check: pull this user's pixels + grids out of
@@ -248,7 +248,9 @@ class Qwen36ForCausalLM(Generator, SupportsMultiModal):
         videos = self._gather_user_visual(kwargs, "pixel_values_videos", "video_grid_thw")
         if images is None and videos is None:
             return None
-        return model.get_visual_features(tokens[0], images=images, videos=videos, skip_before=skip_before)
+        return model.get_visual_features(
+            tokens[0], images=images, videos=videos, skip_before=skip_before, skip_after=skip_after
+        )
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
         """All prefill is model-owned (Generator drives decode only)."""
@@ -330,12 +332,14 @@ class Qwen36ForCausalLM(Generator, SupportsMultiModal):
         start = int(start_pos[0]) if start_pos is not None else 0
         mm_keys = kwargs.get("mm_keys")
         mm = tuple(mm_keys[0]) if mm_keys and mm_keys[0] else ()
-        vision_tokens = self._compute_vision_tokens(model, kwargs, tokens, skip_before=start)
+        seq_len = int(prompt_lens[0]) if prompt_lens is not None else tokens.shape[1]
+        vision_tokens = self._compute_vision_tokens(
+            model, kwargs, tokens, skip_before=start, skip_after=seq_len if partial else None
+        )
         if model.num_devices > 1:
             if start:
                 raise ValueError("prefix resume is single-device only")
             return self._prefill_forward_tp(model, tokens, page_table, prompt_lens, vision_tokens=vision_tokens)
-        seq_len = int(prompt_lens[0]) if prompt_lens is not None else tokens.shape[1]
         traced = dflash or kwargs.get("enable_trace", False)
         if partial and seq_len % _PREFILL_WARMUP_CHUNK:
             raise ValueError(f"an intermediate prefill chunk must end on a {_PREFILL_WARMUP_CHUNK}-token boundary")
@@ -873,9 +877,12 @@ class Qwen36ForCausalLM(Generator, SupportsMultiModal):
         serving = self._shared
         full = [(key, slot, int(token), [int(t) for t in drafts], int(position), table, int(cap))
                 for slot, (key, token, drafts, position, table, cap) in enumerate(rows)]
-        plan = serving.plan(full)
-        if not any(row[3] for row in full) and not plan[1]:
-            return None
+        if any(row[3] for row in full):
+            plan = None
+        else:
+            plan = serving.plan(full)
+            if not plan[1]:
+                return None
         if sampling is not None and not self.shared_sampling_available():
             raise ValueError("sampled shared rounds need the exact device sampler")
         self._foreign_trace_ran = True

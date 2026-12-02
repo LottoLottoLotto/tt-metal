@@ -80,9 +80,13 @@ def _prefill_projection_program_config(tokens, input_dim, output_dim):
     config = tp_common.create_prefill_mlp_matmul_program_config(
         tokens, input_dim, output_dim, max_cols=11, tuning=tuning
     )
-    config.out_block_h = 1
+    if config.per_core_M > 7:
+        # Round per_core_M up to a multiple of 7 (e.g. 13 -> 14 at T=4096) so out_block_h=7 avoids 13x weight re-read.
+        config.per_core_M = ((config.per_core_M + 6) // 7) * 7
+    config.out_block_h = max(h for h in range(1, min(config.per_core_M, 7) + 1) if config.per_core_M % h == 0)
+    w_cap = 8 if config.out_block_h > 1 else 16
     config.out_block_w = max(
-        width for width in range(config.out_subblock_w, min(16, config.per_core_N) + 1, config.out_subblock_w)
+        width for width in range(config.out_subblock_w, min(w_cap, config.per_core_N) + 1, config.out_subblock_w)
         if config.per_core_N % width == 0
     )
     return config
@@ -684,15 +688,17 @@ def gated_deltanet_forward_ttnn(
             and weight.dtype == ttnn.bfloat8_b and weight.layout == ttnn.TILE_LAYOUT
             and weight.memory_config() == ttnn.DRAM_MEMORY_CONFIG
             and x.layout == ttnn.TILE_LAYOUT and not x.is_sharded()
-            and ((weight.shape[-1] == 5120 and x.dtype == ttnn.float32)
+            and ((weight.shape[-1] == 5120 and x.dtype in (ttnn.float32, ttnn.bfloat16))
                  or (weight.shape[-1] == 16512 and T >= 256 and x.dtype == ttnn.bfloat16))
             and ckc is not None and ckc.math_fidelity == ttnn.MathFidelity.LoFi
-            and ckc.fp32_dest_acc_en and not ckc.packer_l1_acc
+            and ckc.fp32_dest_acc_en
             and ttnn.device.is_blackhole(device)
             and (not isinstance(device, ttnn.MeshDevice) or device.get_num_devices() == 1)
             and device.compute_with_storage_grid_size().x == 11
             and device.compute_with_storage_grid_size().y == 10
         ):
+            if x.dtype == ttnn.float32:
+                x = ttnn.typecast(x, ttnn.bfloat16, memory_config=mc)
             program_config = _prefill_projection_program_config(T, int(weight.shape[-2]), int(weight.shape[-1]))
         if T == 1 and B > 1:
             x = ttnn.reshape(x, [1, 1, B, x.shape[-1]])
@@ -822,13 +828,18 @@ def gated_deltanet_forward_ttnn(
                 valid_len=valid_len,
             )
             new_fused_conv_state = new_fused_conv_state_raw
-            # Per-stream conv states for decode handoff
-            new_conv_q = new_fused_conv_state_raw[:, :, :q_dim]
-            new_conv_q = ttnn.to_layout(new_conv_q, ttnn.TILE_LAYOUT)
-            new_conv_k = new_fused_conv_state_raw[:, :, q_dim : q_dim + k_dim]
-            new_conv_k = ttnn.to_layout(new_conv_k, ttnn.TILE_LAYOUT)
-            new_conv_v = new_fused_conv_state_raw[:, :, q_dim + k_dim :]
-            new_conv_v = ttnn.to_layout(new_conv_v, ttnn.TILE_LAYOUT)
+            if os.environ.get("QWEN_GDN_FRONTEND_FUSED") == "1":
+                new_conv_q = None
+                new_conv_k = None
+                new_conv_v = None
+            else:
+                # Per-stream conv states for decode handoff
+                new_conv_q = new_fused_conv_state_raw[:, :, :q_dim]
+                new_conv_q = ttnn.to_layout(new_conv_q, ttnn.TILE_LAYOUT)
+                new_conv_k = new_fused_conv_state_raw[:, :, q_dim : q_dim + k_dim]
+                new_conv_k = ttnn.to_layout(new_conv_k, ttnn.TILE_LAYOUT)
+                new_conv_v = new_fused_conv_state_raw[:, :, q_dim + k_dim :]
+                new_conv_v = ttnn.to_layout(new_conv_v, ttnn.TILE_LAYOUT)
         elif fused_conv_state_split is not None:
             # Split-state decode (no slice+to_layout)
             conv_fn = _causal_conv1d_decode_t1_split_inplace if use_inplace_state else _causal_conv1d_decode_t1_split

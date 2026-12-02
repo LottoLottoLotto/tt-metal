@@ -30,7 +30,7 @@ QKV_DTYPE = ttnn.bfloat16 if _PRECISION == "bf16" else None
 # accurate against an FP32 reference tower with BFP8 operands, and 1.2x slower).
 HIFI_CFG = (
     ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
     )
     if os.environ.get("QWEN36_VISION_HIFI") == "1"
     else None
@@ -62,12 +62,13 @@ def linear(x, w, *, bias=None, activation=None, dtype=None, compute_kernel_confi
     n = w.shape[-1]
     k_tiles, n_tiles = k // 32, math.ceil(n / 32)
     per_core_n = math.ceil(n_tiles / grid[0])
+    out_subblock_w = next(w for w in (4, 2, 1) if per_core_n % w == 0)
     in0_block_w = next(d for d in (4, 3, 2, 1) if k_tiles % d == 0 and d * per_core_n <= MAX_IN1_TILES)
     cfg = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=grid,
         in0_block_w=in0_block_w,
         out_subblock_h=1,
-        out_subblock_w=1,
+        out_subblock_w=out_subblock_w,
         per_core_M=1,
         per_core_N=per_core_n,
         transpose_mcast=False,

@@ -60,6 +60,7 @@ elif os.environ.get("QWEN36_OPTIMIZED_27B") == "1":
         ("QWEN36_IN0_MCAST_CHUNK_TILES", "32"),
         ("QWEN36_MLP_DOWN_DUAL_NOC", "1"),
         ("QWEN36_PROJ_O_ROTATING_COLS", "2"),
+        ("QWEN36_PROJ_O_DUAL_NOC", "1"),
         ("QWEN36_WEIGHT_PREFETCH", "proj_o"),
     ):
         os.environ.setdefault(_flag, _value)

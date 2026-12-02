@@ -133,11 +133,11 @@ class NativeDFlash:
         if grid.x < 8 or grid.y < 8:
             raise ValueError("Native DFlash requires at least an 8x8 worker grid")
         self.compute = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-            fp32_dest_acc_en=True, packer_l1_acc=False,
+            math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=True,
         )
         self.sdpa_config = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=(8, 8), exp_approx_mode=False,
+            compute_with_storage_grid_size=(grid.x, grid.y), exp_approx_mode=False,
             q_chunk_size=32, k_chunk_size=32,
         )
         self._matmul_configs = {}
@@ -157,7 +157,7 @@ class NativeDFlash:
         # packed MLP-down path (QWEN36_MLP_DOWN_REQUIRE_PACKED), so a BFP4 draft down_proj
         # accumulates in the FP32 destination without packer L1 accumulation.
         self.linear_compute = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
             fp32_dest_acc_en=True, packer_l1_acc=True,
         )
         self.down_bfp4_compute = ttnn.WormholeComputeKernelConfig(
@@ -336,10 +336,10 @@ class NativeDFlash:
         rows = int(features.shape[-2])
         depth, width = int(weight.shape[-2]) // 32, int(weight.shape[-1]) // 32
         m_tiles = rows // 32
-        grid_x, grid_y = 10, 8
+        grid_x, grid_y = 10, 10
         per_core_m = -(-m_tiles // grid_y)
         per_core_n = -(-width // grid_x)
-        out_block_w = next(w for w in (8, 4, 2, 1) if per_core_n % w == 0)
+        out_block_w = next(w for w in (4, 2, 1) if per_core_n % w == 0)
         config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
             compute_with_storage_grid_size=(grid_x, grid_y),
             in0_block_w=max(d for d in range(1, 9) if depth % d == 0),

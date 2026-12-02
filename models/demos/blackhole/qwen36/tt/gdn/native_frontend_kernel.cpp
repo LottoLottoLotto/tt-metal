@@ -297,43 +297,56 @@ void kernel_main() {
     constexpr bool bias_is_dram = get_named_compile_time_arg_val("bias_is_dram") == 1;
     constexpr uint32_t kSlots = 4;
     constexpr uint32_t num_groups = (num_tokens + kSlots - 1) / kSlots;
+    const uint32_t max_slots = num_tokens < kSlots ? num_tokens : kSlots;
     Noc noc;
-    for (uint32_t group = 0; group < num_groups; ++group) {
-        const uint32_t first = group * kSlots;
-        const uint32_t slots = num_tokens - first < kSlots ? num_tokens - first : kSlots;
-        cb_reserve_back(kWeightCb, 5);
-        const uint32_t weight_dst = get_write_ptr(kWeightCb);
-        noc.async_write_zeros(CircularBuffer(kWeightCb), 5 * kTileBytes);
-        noc.write_zeros_l1_barrier();
+    cb_reserve_back(kWeightCb, 5);
+    const uint32_t weight_dst = get_write_ptr(kWeightCb);
+    noc.async_write_zeros(CircularBuffer(kWeightCb), 5 * kTileBytes);
+    noc.write_zeros_l1_barrier();
+    for (uint32_t tap = 0; tap < 5; ++tap) {
+        const uint32_t address = get_common_arg_val<uint32_t>(tap);
+        const uint32_t dst = weight_dst + tap * kTileBytes;
+        for (uint32_t dim_tile = 0; dim_tile < 4; ++dim_tile) {
+            uint64_t src;
+            if (tap < 4) {
+                src = get_noc_addr(flat_head / 32 + dim_tile,
+                    TensorAccessor(tensor_accessor::make_interleaved_dspec<tap_is_dram>(), address, kTileBytes));
+            } else {
+                src = get_noc_addr(flat_head / 32 + dim_tile,
+                    TensorAccessor(tensor_accessor::make_interleaved_dspec<bias_is_dram>(), address, kTileBytes));
+            }
+            const uint32_t dst_row0 = dim_tile * 2;
+            noc_async_read(src, dst + tile_row_offset(dst_row0, false), 64);
+            noc_async_read(src + 512, dst + tile_row_offset(dst_row0, true), 64);
+        }
+    }
+    noc_async_read_barrier();
+    if (max_slots > 1) {
         for (uint32_t tap = 0; tap < 5; ++tap) {
-            const uint32_t address = get_common_arg_val<uint32_t>(tap);
             const uint32_t dst = weight_dst + tap * kTileBytes;
             for (uint32_t dim_tile = 0; dim_tile < 4; ++dim_tile) {
-                uint64_t src;
-                if (tap < 4) {
-                    src = get_noc_addr(flat_head / 32 + dim_tile,
-                        TensorAccessor(tensor_accessor::make_interleaved_dspec<tap_is_dram>(), address, kTileBytes));
-                } else {
-                    src = get_noc_addr(flat_head / 32 + dim_tile,
-                        TensorAccessor(tensor_accessor::make_interleaved_dspec<bias_is_dram>(), address, kTileBytes));
-                }
-                for (uint32_t s = 0; s < slots; ++s) {
-                    const uint32_t dst_row = 8 * s + dim_tile * 2;
-                    // Even destination rows are 64B aligned. Only their first half-row is used.
-                    noc_async_read(src, dst + tile_row_offset(dst_row, false), 64);
-                    noc_async_read(src + 512, dst + tile_row_offset(dst_row, true), 64);
+                const uint32_t r0 = dim_tile * 2;
+                const uint32_t* s_lo = reinterpret_cast<const uint32_t*>(dst + tile_row_offset(r0, false));
+                const uint32_t* s_hi = reinterpret_cast<const uint32_t*>(dst + tile_row_offset(r0, true));
+                for (uint32_t s = 1; s < max_slots; ++s) {
+                    const uint32_t dr = 8 * s + r0;
+                    uint32_t* d_lo = reinterpret_cast<uint32_t*>(dst + tile_row_offset(dr, false));
+                    uint32_t* d_hi = reinterpret_cast<uint32_t*>(dst + tile_row_offset(dr, true));
+                    for (uint32_t w = 0; w < 16; ++w) {
+                        d_lo[w] = s_lo[w];
+                        d_hi[w] = s_hi[w];
+                    }
                 }
             }
         }
-        noc_async_read_barrier();
-        cb_push_back(kWeightCb, 5);
     }
+    cb_push_back(kWeightCb, 5);
 #elif defined(COMPILE_FOR_TRISC)
     constexpr uint32_t num_groups = (num_tokens + 3) / 4;
-    for (uint32_t group = 0; group < num_groups; ++group) {
     unary_op_init_common(kInputCb, kScratchCb);
-    cb_wait_front(kInputCb, 4);
     cb_wait_front(kWeightCb, 5);
+    for (uint32_t group = 0; group < num_groups; ++group) {
+    cb_wait_front(kInputCb, 4);
 
     // ttnn.multiply uses the precise SFPU binary path for BF16. Preserve its
     // per-op BF16 boundaries and leave the baseline BF16 adds on the FPU.
@@ -413,7 +426,7 @@ void kernel_main() {
     cb_push_back(kOutputCb, 1);
 
     cb_pop_front(kInputCb, 4);
-    cb_pop_front(kWeightCb, 5);
     }
+    cb_pop_front(kWeightCb, 5);
 #endif
 }

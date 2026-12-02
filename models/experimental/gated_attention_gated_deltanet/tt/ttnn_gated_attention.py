@@ -24,7 +24,9 @@ def _bounded_projection_program_config(tokens, input_dim, output_dim):
     config = tp_common.create_prefill_mlp_matmul_program_config(
         tokens, input_dim, output_dim, max_cols=11, tuning=tuning
     )
-    config.out_block_h = 1
+    if config.per_core_M > 7:
+        config.per_core_M = ((config.per_core_M + 6) // 7) * 7
+    config.out_block_h = max(h for h in range(1, min(config.per_core_M, 7) + 1) if config.per_core_M % h == 0)
     config.out_block_w = max(
         width for width in range(config.out_subblock_w, min(8, config.per_core_N) + 1, config.out_subblock_w)
         if config.per_core_N % width == 0
@@ -194,11 +196,16 @@ def _get_flexible_sdpa_program_config(device):
     with L1 in the paged chunked-SDPA path on a given prompt length.
     """
     from models.demos.blackhole.qwen36.tt.attention.config import optimized_27b_attention
-    qk = 64 if optimized_27b_attention() or _os.environ.get("QWEN9B_SDPA_QK64") == "1" else 128
+    if _os.environ.get("QWEN9B_SDPA_QK64") == "1":
+        q_chunk, k_chunk = 64, 64
+    elif optimized_27b_attention():
+        q_chunk, k_chunk = 64, 128
+    else:
+        q_chunk, k_chunk = 128, 128
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
-        q_chunk_size=qk,
-        k_chunk_size=qk,
+        q_chunk_size=q_chunk,
+        k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
 
@@ -232,7 +239,7 @@ def _get_sdpa_compute_kernel_config():
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=False,
+        packer_l1_acc=True,
     )
 
 

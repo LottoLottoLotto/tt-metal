@@ -188,6 +188,8 @@ class SharedRounds:
         features = self.features[width]
         x = model.embd(tokens)
         gdn_index = 0
+        pre_normed = None
+        last_idx = len(model.layers) - 1
         for index, layer in enumerate(model.layers):
             previous = x
             users = None
@@ -195,8 +197,14 @@ class SharedRounds:
                 users = ("groups", (decoder.recurrent[gdn_index], decoder.conv[gdn_index],
                                     self.candidate_states[gdn_index], self.candidate_convs[gdn_index], self.row_map))
                 gdn_index += 1
-            x = layer.users_forward(x, cos, sin, positions, table, groups, users,
-                                    final_norm=model.verify_final_norm(index))
+            next_norm = model.layers[index + 1].attention_norm if index < last_idx else None
+            out = layer.users_forward(x, cos, sin, positions, table, groups, users,
+                                      final_norm=model.verify_final_norm(index),
+                                      pre_normed=pre_normed, next_norm=next_norm)
+            if next_norm is not None:
+                x, pre_normed = out
+            else:
+                x, pre_normed = out, None
             ttnn.deallocate(previous)
             if index in features:
                 ttnn.copy(x, features[index])

@@ -69,15 +69,24 @@ class TargetVerifier:
                 for group in verify_row_groups(self.rows)
             )
         candidates = []
+        pre_normed = None
+        last_idx = len(self.model.layers) - 1
         for index, layer in enumerate(self.model.layers):
             previous = x
             final_norm = self.model.verify_final_norm(index)
+            next_norm = self.model.layers[index + 1].attention_norm if index < last_idx else None
             if self.direct_kv:
-                x, candidate = layer.verify_many(x, cos, sin, self.positions, self.page_table,
-                                                 verify_rows=rows, verify_groups=groups, final_norm=final_norm)
+                out = layer.verify_many(x, cos, sin, self.positions, self.page_table,
+                                        verify_rows=rows, verify_groups=groups, final_norm=final_norm,
+                                        pre_normed=pre_normed, next_norm=next_norm)
             else:
-                x, candidate = layer.verify_many(x, cos, sin, self.positions, self.page_table,
-                                                 final_norm=final_norm)
+                out = layer.verify_many(x, cos, sin, self.positions, self.page_table,
+                                        final_norm=final_norm, pre_normed=pre_normed, next_norm=next_norm)
+            if next_norm is not None:
+                x, candidate, pre_normed = out
+            else:
+                x, candidate = out
+                pre_normed = None
             ttnn.deallocate(previous)
             if index in self.features:
                 ttnn.copy(x, self.features[index])

@@ -34,14 +34,19 @@ void mm(uint32_t a, uint32_t b, uint32_t out, uint32_t Mt, uint32_t Kt, uint32_t
     reconfig_data_format(b, a);
     matmul_init(a, b, 0);
     for (uint32_t m = 0; m < Mt; ++m) {
-        for (uint32_t n = 0; n < Nt; ++n) {
+        for (uint32_t n0 = 0; n0 < Nt; n0 += 4) {
+            const uint32_t chunk = (Nt - n0 < 4) ? (Nt - n0) : 4;
             tile_regs_acquire();
-            for (uint32_t k = 0; k < Kt; ++k) {
-                matmul_tiles(a, b, m * Kt + k, k * Nt + n, 0);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                for (uint32_t k = 0; k < Kt; ++k) {
+                    matmul_tiles(a, b, m * Kt + k, k * Nt + n0 + j, j);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, out, m * Nt + n);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                pack_tile(j, out, m * Nt + n0 + j);
+            }
             tile_regs_release();
         }
     }
@@ -57,16 +62,21 @@ void ew(uint32_t a, uint32_t b, uint32_t out, uint32_t count, bool subtract) {
     } else {
         add_tiles_init(a, b);
     }
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i0 = 0; i0 < count; i0 += 4) {
+        const uint32_t chunk = (count - i0 < 4) ? (count - i0) : 4;
         tile_regs_acquire();
-        if (subtract) {
-            sub_tiles(a, b, i, i, 0);
-        } else {
-            add_tiles(a, b, i, i, 0);
+        for (uint32_t j = 0; j < chunk; ++j) {
+            if (subtract) {
+                sub_tiles(a, b, i0 + j, i0 + j, j);
+            } else {
+                add_tiles(a, b, i0 + j, i0 + j, j);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out, i);
+        for (uint32_t j = 0; j < chunk; ++j) {
+            pack_tile(j, out, i0 + j);
+        }
         tile_regs_release();
     }
     cb_push_back(out, count);
@@ -77,12 +87,17 @@ void scalar_mul(uint32_t a, uint32_t scalar, uint32_t out, uint32_t count) {
     pack_reconfig_data_format(out);
     reconfig_data_format(a, scalar);
     mul_tiles_bcast_scalar_init_short(a, scalar);
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i0 = 0; i0 < count; i0 += 4) {
+        const uint32_t chunk = (count - i0 < 4) ? (count - i0) : 4;
         tile_regs_acquire();
-        mul_tiles_bcast_scalar(a, scalar, i, 0, 0);
+        for (uint32_t j = 0; j < chunk; ++j) {
+            mul_tiles_bcast_scalar(a, scalar, i0 + j, 0, j);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out, i);
+        for (uint32_t j = 0; j < chunk; ++j) {
+            pack_tile(j, out, i0 + j);
+        }
         tile_regs_release();
     }
     cb_push_back(out, count);
@@ -109,12 +124,17 @@ void multiply_tiles(uint32_t a, uint32_t b, uint32_t out, uint32_t count) {
     pack_reconfig_data_format(out);
     reconfig_data_format(a, b);
     mul_tiles_init(a, b);
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i0 = 0; i0 < count; i0 += 4) {
+        const uint32_t chunk = (count - i0 < 4) ? (count - i0) : 4;
         tile_regs_acquire();
-        mul_tiles(a, b, i, i, 0);
+        for (uint32_t j = 0; j < chunk; ++j) {
+            mul_tiles(a, b, i0 + j, i0 + j, j);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out, i);
+        for (uint32_t j = 0; j < chunk; ++j) {
+            pack_tile(j, out, i0 + j);
+        }
         tile_regs_release();
     }
     cb_push_back(out, count);
@@ -320,12 +340,17 @@ void kernel_main() {
         pack_reconfig_data_format(cb_kcol);
         reconfig_data_format_srca(cb_k);
         transpose_init(cb_k);
-        for (uint32_t k = 0; k < Kt; ++k) {
+        for (uint32_t k0 = 0; k0 < Kt; k0 += 4) {
+            const uint32_t chunk = (Kt - k0 < 4) ? (Kt - k0) : 4;
             tile_regs_acquire();
-            transpose_tile(cb_k, k, 0);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                transpose_tile(cb_k, k0 + j, j);
+            }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_kcol, k);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                pack_tile(j, cb_kcol, k0 + j);
+            }
             tile_regs_release();
         }
         cb_push_back(cb_kcol, Kt);
@@ -341,13 +366,18 @@ void kernel_main() {
         pack_reconfig_data_format(cb_newstate);
         reconfig_data_format(cb_decayed, cb_outer);
         add_tiles_init(cb_decayed, cb_outer);
-        for (uint32_t i = 0; i < kv; ++i) {
+        for (uint32_t i0 = 0; i0 < kv; i0 += 4) {
+            const uint32_t chunk = (kv - i0 < 4) ? (kv - i0) : 4;
             tile_regs_acquire();
-            add_tiles(cb_decayed, cb_outer, i, i, 0);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                add_tiles(cb_decayed, cb_outer, i0 + j, i0 + j, j);
+            }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_newstate, i);
-            pack_tile(0, cb_final, i);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                pack_tile(j, cb_newstate, i0 + j);
+                pack_tile(j, cb_final, i0 + j);
+            }
             tile_regs_release();
         }
         cb_push_back(cb_newstate, kv);

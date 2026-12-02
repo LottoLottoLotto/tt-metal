@@ -409,7 +409,7 @@ class Qwen36Model:
         self.vision_model = DropInVisionTransformer(reference_visual, vision_args, dtype=dtype, debug=debug)
         return self.vision_model
 
-    def get_visual_features(self, token_ids, images=None, videos=None, skip_before=0):
+    def get_visual_features(self, token_ids, images=None, videos=None, skip_before=0, skip_after=None):
         """Run the vision tower over a single user's images and/or videos.
 
         Mirrors the HF reference's ``get_image_features`` / ``get_video_features`` seams, then the
@@ -453,7 +453,9 @@ class Qwen36Model:
             for t, h, w in grids:
                 count = t * h * w // merge
                 item_rows = at[row : row + count]
-                if int(positions[item_rows[-1]]) >= skip_before:
+                if int(positions[item_rows[-1]]) >= skip_before and (
+                    skip_after is None or int(positions[item_rows[0]]) < skip_after
+                ):
                     rows[item_rows] = self.vision_model.encode(
                         pixels[patch : patch + t * h * w], torch.tensor([[t, h, w]])
                     )
@@ -1773,14 +1775,22 @@ class Qwen36Model:
             # Keep serving slots in one physical M tile throughout decode. TP requires
             # this layout; single-device batching uses it to avoid one padded tile per slot.
             x = ttnn.reshape(x, (1, 1, x.shape[0] * x.shape[1], x.shape[-1]))
+        fuse_next = (
+            self.num_devices == 1
+            and os.environ.get("QWEN36_GENERIC_BASELINE") != "1"
+            and x.shape[0] == 1
+        )
+        pre_normed = None
+        last_idx = len(self.layers) - 1
         for i, layer in enumerate(self.layers):
             final_norm = (
                 self._final_norm_residual_decode
-                if self._fuse_final_residual_norm and i == len(self.layers) - 1
+                if self._fuse_final_residual_norm and i == last_idx
                 else None
             )
+            next_norm = self.layers[i + 1].attention_norm if (fuse_next and i < last_idx) else None
             if layer.is_full_attention:
-                x = layer.forward(
+                out = layer.forward(
                     x,
                     cos,
                     sin,
@@ -1788,9 +1798,17 @@ class Qwen36Model:
                     page_table=page_table,
                     mode="decode",
                     final_norm=final_norm,
+                    pre_normed=pre_normed,
+                    next_norm=next_norm,
                 )
             else:
-                x = layer.forward(x, mode="decode", final_norm=final_norm)
+                out = layer.forward(
+                    x, mode="decode", final_norm=final_norm, pre_normed=pre_normed, next_norm=next_norm
+                )
+            if next_norm is not None:
+                x, pre_normed = out
+            else:
+                x, pre_normed = out, None
         if not self._fuse_final_residual_norm:
             x = self._final_norm_decode(x)
         self._store_last_hidden(x)
@@ -3243,11 +3261,13 @@ class Qwen36Model:
         if trace_id is not None and actual_len >= self._bucket_min_len():
             self._stage_bucket_inputs(token_buf, page_table, actual_len, chunk_start, bucket, variant[1])
             ttnn.execute_trace(self.device, trace_id, cq_id=0, blocking=False)
-            # Enqueued behind the replay; its host dispatch overlaps the device work.
+            # Read the 1-row first-token logits before enqueuing drafter feature commit so TTFT
+            # does not wait for the drafter context projection (which runs async behind it on CQ0).
+            out = self._mb_outputs[variant].cpu()
             features = getattr(self, "prefill_features", None)
             if features is not None:
                 features.commit(chunk_start, actual_len, bucket)
-            return self._mb_outputs[variant].cpu()
+            return out
 
         hidden = self._forward_prefill_chunk_masked(
             token_buf, actual_len, chunk_start, page_table, bucket, flex_sdpa=flex_sdpa, vision_tokens=vision_tokens

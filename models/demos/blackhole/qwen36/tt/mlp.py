@@ -33,19 +33,25 @@ def _packed_prefill_program_config(tokens, k, n):
     FP32 partials). Rows exceeding 2048 fall back to the auto-selected 2D config.
     """
     m_tiles, n_tiles = (tokens + 31) // 32, n // 32
-    grid_x = 8 if n_tiles % 8 == 0 and n_tiles % 10 != 0 else 10
-    grid_y = 10
-    per_core_m = (m_tiles + grid_y - 1) // grid_y
-    per_core_n = (n_tiles + grid_x - 1) // grid_x
-    out_block_w = next(width for width in (8, 4, 2, 1) if per_core_n % width == 0)
+    if n_tiles == 1088:
+        grid_x, grid_y = 11, 10
+        per_core_m = (m_tiles + grid_y - 1) // grid_y
+        per_core_n = 100
+        out_block_w = 4
+    else:
+        grid_x = 8 if n_tiles % 8 == 0 and n_tiles % 10 != 0 else 10
+        grid_y = 10
+        per_core_m = (m_tiles + grid_y - 1) // grid_y
+        per_core_n = (n_tiles + grid_x - 1) // grid_x
+        out_block_w = next(width for width in (8, 4, 2, 1) if per_core_n % width == 0)
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=(grid_x, grid_y),
         in0_block_w=8 if (k // 32) % 8 == 0 else 4,
         out_subblock_h=1,
         out_subblock_w=4 if out_block_w % 4 == 0 else out_block_w,
-        out_block_h=per_core_m if per_core_m <= 7 else 1,
+        out_block_h=per_core_m if per_core_m <= 7 else max(h for h in range(1, 8) if (((per_core_m + 6) // 7) * 7) % h == 0),
         out_block_w=out_block_w,
-        per_core_M=per_core_m,
+        per_core_M=per_core_m if per_core_m <= 7 else ((per_core_m + 6) // 7) * 7,
         per_core_N=per_core_n,
         transpose_mcast=False,
         fused_activation=None,
@@ -413,7 +419,7 @@ class Qwen36MLP:
         self._fuse_gateup_agmm = tpc.mlp_gateup_agmm_enabled(self.num_devices)
         self.weights = load_mlp_weights(mesh_device, state_dict, tensor_cache_path, args=args)
         self.compute_kernel_config = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=False
+            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=True
         )
         # fuse_swiglu AGMM: fp32 acc (subblock_w=4) to match GDN/attn in-proj.
         self.compute_kernel_config_agmm = ttnn.WormholeComputeKernelConfig(
@@ -612,7 +618,7 @@ class Qwen36MLP:
             gate_up = prefill_linear(x, w.w_gate_up_dense)
             if (
                 w.w_gate_up_dense_packed is not None
-                and len(gate_up.shape) == 3 and int(gate_up.shape[-1]) == 34816 and T % 32 == 0 and T >= 256
+                and len(gate_up.shape) == 3 and int(gate_up.shape[-1]) == 34816 and T % 32 == 0 and T >= 128
                 and tuple(gate_up.padded_shape) == tuple(gate_up.shape)
             ):
                 # One exact kernel for slice(up) + slice(gate) + silu + mul (see fused_swiglu).
