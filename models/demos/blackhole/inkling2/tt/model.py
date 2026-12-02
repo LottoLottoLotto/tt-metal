@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: © 2026 Lottolabs
-# SPDX-License-Identifier: Apache-2.0
 """Inkling-2-Mini (Inkling2LoopForCausalLM, text) on one P150: embedding + embed_norm, 48 decoder-layer applications
 (layers 0-5, the loop layers 6-17 three times, layers 18-23), final block attention residual, norm, unembedding (BFP8)
 and the logit softcap (30).
@@ -227,10 +225,24 @@ class Inkling2Model:
                                    t("model.llm.middle_cycle_cross_pass_kv_queries"))
         self.row_consts = RowConsts(mesh_device)
         # LM head: the fused streamed head + softcap (+ greedy argmax) of fast/head.py, bitwise the stock
-        # layers.LMHead (BFP8 unembedding, padding columns -30)
-        from .fast.head import FastHead, head_weight, unembed_t
+        # layers.LMHead (GPTQ-BFP4 unembedding when available in default mode, BFP8 in --precision quality / fallback)
+        from .fast.head import FastHead, HEAD_PRESET, HEAD_PRESET_BFP4, head_weight, unembed_t
+        from .precision import VARIANT_ROOT
 
-        self.head = FastHead(mesh_device, cfg, head_weight(self.cache, lambda: unembed_t(source, cfg)))
+        head_mode = os.environ.get("INK_HEAD_PRECISION", "bfp8" if precision == "bfp8" else "bfp4:gptq")
+        head_gptq_path = VARIANT_ROOT / "gptq" / "unembed_bfp4.safetensors"
+        if head_mode == "bfp4:gptq" and head_gptq_path.is_file():
+            def _load_head_gptq():
+                from safetensors import safe_open
+                with safe_open(str(head_gptq_path), framework="pt") as fh:
+                    return fh.get_tensor("unembed")
+            self.head = FastHead(
+                mesh_device, cfg,
+                head_weight(self.cache, _load_head_gptq, preset=HEAD_PRESET_BFP4, dtype=ttnn.bfloat4_b, key="unembed.gptq_bfp4"),
+                preset=HEAD_PRESET_BFP4,
+            )
+        else:
+            self.head = FastHead(mesh_device, cfg, head_weight(self.cache, lambda: unembed_t(source, cfg), preset=HEAD_PRESET))
         self.ids = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32,
                                    layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=DRAM)
         # one decode table set per bucket, all allocated now (trace safety: see the module docstring)

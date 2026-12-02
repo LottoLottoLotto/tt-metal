@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: © 2026 Lottolabs
-# SPDX-License-Identifier: Apache-2.0
 """Fused LM head: logits = 30 tanh((x @ unembed^T) / 30) streamed from DRAM, + the greedy argmax, in one launch.
 
     head = FastHead(device, cfg, head_weight(cache, build))   # stream-layout BFP8 unembedding (WeightCache
@@ -31,6 +29,8 @@ _KERNEL = str(KERNELS / "head_stream.cpp")
 # 2304 x 200064 (K = 72 tiles): 5 workers per DRAM bank, w = 4 columns per subblock, kb = 4 K tiles per block
 # (sweep: c5 1.066 ms, c6 1.118, c8 1.17; the stream alone ~1.04 ms = 470 GB/s)
 HEAD_PRESET = Preset(5, 4, 4, 3, 2)
+# BFP4 unembedding (half the DRAM bytes): 8 workers/bank, w=4 saturates DRAM BW + SFPU (0.606 ms vs 1.063 ms BFP8; 10.639 vs 11.122 ms traced decode)
+HEAD_PRESET_BFP4 = Preset(8, 4, 4, 3, 2)
 
 
 def _bits(f: float) -> int:
@@ -43,10 +43,10 @@ def unembed_t(source, cfg):
     return torch.nn.functional.pad(w, (0, cfg.padded_unembed - cfg.unpadded_vocab))
 
 
-def head_weight(cache, build, preset: Preset = HEAD_PRESET, dtype=ttnn.bfloat8_b):
-    """The stream-layout unembedding on the device (WeightCache "unembed.<layout tag>"); build() -> [H, V_pad] W^T
+def head_weight(cache, build, preset: Preset = HEAD_PRESET, dtype=ttnn.bfloat8_b, key: str = "unembed"):
+    """The stream-layout unembedding on the device (WeightCache "<key>.<layout tag>"); build() -> [H, V_pad] W^T
     torch, called only when the cache misses."""
-    return cached_stream_weight(cache, "unembed", preset, build, dtype)
+    return cached_stream_weight(cache, key, preset, build, dtype)
 
 
 class FastHead:
