@@ -229,7 +229,7 @@ class Inkling2Model:
         from .fast.head import FastHead, HEAD_PRESET, HEAD_PRESET_BFP4, head_weight, unembed_t
         from .precision import VARIANT_ROOT
 
-        head_mode = os.environ.get("INK_HEAD_PRECISION", "bfp8" if precision == "bfp8" else "bfp4:gptq")
+        head_mode = os.environ.get("INK_HEAD_PRECISION", "bfp8")
         head_gptq_path = VARIANT_ROOT / "gptq" / "unembed_bfp4.safetensors"
         if head_mode == "bfp4:gptq" and head_gptq_path.is_file():
             def _load_head_gptq():

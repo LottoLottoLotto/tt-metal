@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: © 2026 Lottolabs
-# SPDX-License-Identifier: Apache-2.0
 """Context profiles and the P150 DRAM plan of Inkling-2-Mini (owner LongCtx; standard library only).
 
 The runtime (inkling2_vllm.py) and the launcher (tools/serve_inkling2.sh, `python3 kvplan.py --max-model-len N`)
@@ -65,7 +63,7 @@ from dataclasses import asdict, dataclass, field
 GiB = 2 ** 30
 NATIVE_MAX = 1_048_576          # hf/config.json text_config.model_max_length
 FAST_MAX = 65_536
-LONG_MAX = 131_072
+LONG_MAX = 524_288
 MIN_LEN = 1024
 MIN_BUCKET = 4096
 BPV = {"bf16": 2.0, "bfp8": 1088 / 1024, "bfp4": 576 / 1024}
@@ -344,6 +342,8 @@ def plan(max_seq_len: int, precision: str | None = None, kv: str | None = None, 
     attn_precision = (attn_precision or env.get("INKLING2_ATTN_PRECISION")
                       or ("bfp8" if quality else DEFAULT_ATTN_PRECISION))
     attn_mod, attn_stream = attn_saving_gib(attn_precision)
+    if batched and p_v == "bfp4" and kv_tokens <= LONG_MAX:
+        p_v = "bfp8"
     kv = kv or env.get("INKLING2_KV") or f"{p_k}:{p_v}"
     k, _, v = kv.partition(":")
     v = v or k
