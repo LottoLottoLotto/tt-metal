@@ -190,11 +190,7 @@ class NativeDFlash:
                 layer["post_norm"] = norm(f"{p}.post_attention_layernorm.weight", 5120)
                 layer["q_norm"] = norm(f"{p}.self_attn.q_norm.weight", 128)
                 layer["k_norm"] = norm(f"{p}.self_attn.k_norm.weight", 128)
-                for name, out_width, in_width in (
-                    ("q_proj", 4096, 5120), ("k_proj", 1024, 5120),
-                    ("v_proj", 1024, 5120), ("o_proj", 5120, 4096),
-                ):
-                    layer[name] = linear(f"{p}.self_attn.{name}.weight", out_width, in_width)
+                layer["o_proj"] = linear(f"{p}.self_attn.o_proj.weight", 5120, 4096)
                 q_raw = raw(f"{p}.self_attn.q_proj.weight", (4096, 5120))
                 k_raw = raw(f"{p}.self_attn.k_proj.weight", (1024, 5120))
                 v_raw = raw(f"{p}.self_attn.v_proj.weight", (1024, 5120))
@@ -229,7 +225,6 @@ class NativeDFlash:
             inverse = 1.0 / (10000000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128))
             positions = torch.arange(262144 + 32, dtype=torch.float32)
             angles = positions[:, None] * inverse[None, :]
-            angles = torch.cat((angles, angles), dim=-1)
             self.cos_table = self._upload(angles.cos().to(torch.bfloat16), row_major=True)
             self.sin_table = self._upload(angles.sin().to(torch.bfloat16), row_major=True)
             self.cache = CommittedKV(device, block_size)
@@ -314,8 +309,11 @@ class NativeDFlash:
         for table in (self.cos_table, self.sin_table):
             embedded = ttnn.embedding(indices, table, layout=ttnn.TILE_LAYOUT,
                                        dtype=ttnn.bfloat16, memory_config=DRAM)
-            embedded = ttnn.reshape(embedded, (1, 1, 32, 128))
-            result.append(embedded[:, :, :rows, :])
+            embedded = ttnn.reshape(embedded, (1, 1, 32, 64))
+            full = ttnn.concat((embedded, embedded), dim=-1, memory_config=DRAM)
+            ttnn.deallocate(embedded)
+            result.append(full[:, :, :rows, :])
+            ttnn.deallocate(full)
         return tuple(result)
 
     @staticmethod
@@ -406,7 +404,9 @@ class NativeDFlash:
         tables = []
         for table in (self.cos_table, self.sin_table):
             embedded = ttnn.embedding(indices, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM)
-            tables.append(ttnn.reshape(embedded, (1, 1, length, 128)))
+            half = ttnn.reshape(embedded, (1, 1, length, 64))
+            tables.append(ttnn.concat((half, half), dim=-1, memory_config=DRAM))
+            ttnn.deallocate(embedded)
         ttnn.deallocate(indices)
         projected = self._project_rows(features, self.fc)
         target_hidden = self._norm_tile_rows(projected, self.hidden_norm)
@@ -415,13 +415,16 @@ class NativeDFlash:
         count_tt = self.cache.host_scalar(valid_length - source_offset)
         offset_tt = self.cache.host_scalar(source_offset)
         self.cache.prepare(start_tt, start_tt, start_tt, count_tt, prefill=True)
-        heads = int(self.layers[0]["k_proj"].shape[-1]) // 128
+        heads = int(self.layers[0]["kv_proj"].shape[-1]) // 256
         for index, layer in enumerate(self.layers):
-            key, value = (
-                ttnn.permute(ttnn.reshape(self._project_rows(target_hidden, layer[name]), (1, length, heads, 128)),
-                             (0, 2, 1, 3), memory_config=DRAM)
-                for name in ("k_proj", "v_proj")
-            )
+            kv = self._project_rows(target_hidden, layer["kv_proj"])
+            k_lin = ttnn.slice(kv, (0, 0, 0, 0), (1, 1, length, heads * 128), memory_config=DRAM)
+            v_lin = ttnn.slice(kv, (0, 0, 0, heads * 128), (1, 1, length, heads * 256), memory_config=DRAM)
+            ttnn.deallocate(kv)
+            key = ttnn.permute(ttnn.reshape(k_lin, (1, length, heads, 128)), (0, 2, 1, 3), memory_config=DRAM)
+            value = ttnn.permute(ttnn.reshape(v_lin, (1, length, heads, 128)), (0, 2, 1, 3), memory_config=DRAM)
+            ttnn.deallocate(k_lin)
+            ttnn.deallocate(v_lin)
             key = self._rope(self._norm(key, layer["k_norm"]), tables)
             self.cache.commit_rows(index, key, value, start_tt, count_tt, offset_tt)
             ttnn.deallocate(key)
