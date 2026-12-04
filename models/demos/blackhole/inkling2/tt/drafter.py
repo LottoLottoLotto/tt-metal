@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: © 2026 Lottolabs
-# SPDX-License-Identifier: Apache-2.0
 """Inkling-2-Mini block drafter (`hf/mtp.safetensors`, DSpark "rnn_hidden" Markov head) on the P150, fused.
 
 Semantics = the CPU reference `ref/drafter/drafter.py` (from vLLM `models/inkling2/nvidia/dspark.py` + the DSpark /
@@ -74,7 +72,6 @@ import torch
 import ttnn
 
 from .common import CK_HIFI2, CK_HIFI4, DRAM, DTYPES, free
-from .config import HF_DIR
 from .fast.decode_matmul import Preset, StreamDecodeMatmul, cached_stream_weight
 from .fast.draft_ops import MarkovArgmax, MarkovRNN, RowMove
 from .fast.residual_norm import ResidualRMSNorm
@@ -129,7 +126,7 @@ def rope_tables(pos: torch.Tensor, head_dim: int = 128, theta: float = 1e6):
 
 
 class Drafter:
-    def __init__(self, device, cfg, cache, max_seq_len: int, hf_dir: str = HF_DIR,
+    def __init__(self, device, cfg, cache, max_seq_len: int, hf_dir: str = "/var/tmp/inkling2-mini/hf",
                  source=None, ctx_widths=(BLOCK, 32), precision: DraftPrecision | None = None,
                  slots: int | None = None, kv_blocks: int | None = None):
         from safetensors import safe_open
@@ -905,11 +902,22 @@ class UserInputs:
         self.pt = {k: [ttnn.from_torch(torch.full((dr.nkv, dr.W), dr.NB * dr.nkv, dtype=torch.int32),
                                        dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                        memory_config=DRAM) for _ in range(MAX_USERS)] for k in kinds}
-        self._pt_rows = {}  # (kind, u) -> host block row last written
+        self._pt_rows = {}  # (kind, u) -> host block row last written (pool: active prefix)
         self._ring_pt = {}  # slot -> cached (blocks, host _hi32 pt tensor)
+        self._ring_slot = [None] * MAX_USERS  # last slot written to ring page table u
         self._last_slots = [None] * MAX_USERS  # last sequence slot written to user index u
         self.anchor_id = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32,
                                          layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM)
+        # preallocated host buffers & precomputed RoPE inv_freq to cut per-cycle CPU overhead
+        mask_row = dr.mask_embed.to(torch.bfloat16).reshape(1, H)
+        self._x0_host = {u: mask_row.expand(BLOCK * u, H).contiguous().clone() for u in range(1, MAX_USERS + 1)}
+        self._sel_host = {u: torch.zeros(BLOCK * u, 32) for u in range(1, MAX_USERS + 1)}
+        self._pos_host = {u: torch.zeros(BLOCK * u, dtype=torch.int64) for u in range(1, MAX_USERS + 1)}
+        self._phys_host = {k: torch.zeros(32, dtype=torch.int32) for k in kinds}
+        self._aid_host = torch.zeros(1, 32, dtype=torch.int32)
+        self._rope_inv = 1.0 / (dr.theta ** (torch.arange(0, D, 2, dtype=torch.float32) / D))
+        self._kv_offs = torch.arange(dr.nkv, dtype=torch.int64)[:, None]
+        self._blk_arange = torch.arange(BLOCK, dtype=torch.int64)
 
     def align_users(self, users):
         """Reorder <= MAX_USERS tuples (r, sel, m) so sequences that already occupy a device slot u stay at u,
@@ -938,48 +946,68 @@ class UserInputs:
         return entry
 
     def write(self, users):
-        """users: U <= 4 tuples (slot, p, anchor, x0 [8, H], sel_row, page_row): user u's block rows at positions
-        p..p+7 of the sequence in `slot` with vLLM page row `page_row` (host int [W]); f_rnn from feature row sel_row
-        of the feats passed to draft_users."""
+        """users: U <= 4 tuples (slot, p, anchor, x0 [8, H] or anchor_row [H], sel_row, page_row): user u's block rows
+        at positions p..p+7 of the sequence in `slot` with vLLM page row `page_row` (host int [W]); f_rnn from feature
+        row sel_row of the feats passed to draft_users."""
         dr = self.dr
         U = len(users)
         if not 1 <= U <= MAX_USERS:
             raise ValueError(f"UserInputs: 1..{MAX_USERS} users, got {U}")
         n, nkv = BLOCK * U, dr.nkv
-        x0 = torch.zeros(n, dr.H, dtype=torch.bfloat16)
-        sel = torch.zeros(n, 32)
-        pos = torch.zeros(n, dtype=torch.int64)
-        phys = {k: torch.zeros(32, dtype=torch.int32) for k in self.pos}
-        aid = torch.zeros(1, 32, dtype=torch.int32)
+        x0 = self._x0_host[U]
+        sel = self._sel_host[U]
+        sel.zero_()
+        pos = self._pos_host[U]
+        phys = self._phys_host
+        for t in phys.values():
+            t.zero_()
+        aid = self._aid_host
+        aid.zero_()
         pairs = []
+        ring_span = RING * PAGE
         for u, (slot, p, anchor, xu, sel_row, page_row) in enumerate(users):
             if not 0 <= slot < dr.S or p < 0 or p + BLOCK > dr.max_seq_len or not 0 <= sel_row < 32:
                 raise ValueError(f"UserInputs: user {u} slot {slot} p {p} sel_row {sel_row} out of range")
-            rows = [r * U + u for r in range(BLOCK)]
-            x0[rows] = torch.as_tensor(xu).to(torch.bfloat16).reshape(BLOCK, dr.H)
-            sel[rows, sel_row] = 1
+            xut = torch.as_tensor(xu).to(torch.bfloat16)
+            if xut.numel() == dr.H:
+                # fast path: only row 0 (anchor) changes; rows 1..7 stay pre-filled mask_embed
+                x0[u] = xut.reshape(dr.H)
+            else:
+                x0[u::U] = xut.reshape(BLOCK, dr.H)
+            sel[u::U, sel_row] = 1
             aid[0, u] = int(anchor)
-            for r in range(BLOCK):
-                pos[r * U + u] = p + r
-                for k in phys:
-                    phys[k][r * U + u] = dr.phys(k, slot, p + r, page_row)
+            pu = p + self._blk_arange
+            pos[u::U] = pu
+            if "ring" in phys:
+                phys["ring"][u:n:U] = (slot * ring_span + (pu % ring_span)).to(torch.int32)
+            if "pool" in phys:
+                pr = page_row if isinstance(page_row, torch.Tensor) else torch.as_tensor(page_row, dtype=torch.int64)
+                b_idx = pu // PAGE
+                valid = b_idx < pr.numel()
+                b_ids = torch.where(valid, pr[torch.clamp(b_idx, max=max(pr.numel() - 1, 0))].to(torch.int64), dr.NB)
+                b_ids = torch.where((b_ids >= 0) & (b_ids <= dr.NB), b_ids, dr.NB)
+                phys["pool"][u:n:U] = (b_ids * PAGE + (pu % PAGE)).to(torch.int32)
             pairs.append((_hi32([p + BLOCK - 1] * BLOCK), self.cur[u]))
             self._last_slots[u] = slot
             for k in self.pt:
                 if k == "ring":
-                    blocks, pt_h = self._ring_entry(slot)
-                    last = self._pt_rows.get((k, u))
-                    if last is None or not torch.equal(last, blocks):
-                        self._pt_rows[(k, u)] = blocks
+                    if self._ring_slot[u] != slot:
+                        _, pt_h = self._ring_entry(slot)
+                        self._ring_slot[u] = slot
                         pairs.append((pt_h, self.pt[k][u]))
                 else:
-                    blocks = dr.page_blocks(page_row)
+                    end_blk = (p + BLOCK - 1) // PAGE + 1
+                    pr = page_row if isinstance(page_row, torch.Tensor) else torch.as_tensor(page_row, dtype=torch.int32)
+                    pref = pr[:end_blk].to(torch.int32)
                     last = self._pt_rows.get((k, u))
-                    if last is None or not torch.equal(last, blocks):
-                        self._pt_rows[(k, u)] = blocks
-                        pt = blocks[None, :] * nkv + torch.arange(nkv, dtype=torch.int64)[:, None]
+                    if last is None or last.numel() < end_blk or not torch.equal(last[:end_blk], pref):
+                        blocks = dr.page_blocks(pr)
+                        self._pt_rows[(k, u)] = pr[:end_blk].to(torch.int32).clone()
+                        pt = blocks[None, :] * nkv + self._kv_offs
                         pairs.append((_hi32(pt), self.pt[k][u]))
-        cos, sin = rope_tables(pos, dr.D, dr.theta)
+        f = pos.to(torch.float32)[:, None] * self._rope_inv[None]
+        cos = torch.cat([f.cos(), f.cos()], -1)
+        sin = torch.cat([f.sin(), f.sin()], -1)
         c, s = _rope_rows(cos, sin)
         bf = lambda t, rows, w: ttnn.from_torch(t.reshape(1, 1, rows, w), dtype=BF16,  # noqa: E731
                                                 layout=ttnn.TILE_LAYOUT)

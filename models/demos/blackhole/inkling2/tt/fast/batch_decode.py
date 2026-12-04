@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: © 2026 Lottolabs
-# SPDX-License-Identifier: Apache-2.0
 """Batched traced decode (tt/NOTES-batch.md section 4): one device step advances every running sequence.
 
     dec = BatchDecoder(model)          # model = Inkling2Model(max_num_seqs=S, kv_blocks=NB); before any capture
@@ -397,14 +395,9 @@ class BatchDecoder:
         self.stats["steps"] += 1
         return self._read_logits(R)[: len(rows)]
 
-    def verify(self, rows: Sequence[BatchRow], after=None) -> list[int]:
-        """Batched speculation: one step over rows that may hold verify groups (a slot's rows consecutive at
-        consecutive positions: its anchor and drafts; `_prepare(groups=True)`) -> the target's token after every
-        row: greedy rows the argmax (no tail: positions do not advance), sampled rows (unpenalized) a device draw at
-        position pos + 1 without history commits (the plain decoder's counter: a seeded row draws what plain decoding
-        draws at that position), R_INEXACT rows redrawn on the host from the row's logits.  after(R): called once the
-        step's device work is enqueued, before the host waits for its tokens (more device work: the drafter
-        context of the rows)."""
+    def verify_submit(self, rows: Sequence[BatchRow], after=None):
+        """Async version of verify(): enqueues main (+ tail + non-blocking read + event + after(R)) and returns
+        (ev, finalize, R, kind).  Calling finalize() waits for `ev` if needed and returns the B target tokens."""
         R, kind = self._prepare(rows, groups=True)
         B = len(rows)
         if R not in self._main:
@@ -421,27 +414,42 @@ class BatchDecoder:
         ev = ttnn.record_event(dev, 0)
         if after is not None:
             after(R)
-        ttnn.event_synchronize(ev)
-        if kind == "greedy":
-            toks = [int(x) for x in ttnn.to_torch(h).reshape(-1)[:R].tolist()]
-            self._tok[:R] = toks
+
+        def finalize() -> list[int]:
+            ttnn.event_synchronize(ev)
+            if kind == "greedy":
+                toks = [int(x) for x in ttnn.to_torch(h).reshape(-1)[:R].tolist()]
+                self._tok[:R] = toks
+                return toks[:B]
+            sel = ttnn.to_torch(h).reshape(MAX_ROWS, 16)[:R, :2].to(torch.int64)
+            toks = [int(x) for x in sel[:, 0].tolist()]
+            redraw = [b for b in range(B) if int(sel[b, 1]) & R_INEXACT and rows[b].sampling is not None]
+            if redraw:
+                lg = self._read_logits(R)
+                for b in redraw:
+                    r = rows[b]
+                    toks[b] = host_sample(lg[b], r.sampling, (), r.prompt, r.pos + 1,
+                                          P_HOST if r.sampling.full else P_SAMPLE)
+                    self.stats["redraws"] += 1
+                # the device token row still holds its inexact draws: a next step whose rows equal the mirror would
+                # not rewrite it and would embed them (step() writes back the same way)
+                self._write_tok(toks + self._tok[R:])
+            else:
+                self._tok[:R] = toks
             return toks[:B]
-        sel = ttnn.to_torch(h).reshape(MAX_ROWS, 16)[:R, :2].to(torch.int64)
-        toks = [int(x) for x in sel[:, 0].tolist()]
-        redraw = [b for b in range(B) if int(sel[b, 1]) & R_INEXACT and rows[b].sampling is not None]
-        if redraw:
-            lg = self._read_logits(R)
-            for b in redraw:
-                r = rows[b]
-                toks[b] = host_sample(lg[b], r.sampling, (), r.prompt, r.pos + 1,
-                                      P_HOST if r.sampling.full else P_SAMPLE)
-                self.stats["redraws"] += 1
-            # the device token row still holds its inexact draws: a next step whose rows equal the mirror would
-            # not rewrite it and would embed them (step() writes back the same way)
-            self._write_tok(toks + self._tok[R:])
-        else:
-            self._tok[:R] = toks
-        return toks[:B]
+
+        return ev, finalize, R, kind
+
+    def verify(self, rows: Sequence[BatchRow], after=None) -> list[int]:
+        """Batched speculation: one step over rows that may hold verify groups (a slot's rows consecutive at
+        consecutive positions: its anchor and drafts; `_prepare(groups=True)`) -> the target's token after every
+        row: greedy rows the argmax (no tail: positions do not advance), sampled rows (unpenalized) a device draw at
+        position pos + 1 without history commits (the plain decoder's counter: a seeded row draws what plain decoding
+        draws at that position), R_INEXACT rows redrawn on the host from the row's logits.  after(R): called once the
+        step's device work is enqueued, before the host waits for its tokens (more device work: the drafter
+        context of the rows)."""
+        _, fin, _, _ = self.verify_submit(rows, after=after)
+        return fin()
 
     def _read_logits(self, R: int) -> torch.Tensor:
         """FP32 [R, unpadded_vocab] logits of the last main replay of bucket R (device untilize + read)."""

@@ -866,6 +866,8 @@ class BatchSpec:
             model.snaps.register(self.dr.slot_tensors())
         self.lookahead = int(os.environ.get("TT_DECODE_LOOKAHEAD", "0")) if lookahead is None else lookahead
         self.seqs = [_Seq() for _ in range(self.S)]
+        self._slot_gen = [0] * self.S
+        self._pending_draft = None
         self.modes = modes  # "auto" | "spec" | "plain" (tests / benches: force a mode)
         self.traces = {}
         self.rate = {}      # (B, mode) -> EWMA tokens / s of decode steps
@@ -938,6 +940,7 @@ class BatchSpec:
             s.reset()
 
     def release(self):
+        self._finish_draft()
         for tid in self.traces.values():
             ttnn.release_trace(self.m.device, tid)
         self.traces.clear()
@@ -951,13 +954,29 @@ class BatchSpec:
 
     # ------------------------------------------------------------------ sequences
     def _slot_reset(self, s: int):
+        self._slot_gen[s] += 1
         self.seqs[s].reset()
+
+    def _finish_draft(self):
+        """Complete any deferred non-blocking draft pass and populate seq.drafts for non-reset slots."""
+        p = self._pending_draft
+        if p is None:
+            return
+        self._pending_draft = None
+        h, ev, meta, U, steps, t0 = p
+        ttnn.event_synchronize(ev)
+        log = ttnn.to_torch(h).reshape(DBLOCK - 1, 32)
+        for u, (slot, m, gen) in enumerate(meta):
+            if self._slot_gen[slot] == gen:
+                self.seqs[slot].drafts = [int(x) for x in log[:m, u]]
+        self.stats["draft_s"] += time.perf_counter() - t0
 
     def prefill(self, token_ids, start: int, slot: int, page_row, at=None) -> torch.Tensor:
         """Batched prefill chunk of slot `slot` (model.prefill) + the drafter context of its rows (context_fill per
         chunk; chunk starts must be 64-aligned: the batched scheduler's chunks start at multiples of 2048).  at(pos):
         model.prefill's chunk-boundary hook (prefix caching publishes the slot's state, drafter rings included: each
         chunk's context_fill runs before the next boundary's at())."""
+        self._finish_draft()
         feats = {}
 
         def tap(app, layer, p, h):
@@ -976,6 +995,7 @@ class BatchSpec:
     def prefill_packed(self, items, Tp: int) -> list[torch.Tensor]:
         """Packed short-prompt prefill of G >= 2 sequences + each sequence's drafter context.
         items = [(token_ids, start, slot, page_row), ...] -> list of last-token logits."""
+        self._finish_draft()
         packed = []
         for token_ids, start, slot, page_row in items:
             self.seqs[slot].reset()
@@ -1078,6 +1098,7 @@ class BatchSpec:
 
     def decode_submit(self, rows, self_feed: bool = False):
         """Async plain batched step (when can_async_plain(rows) holds): returns (ev, finalize, R, kind)."""
+        self._finish_draft()
         B = len(rows)
         st = self.stats
         st["steps"] += 1
@@ -1123,6 +1144,62 @@ class BatchSpec:
 
         return ev, finalize, R, kind
 
+    def can_async_spec(self, rows) -> bool:
+        """True when BatchSpec needs a device verify step in spec mode (safe for async verify + deferred draft)."""
+        if all(self.seqs[r.slot].queue for r in rows):
+            return False
+        all_ok = all(self._eligible(r) for r in rows)
+        mode = self._mode(len(rows)) if all_ok else "plain"
+        return mode == "spec"
+
+    def decode_spec_submit(self, rows):
+        """Async speculative verify step (when can_async_spec(rows) holds): returns (ev, finalize, R, kind).
+        Verify + drafter context run asynchronously on device; finalize() runs acceptance, pushes emitted tokens
+        into seq.queue, enqueues the next draft non-blocking, and returns the first token of each row."""
+        B = len(rows)
+        st = self.stats
+        st["steps"] += 1
+        step_no = st["steps"]
+        for r in rows:
+            seq = self.seqs[r.slot]
+            if seq.queue:
+                q = seq.queue[0]
+                if (q[0], q[1]) != (int(r.pos), int(r.token)):
+                    raise RuntimeError(f"batched spec: slot {r.slot} queue holds ({q[1]}, {q[0]}), vLLM sent "
+                                       f"({r.token}, {r.pos})")
+            elif seq.front != int(r.pos) or seq.anchor != int(r.token):
+                self._slot_gen[r.slot] += 1
+                seq.front, seq.anchor, seq.drafts = int(r.pos), int(r.token), []
+        part = [r for r in rows if len(self.seqs[r.slot].queue) < self.QCAP]
+        vrows, groups, cap, ctx, t0 = self._step_prepare(part, "spec")
+        if len(vrows) == len(groups):
+            ev, fin, R, kind = self.dec.step_submit(vrows, after=ctx, self_feed=False)
+        else:
+            ev, fin, R, kind = self.dec.verify_submit(vrows, after=ctx)
+        done = False
+        cached_out = None
+
+        def finalize() -> list[int]:
+            nonlocal done, cached_out
+            if done:
+                return cached_out
+            g = fin()
+            t1 = time.perf_counter()
+            self._step_finish(part, "spec", groups, cap, g, t0, t1, defer_draft=True)
+            out = []
+            for r in rows:
+                q = self.seqs[r.slot].queue.pop(0)
+                out.append(q[2])
+            self._account(B, "spec", B)
+            if step_no % self.LOG_EVERY == 0:
+                self.log(f"batched spec: {st}, tok/s per (sequences, mode) "
+                         f"{({f'{b}:{md}': round(v, 1) for (b, md), v in sorted(self.rate.items())})}")
+            cached_out = out
+            done = True
+            return out
+
+        return ev, finalize, R, kind
+
     def decode(self, rows) -> list[int]:
         """vLLM's decode step: rows = one BatchRow per running sequence (slot, its input token / position as vLLM
         sees them, page row, sampling) -> the next token of each (from the sequence's queue or a device step)."""
@@ -1137,6 +1214,7 @@ class BatchSpec:
                     raise RuntimeError(f"batched spec: slot {r.slot} queue holds ({q[1]}, {q[0]}), vLLM sent "
                                        f"({r.token}, {r.pos})")
             elif seq.front != int(r.pos) or seq.anchor != int(r.token):
+                self._slot_gen[r.slot] += 1
                 seq.front, seq.anchor, seq.drafts = int(r.pos), int(r.token), []
         need = [r for r in rows if not self.seqs[r.slot].queue]
         all_ok = all(self._eligible(r) for r in rows)
@@ -1145,6 +1223,7 @@ class BatchSpec:
             st["plain_fallback"] += 1
         if need:
             if mode == "plain":
+                self._finish_draft()
                 for r in rows:  # spec -> plain: drop pending drafts (queued tokens stay valid)
                     self.seqs[r.slot].drafts = []
                 self._step([r for r in need], mode)
@@ -1161,9 +1240,9 @@ class BatchSpec:
                      f"{({f'{b}:{md}': round(v, 1) for (b, md), v in sorted(self.rate.items())})}")
         return out
 
-    def _step(self, part, mode: str):
-        """One device step over the participating sequences: verify groups (drafts pending) or plain rows, the
-        drafter context of every row, acceptance, then the next drafts (mode "spec")."""
+    def _step_prepare(self, part, mode: str):
+        """Finish any pending draft, build verify rows + groups, and return (rows, groups, cap, ctx, t0)."""
+        self._finish_draft()
         st = self.stats
         st["device_steps"] += 1
         rows, groups = [], []
@@ -1193,11 +1272,11 @@ class BatchSpec:
                                            [rows[i].pages for i in src])
             self._run(("ctx", Rb), lambda: self._ctx(Rb))
 
-        # one row per sequence: the plain batched step (penalized rows commit their sampler history there); verify
-        # groups: the verify step (no history commits; penalized sequences never speculate)
-        t0 = time.perf_counter()
-        g = (self.dec.step(rows, after=ctx) if len(rows) == len(groups) else self.dec.verify(rows, after=ctx))
-        t1 = time.perf_counter()
+        return rows, groups, cap, ctx, time.perf_counter()
+
+    def _step_finish(self, part, mode: str, groups, cap, g, t0: float, t1: float, defer_draft: bool = True):
+        """Acceptance, queue updates, and next draft passes (deferring the last pass non-blocking when defer_draft)."""
+        st = self.stats
         drafting = []
         for r, b0, R in groups:
             seq = self.seqs[r.slot]
@@ -1239,32 +1318,52 @@ class BatchSpec:
             drafting = [(r, sel, m) for (r, sel, _), m in zip(drafting, ms) if m > 0]
         if 1 < len(drafting) <= self.MAX_USERS:
             drafting = self.dr.users_inp.align_users(drafting)
-        for i in range(0, len(drafting), self.MAX_USERS):
-            self._draft_pass(drafting[i:i + self.MAX_USERS])
         st["verify_s"] += t1 - t0
         st["accept_s"] += t2 - t1
-        st["draft_s"] += time.perf_counter() - t2
+        for i in range(0, len(drafting), self.MAX_USERS):
+            is_last = i + self.MAX_USERS >= len(drafting)
+            self._draft_pass(drafting[i:i + self.MAX_USERS], defer=(defer_draft and is_last))
 
-    def _draft_pass(self, users):
+    def _step(self, part, mode: str):
+        """One device step over the participating sequences: verify groups (drafts pending) or plain rows, the
+        drafter context of every row, acceptance, then the next drafts (mode "spec")."""
+        rows, groups, cap, ctx, t0 = self._step_prepare(part, mode)
+        # one row per sequence: the plain batched step (penalized rows commit their sampler history there); verify
+        # groups: the verify step (no history commits; penalized sequences never speculate)
+        g = (self.dec.step(rows, after=ctx) if len(rows) == len(groups) else self.dec.verify(rows, after=ctx))
+        t1 = time.perf_counter()
+        self._step_finish(part, mode, groups, cap, g, t0, t1, defer_draft=True)
+
+    def _draft_pass(self, users, defer: bool = False):
         """Drafts for <= MAX_USERS sequences: block at each anchor (feature row sel = the step's row of the accepted
-        token) -> seq.drafts."""
+        token) -> seq.drafts.  defer: return immediately after enqueuing the draft trace + non-blocking log read
+        (completed by _finish_draft() before the next device step)."""
+        t0 = time.perf_counter()
         steps = max(m for _, _, m in users)
         inp = []
         for r, sel, m in users:
             seq = self.seqs[r.slot]
-            inp.append((r.slot, seq.front, seq.anchor, self._block_input(seq.anchor), sel, r.pages))
+            inp.append((r.slot, seq.front, seq.anchor, self._anchor_row(seq.anchor), sel, r.pages))
         self.dr.users_inp.write(inp)
         U = len(users)
         self._run(("draft", U, steps), lambda: self._draft(U, steps))
+        self.stats["drafts"] += U
+        if defer:
+            h = ttnn.from_device(self.dr.log, blocking=False)
+            ev = ttnn.record_event(self.m.device, 0)
+            meta = [(r.slot, m, self._slot_gen[r.slot]) for r, _, m in users]
+            self._pending_draft = (h, ev, meta, U, steps, t0)
+            return
         drafts = self.dr.read_drafts_users(U, steps)
         for (r, _, m), dl in zip(users, drafts):
             self.seqs[r.slot].drafts = list(dl[:m])
-        self.stats["drafts"] += U
+        self.stats["draft_s"] += time.perf_counter() - t0
 
     def decode_logits(self, rows) -> torch.Tensor:
         """Host-sampling step (some row needs vLLM's host sampler): every row decodes plainly at vLLM's (token,
         position) (state is position-indexed: recomputing a queued position writes the same values), queues and
         drafts are dropped, the drafter context of the rows is written; -> FP32 logits [B, unpadded_vocab]."""
+        self._finish_draft()
         for r in rows:
             seq = self.seqs[r.slot]
             if seq.queue:
@@ -1279,6 +1378,12 @@ class BatchSpec:
         self._run(("ctx", Rb), lambda: self._ctx(Rb))
         self._t_last = None
         return lg
+
+    def _anchor_row(self, a: int) -> torch.Tensor:
+        """Single normed anchor embedding [H] BF16 (avoids cloning the 7 constant mask_embed rows)."""
+        m = self.m
+        e = m.embed.table[a].float()
+        return (e * torch.rsqrt(e.pow(2).mean() + m.cfg.eps) * self.dr.embed_norm_w).to(torch.bfloat16)
 
     def _block_input(self, a: int) -> torch.Tensor:
         """Drafter block input [8, H] BF16 (SpecDecoder._block_input)."""
