@@ -515,7 +515,7 @@ class Qwen4Transformer:
             else:
                 blk_off = chunk_start // self.kv_block_size
                 shifted = torch.zeros_like(self._page_table_cpu)
-                rem = self._num_kv_blocks - blk_off
+                rem = self._page_table_width - blk_off
                 if rem > 0:
                     shifted[:, :rem] = self._page_table_cpu[:, blk_off:]
                 ttnn.copy_host_to_device_tensor(
