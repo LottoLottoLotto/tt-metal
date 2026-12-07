@@ -274,17 +274,24 @@ class Qwen4ForCausalLM:
 
     def warmup_model_decode(self, *args, **kwargs):
         enable_trace = kwargs.get("enable_trace", True)
+        model = self.model[0]
+        # Phase 1: ALL eager warmups and persistent buffer allocations MUST complete
+        # BEFORE any begin_trace_capture(), otherwise persistent L1/DRAM buffers (e.g.
+        # GDN M=1 native_frontend/fused_output inboxes and _dec_* staging buffers) are
+        # placed in free memory that active MTP traces overwrite on execution.
         if self.mtp_available():
-            self.mtp_warmup(capture=enable_trace)
+            self.mtp_warmup(capture=False)
         if enable_trace:
-            model = self.model[0]
             model.reset()
             _ = model.prefill(torch.tensor([[1, 2, 3, 4]], dtype=torch.long), mtp=None)
-            # Step 1 warms unified M=1 body eagerly; step 2 captures trace (return_token_only=False for sampled decode)
+            # Step 1 warms unified M=1 body eagerly and allocates all M=1 persistent buffers.
             _ = model.decode_step(1, use_trace=True, return_token_only=False)
+            # Phase 2: Capture traces (all persistent buffers already allocated).
             _ = model.decode_step(2, use_trace=True, return_token_only=False)
             model.reset()
             logger.info("[Qwen4 vLLM] Plain M=1 unified trace warmed up (return_token_only=False)")
+            if self.mtp_available():
+                self.mtp_warmup(capture=True)
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
         model = self.model[0]
