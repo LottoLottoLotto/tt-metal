@@ -195,9 +195,12 @@ class Qwen4Transformer:
 
     def _allocate_paged_kv_caches(self, num_blocks: int | None = None):
         """Allocate paged KV caches [num_blocks, n_kv_heads, block_size, head_dim] for all full-attention layers."""
+        seq_blocks = (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size
+        pt_width = ((seq_blocks + 7) // 8) * 8
         if num_blocks is None:
-            num_blocks = (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size
-        kv_shape = [int(num_blocks), self.args.n_kv_heads, self.kv_block_size, self.args.head_dim]
+            num_blocks = pt_width + 1
+        num_blocks = max(int(num_blocks), pt_width + 1)
+        kv_shape = [num_blocks, self.args.n_kv_heads, self.kv_block_size, self.args.head_dim]
         self._paged_kv_caches = []
         for layer in self.layers:
             if layer.is_full_attention:
@@ -205,10 +208,8 @@ class Qwen4Transformer:
                 v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
                 layer.attention.set_paged_kv_cache(k_cache, v_cache)
                 self._paged_kv_caches.append((k_cache, v_cache))
-        pt_width = ((int(num_blocks) + 7) // 8) * 8
-        pt = torch.zeros((1, pt_width), dtype=torch.int32)
-        pt[0, : int(num_blocks)] = torch.arange(int(num_blocks), dtype=torch.int32)
-        self._num_kv_blocks = int(num_blocks)
+        pt = torch.arange(pt_width, dtype=torch.int32).reshape(1, pt_width).contiguous()
+        self._num_kv_blocks = num_blocks
         self._page_table_width = pt_width
         self._page_table_cpu = pt.clone()
         self._page_table = ttnn.from_torch(
