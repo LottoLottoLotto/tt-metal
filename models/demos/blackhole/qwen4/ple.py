@@ -269,8 +269,7 @@ class Qwen4PLELayer:
             )
         self._conv_w_cpu = conv_w.float()
         self._conv_w_4 = conv_w.float().reshape(hc_count, hidden_size, conv_kernel_size)  # [4, 2048, 4]
-        self._conv_history: list[ttnn.Tensor | None] = [None] * self.state_len
-        # Fixed-address persistent DRAM ring buffer [9 x [1, 4, 1, 2048]] for 100% on-device traced PLE conv
+        # Unified fixed-address persistent DRAM ring buffer [9 x [1, 4, 1, 2048]] shared by eager & traced PLE conv
         self._conv_ring: list[ttnn.Tensor] = [
             ttnn.from_torch(
                 torch.zeros(1, hc_count, 1, hidden_size, dtype=torch.bfloat16),
@@ -290,10 +289,6 @@ class Qwen4PLELayer:
         return ttnn.from_torch(wp1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def reset_state(self) -> None:
-        for i, t in enumerate(self._conv_history):
-            if t is not None:
-                ttnn.deallocate(t)
-                self._conv_history[i] = None
         z_host = ttnn.from_torch(
             torch.zeros(1, self.hc_count, 1, self.hidden_size, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
@@ -459,20 +454,19 @@ class Qwen4PLELayer:
 
     def _run_dilated_conv_verify_two(self, x: ttnn.Tensor, mc: ttnn.MemoryConfig) -> ttnn.Tensor:
         """2-token speculative dilated conv1d (kernel=4, dilation=3, state_len=9).
-        Does NOT mutate _conv_history until commit_verify_two(accepted) is called!
-        Row 0 uses hist[0,3,6] + x[0]; Row 1 uses hist[1,4,7] + x[1] (dilation=3 means row 1 doesn't depend on row 0!)."""
+        Does NOT mutate _conv_ring until commit_verify_two(accepted) is called!
+        Row 0 uses ring[0,3,6] + x[0]; Row 1 uses ring[1,4,7] + x[1] (dilation=3 means row 1 doesn't depend on row 0!)."""
         x0 = ttnn.slice(x, [0, 0, 0, 0], [1, self.hc_count, 1, self.hidden_size], memory_config=mc)
         x1 = ttnn.slice(x, [0, 0, 1, 0], [1, self.hc_count, 2, self.hidden_size], memory_config=mc)
 
         def _conv_row(row_x, idxs):
             acc = ttnn.multiply(row_x, self.conv_taps[3], memory_config=mc)
             for k, hi in zip((2, 1, 0), idxs):
-                h = self._conv_history[hi]
-                if h is not None:
-                    term = ttnn.multiply(h, self.conv_taps[k], memory_config=mc)
-                    new_acc = ttnn.add(acc, term, memory_config=mc)
-                    ttnn.deallocate(acc); ttnn.deallocate(term)
-                    acc = new_acc
+                h = self._conv_ring[hi]
+                term = ttnn.multiply(h, self.conv_taps[k], memory_config=mc)
+                new_acc = ttnn.add(acc, term, memory_config=mc)
+                ttnn.deallocate(acc); ttnn.deallocate(term)
+                acc = new_acc
             out_r = ttnn.silu(acc, memory_config=mc)
             ttnn.deallocate(acc)
             return out_r
@@ -491,38 +485,34 @@ class Qwen4PLELayer:
         return out
 
     def commit_verify_two(self, accepted: int) -> None:
-        """Advance conv history by 1 (rejected) or 2 (accepted) rows and free unused candidate."""
+        """Advance unified _conv_ring in-place by 1 (rejected) or 2 (accepted) rows and free pending candidates."""
         x0, x1 = self._pending_v2
         self._pending_v2 = None
-        if self._conv_history[0] is not None:
-            ttnn.deallocate(self._conv_history[0])
-        self._conv_history[:-1] = self._conv_history[1:]
-        self._conv_history[-1] = x0
+        for i in range(self.state_len - 1):
+            ttnn.copy(self._conv_ring[i + 1], self._conv_ring[i])
+        ttnn.copy(x0, self._conv_ring[-1])
+        ttnn.deallocate(x0)
         if accepted:
-            if self._conv_history[0] is not None:
-                ttnn.deallocate(self._conv_history[0])
-            self._conv_history[:-1] = self._conv_history[1:]
-            self._conv_history[-1] = x1
-        else:
-            ttnn.deallocate(x1)
+            for i in range(self.state_len - 1):
+                ttnn.copy(self._conv_ring[i + 1], self._conv_ring[i])
+            ttnn.copy(x1, self._conv_ring[-1])
+        ttnn.deallocate(x1)
 
     def _run_dilated_conv_decode(self, x: ttnn.Tensor, mc: ttnn.MemoryConfig) -> ttnn.Tensor:
         acc = ttnn.multiply(x, self.conv_taps[3], memory_config=mc)
         for k, hist_idx in ((2, 6), (1, 3), (0, 0)):
-            h = self._conv_history[hist_idx]
-            if h is not None:
-                term = ttnn.multiply(h, self.conv_taps[k], memory_config=mc)
-                new_acc = ttnn.add(acc, term, memory_config=mc)
-                ttnn.deallocate(acc)
-                ttnn.deallocate(term)
-                acc = new_acc
+            h = self._conv_ring[hist_idx]
+            term = ttnn.multiply(h, self.conv_taps[k], memory_config=mc)
+            new_acc = ttnn.add(acc, term, memory_config=mc)
+            ttnn.deallocate(acc)
+            ttnn.deallocate(term)
+            acc = new_acc
         out = ttnn.silu(acc, memory_config=mc)
         ttnn.deallocate(acc)
 
-        if self._conv_history[0] is not None:
-            ttnn.deallocate(self._conv_history[0])
-        self._conv_history[:-1] = self._conv_history[1:]
-        self._conv_history[-1] = ttnn.clone(x, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for i in range(self.state_len - 1):
+            ttnn.copy(self._conv_ring[i + 1], self._conv_ring[i])
+        ttnn.copy(x, self._conv_ring[-1])
         return out
 
     def _run_dilated_conv_prefill(self, x: ttnn.Tensor, valid_len: int, mc: ttnn.MemoryConfig) -> ttnn.Tensor:
@@ -567,12 +557,9 @@ class Qwen4PLELayer:
         tail_cpu = ttnn.to_torch(self._conv_hist_9)[0, :, : self.state_len, :].permute(1, 0, 2).contiguous()  # [9, 4, 2048]
         self._conv_hist_cpu.copy_(tail_cpu.float())
         for i in range(self.state_len):
-            if self._conv_history[i] is not None:
-                ttnn.deallocate(self._conv_history[i])
             row = tail_cpu[i].reshape(1, self.hc_count, 1, self.hidden_size).contiguous()
             row_host = ttnn.from_torch(row, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
             ttnn.copy_host_to_device_tensor(row_host, self._conv_ring[i])
-            self._conv_history[i] = ttnn.to_device(row_host, self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return out
 
     def forward(

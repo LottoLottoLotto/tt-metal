@@ -37,6 +37,7 @@ class Qwen4Transformer:
         use_paged_attention: bool = True,
         kv_block_size: int = 64,
         kv_dtype: ttnn.DataType | None = None,
+        defer_kv_alloc: bool = False,
     ):
         if kv_dtype is None:
             kv_dtype = ttnn.bfloat4_b if os.environ.get("QWEN4_KV_DTYPE", "bfp8").lower() == "bfp4" else ttnn.bfloat8_b
@@ -141,7 +142,7 @@ class Qwen4Transformer:
         self.kv_dtype = kv_dtype
         self._paged_kv_caches = []
         self._page_table = None
-        if use_paged_attention:
+        if use_paged_attention and not defer_kv_alloc:
             self._allocate_paged_kv_caches()
 
         # Metal trace state (captured lazily on first traced decode step)
@@ -192,10 +193,11 @@ class Qwen4Transformer:
             flush=True,
         )
 
-    def _allocate_paged_kv_caches(self):
+    def _allocate_paged_kv_caches(self, num_blocks: int | None = None):
         """Allocate paged KV caches [num_blocks, n_kv_heads, block_size, head_dim] for all full-attention layers."""
-        num_blocks = (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size
-        kv_shape = [num_blocks, self.args.n_kv_heads, self.kv_block_size, self.args.head_dim]
+        if num_blocks is None:
+            num_blocks = (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size
+        kv_shape = [int(num_blocks), self.args.n_kv_heads, self.kv_block_size, self.args.head_dim]
         self._paged_kv_caches = []
         for layer in self.layers:
             if layer.is_full_attention:
@@ -203,8 +205,8 @@ class Qwen4Transformer:
                 v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
                 layer.attention.set_paged_kv_cache(k_cache, v_cache)
                 self._paged_kv_caches.append((k_cache, v_cache))
-        pt = torch.arange(num_blocks, dtype=torch.int32).reshape(1, num_blocks).contiguous()
-        self._num_kv_blocks = num_blocks
+        pt = torch.arange(int(num_blocks), dtype=torch.int32).reshape(1, int(num_blocks)).contiguous()
+        self._num_kv_blocks = int(num_blocks)
         self._page_table_cpu = pt.clone()
         self._page_table = ttnn.from_torch(
             pt,
@@ -227,6 +229,14 @@ class Qwen4Transformer:
             device=self.device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+    def allocate_kv_caches(self, kv_cache_shape):
+        """Allocate paged KV caches sized from vLLM's kv_cache_shape (includes reserved block 0)."""
+        num_blocks = int(kv_cache_shape[0])
+        if self._paged_kv_caches and self._num_kv_blocks == num_blocks:
+            return self._paged_kv_caches
+        self._allocate_paged_kv_caches(num_blocks=num_blocks)
+        return self._paged_kv_caches
 
     def set_page_table_row(self, page_table_row: torch.Tensor) -> None:
         """Update live paged-KV page tables from vLLM scheduler's block indices."""
@@ -335,6 +345,13 @@ class Qwen4Transformer:
                 ttnn.release_trace(self.device, self._v3_trace_id)
                 self._v3_trace_id = None
             self._v3_trace_captured = False
+        if getattr(self, "_v2s_trace_captured", False):
+            for attr in ("_v2s_trace_s1_id", "_v2s_trace_s2_id"):
+                tid = getattr(self, attr, None)
+                if tid is not None:
+                    ttnn.release_trace(self.device, tid)
+                    setattr(self, attr, None)
+            self._v2s_trace_captured = False
 
     def reset(self):
         self.seq_pos = 0
@@ -396,6 +413,7 @@ class Qwen4Transformer:
             getattr(self, "_v2_trace_captured", False)
             or getattr(self, "_trace_captured", False)
             or getattr(self, "_v3_trace_captured", False)
+            or getattr(self, "_v2s_trace_captured", False)
         ):
             self.release_traces()
 

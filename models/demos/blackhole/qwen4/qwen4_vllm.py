@@ -34,7 +34,7 @@ class Qwen4ForCausalLM:
         "supports_prefix_caching": False,
         "supports_async_decode": False,
         "supports_sample_on_device": False,
-        "supports_greedy_only_sample_on_device": False,
+        "supports_greedy_only_sample_on_device": True,
         "supports_sampled_speculation": True,
     }
 
@@ -52,7 +52,8 @@ class Qwen4ForCausalLM:
         self.model_args = [args] if args is not None else []
         self.mesh_device = mesh_device
         self.mtp = mtp
-        self._mtp_warmed = False
+        self._mtp_compiled = False
+        self._mtp_traces_captured = False
         self._fast_topk_enabled = os.environ.get("QWEN4_FAST_TOPK_SAMPLER", "1") == "1"
         self._fast_topk_k = int(os.environ.get("QWEN4_TOPK_SAMPLER_K", "256"))
         self._last_topk_payload = None
@@ -99,61 +100,26 @@ class Qwen4ForCausalLM:
         optimizations=None,
         **kwargs,
     ):
+        if int(max_batch_size) != 1:
+            raise ValueError(
+                f"Qwen4ForCausalLM only supports max_num_seqs=1 (single-sequence runtime), got max_batch_size={max_batch_size}"
+            )
         os.environ.setdefault("QWEN_GDN_OUTPUT_GATE_SIGMOID", "1")
         os.environ.setdefault("QWEN36_MOE_ROUTING", "parallel")
         # Default to Host-RAM loading of the 20.8 GB INT8 n-gram table (QWEN4_PLE_MMAP=0).
-        # Opt-in QWEN4_PLE_MMAP=1 for hosts short on RAM (~+5.2 ms/step / -33 tok/s slowdown).
+        # Opt-in QWEN4_PLE_MMAP=1 for NVMe-mmap loading.
         os.environ.setdefault("QWEN4_PLE_MMAP", "0")
 
-        # Precision profile:
-        #   - "default"  (all-non-MoE BFP8 + 131K GPTQ BFP4 experts):             0.0565 KL, 14.27 ms/step
-        #   - "balanced" (opt-in upper12 GDN L24..L38 131K GPTQ BFP4):            0.0585 KL, 13.87 ms/step (-0.40 ms/step)
-        #   - "speed"    (opt-in all-30 GDN 131K GPTQ BFP4):                      0.0649 KL, 13.36 ms/step (-0.79 ms/step)
-        precision_profile = os.environ.get("QWEN4_PRECISION_PROFILE", "default").strip().lower()
-        if precision_profile == "balanced":
-            gdn_gptq_dir = os.environ.get("QWEN4_GDN_GPTQ_DIR", str(Path("/var/tmp/qwen4-35b-a3b/gdn_bfp4_gptq_131k")))
-            upper12 = "24,25,26,28,29,30,32,33,34,36,37,38"
-            os.environ.setdefault("QWEN4_GDN_GPTQ_DIR", gdn_gptq_dir)
-            os.environ.setdefault("QWEN4_GDN_GPTQ_LAYERS", upper12)
-            _u12 = {int(x) for x in upper12.split(",")}
-            _prec_layers = {
-                str(i): (
-                    {"attention": "bfp8"}
-                    if (i % 4 == 3)
-                    else ({"gdn": "bfp4", "gdn_output": "bfp8", "attention": "bfp8"} if i in _u12 else {"gdn": "bfp8", "gdn_output": "bfp8", "attention": "bfp8"})
-                )
-                for i in range(40)
-            }
-            os.environ["QWEN36_EVAL_PRECISION"] = json.dumps({"layers": _prec_layers, "lm_head": "bfp4"})
-            logger.info(
-                f"[Qwen4 vLLM] Precision profile='balanced' (opt-in upper12 GDN L24..L38 131K GPTQ BFP4: "
-                f"0.0585 KL, -0.40 ms/step; dir={gdn_gptq_dir})"
-            )
-        elif precision_profile == "speed":
-            gdn_gptq_dir = os.environ.get("QWEN4_GDN_GPTQ_DIR", str(Path("/var/tmp/qwen4-35b-a3b/gdn_bfp4_gptq_131k")))
-            os.environ.setdefault("QWEN4_GDN_GPTQ_DIR", gdn_gptq_dir)
-            os.environ.setdefault("QWEN4_GDN_GPTQ_LAYERS", "all")
-            _prec_layers = {
-                str(i): (
-                    {"attention": "bfp8"}
-                    if (i % 4 == 3)
-                    else {"gdn": "bfp4", "gdn_output": "bfp8", "attention": "bfp8"}
-                )
-                for i in range(40)
-            }
-            os.environ["QWEN36_EVAL_PRECISION"] = json.dumps({"layers": _prec_layers, "lm_head": "bfp4"})
-            logger.info(
-                f"[Qwen4 vLLM] Precision profile='speed' (opt-in all-30 GDN 131K GPTQ BFP4: "
-                f"0.0649 KL, 13.36 ms/step; dir={gdn_gptq_dir})"
-            )
-        else:
-            logger.info("[Qwen4 vLLM] Precision profile='default' (all-non-MoE BFP8 + 131K GPTQ BFP4 experts: 0.0565 KL, 14.27 ms/step)")
+        logger.info("[Qwen4 vLLM] Precision profile='default' (all-non-MoE BFP8 + 131K GPTQ BFP4 routed experts + BFP4 shared/MTP experts)")
 
-        ckpt_dir = Path(
+        raw_ckpt = (
             os.environ.get("MODEL_WEIGHTS_DIR")
             or os.environ.get("HF_MODEL")
-            or getattr(hf_config, "_name_or_path", "/var/tmp/qwen4-35b-a3b/hf")
+            or getattr(hf_config, "_name_or_path", None)
         )
+        if not raw_ckpt:
+            raise ValueError("Qwen4ForCausalLM requires MODEL_WEIGHTS_DIR, HF_MODEL, or hf_config._name_or_path to be set")
+        ckpt_dir = Path(raw_ckpt)
         native_experts = os.environ.get("QWEN4_NATIVE_EXPERTS")
         if native_experts is None:
             for cand in ("experts_bfp4_gptq_131k", "experts_bfp4_gptq"):
@@ -180,6 +146,7 @@ class Qwen4ForCausalLM:
             hc_dtype=hc_dtype,
             use_paged_attention=True,
             kv_block_size=_BLOCK_SIZE,
+            defer_kv_alloc=True,
         )
 
         mtp = None
@@ -192,13 +159,21 @@ class Qwen4ForCausalLM:
                 tensor_cache_path=tensor_cache,
                 use_paged_attention=True,
                 kv_block_size=_BLOCK_SIZE,
+                defer_kv_alloc=True,
             )
             logger.info("[Qwen4 vLLM] MTP-1 speculative drafter enabled")
 
         return cls(model, args, mesh_device, mtp=mtp)
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
-        return self.model[0]._paged_kv_caches
+        caches = self.model[0].allocate_kv_caches(kv_cache_shape)
+        if self.mtp is not None:
+            self.mtp.allocate_kv_caches(kv_cache_shape)
+        logger.info(
+            f"[VERIFY_OP] Qwen4ForCausalLM.allocate_kv_cache allocated {int(kv_cache_shape[0])} blocks "
+            f"(shape={tuple(int(x) for x in kv_cache_shape)}, mtp={self.mtp is not None})"
+        )
+        return caches
 
     def delete_kv_cache(self):
         pass
@@ -207,51 +182,73 @@ class Qwen4ForCausalLM:
         return self.mtp is not None
 
     def mtp_warmup(self, page_table_width: int = 128, capture: bool = True):
-        if self.mtp is None or self._mtp_warmed:
+        if self.mtp is None:
+            return
+        if not capture and self._mtp_compiled:
+            return
+        if capture and self._mtp_traces_captured:
             return
         model = self.model[0]
-        # Warm up all fixed prefill buckets BEFORE capturing Trace-AB/Trace-C.
-        # Because pad_T >= 128 uses runtime chunk_start_idx_tensor, warming each bucket
-        # once at chunk_start=0 covers every multi-chunk offset with zero serving-time JIT.
-        for _b in (128, 256, 512, 1024, 1280, 1536, 1792, 2048):
-            if model.args.max_seq_len >= _b:
-                model.reset()
-                self.mtp.reset()
-                model.prefill(torch.ones((1, _b), dtype=torch.long), mtp=self.mtp)
-                ttnn.synchronize_device(model.device)
-        model.reset()
-        self.mtp.reset()
-        dummy_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
-        logits = model.prefill(dummy_ids, mtp=self.mtp)
-        tok0 = int(logits.argmax())
-        draft0 = int(model._last_prefill_draft)
-        # Step 0 eager warmup, step 1 unified Trace AB + Trace C capture (greedy MTP-1)
-        t0, t1, acc, d1 = model.verify_two_step(tok0, draft0, self.mtp, use_trace=False)
-        cur = t1 if acc else t0
-        if capture:
-            model.verify_two_step(cur, d1, self.mtp, use_trace=True)
-        # Warm sampled MTP-1 two-trace cycle (Trace S1 + Trace S2)
-        if self.sampled_mtp_available():
-            from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec
-
-            w_spec = SamplingSpec(temperature=0.7, top_k=20, top_p=0.95, seed=0)
-            q_ids_w = torch.tensor([draft0], dtype=torch.int64)
-            q_probs_w = torch.ones(1, dtype=torch.float32)
+        # Phase 1 (compile): warm all fixed prefill buckets + eager MTP paths once.
+        if not self._mtp_compiled:
+            for _b in (128, 256, 512, 1024, 1280, 1536, 1792, 2048):
+                if model.args.max_seq_len >= _b:
+                    model.reset()
+                    self.mtp.reset()
+                    model.prefill(torch.ones((1, _b), dtype=torch.long), mtp=self.mtp)
+                    ttnn.synchronize_device(model.device)
             model.reset()
             self.mtp.reset()
-            _ = model.prefill(dummy_ids, mtp=self.mtp)
-            em, _, nd, nqi, nqp = model.verify_two_step_sampled(
-                tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False
-            )
-            if capture:
+            dummy_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            logits = model.prefill(dummy_ids, mtp=self.mtp)
+            tok0 = int(logits.argmax())
+            draft0 = int(model._last_prefill_draft)
+            model.verify_two_step(tok0, draft0, self.mtp, use_trace=False)
+            if self.sampled_mtp_available():
+                from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec
+
+                w_spec = SamplingSpec(temperature=0.7, top_k=20, top_p=0.95, seed=0)
+                q_ids_w = torch.tensor([draft0], dtype=torch.int64)
+                q_probs_w = torch.ones(1, dtype=torch.float32)
+                model.reset()
+                self.mtp.reset()
+                _ = model.prefill(dummy_ids, mtp=self.mtp)
                 model.verify_two_step_sampled(
-                    em[-1], nd, self.mtp, w_spec, nqi, nqp, use_trace=True
+                    tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False
                 )
-            logger.info("[Qwen4 vLLM] Sampled MTP-1 Trace-S1 + Trace-S2 warmed up")
-        model.reset()
-        self.mtp.reset()
-        self._mtp_warmed = True
-        logger.info("[Qwen4 vLLM] MTP-1 unified Trace-AB + Trace-C warmed up (incl. 2K prefill)")
+            model.reset()
+            self.mtp.reset()
+            self._mtp_compiled = True
+            logger.info("[Qwen4 vLLM] MTP-1 Phase-1 eager + prefill buckets compiled")
+
+        # Phase 2 (capture): capture unified Trace AB (greedy MTP-1) and Trace S1/S2 (sampled MTP-1).
+        if capture and not self._mtp_traces_captured:
+            model.reset()
+            self.mtp.reset()
+            dummy_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            logits = model.prefill(dummy_ids, mtp=self.mtp)
+            tok0 = int(logits.argmax())
+            draft0 = int(model._last_prefill_draft)
+            model.verify_two_step(tok0, draft0, self.mtp, use_trace=True)
+            if self.sampled_mtp_available():
+                from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec
+
+                w_spec = SamplingSpec(temperature=0.7, top_k=20, top_p=0.95, seed=0)
+                q_ids_w = torch.tensor([draft0], dtype=torch.int64)
+                q_probs_w = torch.ones(1, dtype=torch.float32)
+                model.reset()
+                self.mtp.reset()
+                _ = model.prefill(dummy_ids, mtp=self.mtp)
+                model.verify_two_step_sampled(
+                    tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=True
+                )
+            model.reset()
+            self.mtp.reset()
+            self._mtp_traces_captured = True
+            logger.info(
+                f"[VERIFY_OP] MTP-1 Phase-2 traces captured "
+                f"(v2_ab={model._v2_trace_captured}, v2s_s1s2={model._v2s_trace_captured})"
+            )
 
     def sampled_mtp_available(self) -> bool:
         return self.mtp_available() and os.environ.get("QWEN4_SAMPLED_MTP", "1") == "1"
@@ -320,7 +317,7 @@ class Qwen4ForCausalLM:
             q_ids, q_probs, _ = build_processed_dist_from_raw(
                 model._last_prefill_draft_logits, spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
             )
-            u_d = philox_uniform(spec.seed, int(first_position) + 1, P_DRAFT)
+            u_d = philox_uniform(spec.seed, int(first_position), P_DRAFT)
             d0 = sample_from_dist(q_ids, q_probs, u_d)
             self._last_draft_dist = (q_ids, q_probs)
             return [int(d0)]
@@ -386,7 +383,7 @@ class Qwen4ForCausalLM:
         if start_pos is not None:
             model.seq_pos = int(torch.as_tensor(start_pos).reshape(-1)[0].item())
         tok = int(torch.as_tensor(tokens).reshape(-1)[0].item())
-        use_tr = bool(kwargs.get("enable_trace", True)) and model._trace_captured
+        use_tr = bool(kwargs.get("enable_trace", True))
         if not getattr(self, "_verify_op_decode_logged", False):
             self._verify_op_decode_logged = True
             logger.info(
@@ -536,14 +533,13 @@ class Qwen4ForCausalLM:
             z_ub = s_k + z_tail_ub
             if s_k / z_ub < tp:
                 return None
-            if has_pen:
-                cum_k = torch.cumsum(exp_k, dim=-1)
-                keep_ub = ((cum_k - exp_k) / s_k) < tp
-                keep_lb = ((cum_k - exp_k) / z_ub) < tp
-                keep_ub[0] = True
-                keep_lb[0] = True
-                if not bool(torch.equal(keep_ub, keep_lb)):
-                    return None
+            cum_k = torch.cumsum(exp_k, dim=-1)
+            keep_ub = ((cum_k - exp_k) / s_k) < tp
+            keep_lb = ((cum_k - exp_k) / z_ub) < tp
+            keep_ub[0] = True
+            keep_lb[0] = True
+            if not bool(torch.equal(keep_ub, keep_lb)):
+                return None
         else:
             # Full-vocab temperature sampling (top_k <= 0 and top_p >= 1.0): fall back to full 248K
             return None

@@ -107,9 +107,12 @@ class Qwen4DecoderLayer:
             gdn_cache = layer_cache
             _gdn_sel = os.environ.get("QWEN4_GDN_GPTQ_LAYERS", "").strip()
             if _gdn_sel:
+                _gdn_dir_env = os.environ.get("QWEN4_GDN_GPTQ_DIR", "").strip()
+                if not _gdn_dir_env:
+                    raise ValueError("QWEN4_GDN_GPTQ_LAYERS is set but QWEN4_GDN_GPTQ_DIR is not set")
                 _target_gdn = None if _gdn_sel == "all" else {int(x) for x in _gdn_sel.split(",") if x.strip()}
                 if _target_gdn is None or layer_idx in _target_gdn:
-                    _gdn_dir = Path(os.environ.get("QWEN4_GDN_GPTQ_DIR", "/var/tmp/qwen4-35b-a3b/gdn_bfp4_gptq_131k"))
+                    _gdn_dir = Path(_gdn_dir_env)
                     _gptq = torch.load(_gdn_dir / f"layer_{layer_idx:02d}.pt", map_location="cpu", weights_only=True)
                     gdn_state = dict(gdn_state)
                     gdn_state["in_proj_qkv.weight"] = _gptq["in_proj_qkv"]

@@ -106,6 +106,7 @@ class Qwen4MTPDrafter:
         use_paged_attention: bool = True,
         kv_block_size: int = 64,
         kv_dtype: ttnn.DataType | None = None,
+        defer_kv_alloc: bool = False,
     ):
         if kv_dtype is None:
             kv_dtype = ttnn.bfloat4_b if os.environ.get("QWEN4_KV_DTYPE", "bfp8").lower() == "bfp4" else ttnn.bfloat8_b
@@ -188,12 +189,27 @@ class Qwen4MTPDrafter:
         )
 
         self.use_paged_attention = use_paged_attention
-        if use_paged_attention:
+        self.kv_block_size = kv_block_size
+        self.kv_dtype = kv_dtype
+        self.k_cache = None
+        self.v_cache = None
+        self._num_kv_blocks = 0
+        if use_paged_attention and not defer_kv_alloc:
             num_blocks = (args.max_seq_len + kv_block_size - 1) // kv_block_size
-            kv_shape = [num_blocks, args.n_kv_heads, kv_block_size, args.head_dim]
-            self.k_cache = ttnn.zeros(kv_shape, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, device=device)
-            self.v_cache = ttnn.zeros(kv_shape, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, device=device)
-            self.layer.attention.set_paged_kv_cache(self.k_cache, self.v_cache)
+            self.allocate_kv_caches([num_blocks, args.n_kv_heads, kv_block_size, args.head_dim])
+
+    def allocate_kv_caches(self, kv_cache_shape):
+        """Allocate MTP paged KV caches sized from vLLM's kv_cache_shape (includes reserved block 0)."""
+        if not self.use_paged_attention:
+            return
+        num_blocks = int(kv_cache_shape[0])
+        if self.k_cache is not None and self._num_kv_blocks == num_blocks:
+            return
+        kv_shape = [num_blocks, self.args.n_kv_heads, self.kv_block_size, self.args.head_dim]
+        self.k_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self.v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self.layer.attention.set_paged_kv_cache(self.k_cache, self.v_cache)
+        self._num_kv_blocks = num_blocks
 
     def reset(self):
         self.layer.reset_state()
