@@ -182,8 +182,13 @@ void kernel_main() {
         tile_regs_acquire();
         copy_tile_init(kGate);
         copy_tile(kGate, tile, 0);
+#ifdef OUTPUT_GATE_SIGMOID
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+#else
         silu_tile_init();
         silu_tile(0);
+#endif
         clamp_tile_init();
         clamp_tile(0, 0xc61c4000u, 0x461c4000u);
         tile_regs_commit();

@@ -224,7 +224,7 @@ def forward_batched(gdn, x, position_tensor):
     w = gdn.weights
     if (w.mega_fused_weight_decode is None or w.native_frontend_weight_taps is None
             or w.native_decay_bias is None or w.native_decay_scale is None
-            or gdn.cfg.output_gate_type not in ("swish", "silu") or gdn.norm_eps != 1e-6):
+            or gdn.cfg.output_gate_type not in ("swish", "silu", "sigmoid") or gdn.norm_eps != 1e-6):
         raise ValueError("Batched GDN requires native frontend/output weights and RMS epsilon 1e-6")
     if not hasattr(gdn, "_batched_decode"):
         gdn._batched_decode = {}

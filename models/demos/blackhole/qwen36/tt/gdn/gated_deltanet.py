@@ -81,7 +81,7 @@ class Qwen36GatedDeltaNet:
         )
 
         self.native_recurrent, self.native_frontend, self.native_output = _effective_native_gdn_config()
-        if self.native_output and config.output_gate_type not in ("swish", "silu"):
+        if self.native_output and config.output_gate_type not in ("swish", "silu", "sigmoid"):
             raise ValueError("Native GDN output supports only the Swish gate")
         mega_cores = 88 if pack_decode_mega and os.environ.get("QWEN36_SINGLE_1D_DECODE") == "1" else None
         self.weights = load_gdn_weights(mesh_device, config, state_dict, tensor_cache_path,

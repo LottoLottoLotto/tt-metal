@@ -1030,14 +1030,31 @@ def gated_deltanet_forward_ttnn(
     else:
         if allow_neg_eigval:
             beta = ttnn.multiply(beta, 2.0, memory_config=mc)
-        a_biased = ttnn.add(a, dt_bias, memory_config=mc)
-        sp = ttnn.softplus(a_biased, memory_config=mc)
-        if A_neg_precomputed is not None:
-            g = ttnn.multiply(A_neg_precomputed, sp, memory_config=mc)
+        _fp32_g = os.environ.get("QWEN_GDN_FP32_G", "1") == "1"
+        if getattr(gated_deltanet_forward_ttnn, "_logged_fp32_g", None) != _fp32_g:
+            print(f"[VERIFY_OP] GDN prefill decay g: fp32_g={_fp32_g}", flush=True)
+            gated_deltanet_forward_ttnn._logged_fp32_g = _fp32_g
+        if _fp32_g:
+            a_f32 = ttnn.typecast(a, ttnn.float32) if a.dtype != ttnn.float32 else a
+            dt_f32 = ttnn.typecast(dt_bias, ttnn.float32) if dt_bias.dtype != ttnn.float32 else dt_bias
+            a_biased = ttnn.add(a_f32, dt_f32, memory_config=mc)
+            sp = ttnn.softplus(a_biased, memory_config=mc)
+            if A_neg_precomputed is not None:
+                an_f32 = ttnn.typecast(A_neg_precomputed, ttnn.float32) if A_neg_precomputed.dtype != ttnn.float32 else A_neg_precomputed
+                g = ttnn.multiply(an_f32, sp, memory_config=mc)
+            else:
+                A = ttnn.exp(ttnn.typecast(A_log, ttnn.float32), memory_config=mc)
+                A_neg = ttnn.neg(A, memory_config=mc)
+                g = ttnn.multiply(A_neg, sp, memory_config=mc)
         else:
-            A = ttnn.exp(A_log, memory_config=mc)
-            A_neg = ttnn.neg(A, memory_config=mc)
-            g = ttnn.multiply(A_neg, sp, memory_config=mc)
+            a_biased = ttnn.add(a, dt_bias, memory_config=mc)
+            sp = ttnn.softplus(a_biased, memory_config=mc)
+            if A_neg_precomputed is not None:
+                g = ttnn.multiply(A_neg_precomputed, sp, memory_config=mc)
+            else:
+                A = ttnn.exp(A_log, memory_config=mc)
+                A_neg = ttnn.neg(A, memory_config=mc)
+                g = ttnn.multiply(A_neg, sp, memory_config=mc)
 
     output_prepared = False
     if verifying:

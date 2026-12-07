@@ -222,7 +222,7 @@ class FusedVerifyOutput:
                 brisc_args=[(c, [h, rec_phys[h].x, rec_phys[h].y]) for h, c in enumerate(self.output_cores)],
                 trisc_args=[(c, [1]) for c in self.output_cores],
             ),
-            defines=[("RMSNORM", "1")],
+            defines=[("RMSNORM", "1")] + ([("OUTPUT_GATE_SIGMOID", "1")] if __import__("os").environ.get("QWEN_GDN_OUTPUT_GATE_SIGMOID") == "1" else []),
         )
         norm_cbs = _cb_descriptors(self.value_heads)
         for descriptor in norm_cbs:

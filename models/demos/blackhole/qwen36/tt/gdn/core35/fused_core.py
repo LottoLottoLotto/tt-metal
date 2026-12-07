@@ -254,7 +254,7 @@ class FusedGdnCore:
                 ncrisc_args=[(self.out[h], [h]) for h in range(_VALUE_HEADS)],
                 trisc_args=[(self.out[h], [1]) for h in range(_VALUE_HEADS)],
             ),
-            defines=[("RMSNORM", "1")],
+            defines=[("RMSNORM", "1")] + ([("OUTPUT_GATE_SIGMOID", "1")] if __import__("os").environ.get("QWEN_GDN_OUTPUT_GATE_SIGMOID") == "1" else []),
         )
         def ocb(index, tiles, aliases=()):
             return ttnn.CBDescriptor(total_size=tiles * 2048, core_ranges=out_set, format_descriptors=[

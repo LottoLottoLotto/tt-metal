@@ -138,7 +138,7 @@ def _make_program(recurrent, gate, gamma, output, gate_column_offset):
         per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
             brisc_args=heads, trisc_args=compute_args
         ),
-        defines=[("RMSNORM", "1")],
+        defines=[("RMSNORM", "1")] + ([("OUTPUT_GATE_SIGMOID", "1")] if __import__("os").environ.get("QWEN_GDN_OUTPUT_GATE_SIGMOID") == "1" else []),
     )
     descriptors = kernel.get_kernel_descriptors()
     return ttnn.ProgramDescriptor(kernels=descriptors.kernels, cbs=_cb_descriptors(value_heads), semaphores=[])

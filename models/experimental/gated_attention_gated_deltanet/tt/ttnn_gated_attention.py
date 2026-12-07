@@ -219,6 +219,37 @@ def _get_sdpa_compute_kernel_config():
     )
 
 
+
+_KV_HADAMARD_CACHE = {}
+
+def _get_kv_hadamard_mats(device, head_dim: int):
+    key = (id(device), int(head_dim))
+    if key in _KV_HADAMARD_CACHE:
+        return _KV_HADAMARD_CACHE[key]
+    import math
+    import torch
+    # Deterministic random-sign Walsh-Hadamard orthogonal matrix: W = diag(s) @ H / sqrt(D)
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    while h.shape[0] < head_dim:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h / math.sqrt(float(head_dim))
+    g = torch.Generator(device="cpu")
+    g.manual_seed(20260401)
+    signs = (torch.randint(0, 2, (head_dim,), generator=g, dtype=torch.float32) * 2.0 - 1.0)
+    w = (signs.unsqueeze(1) * h).to(torch.bfloat16).contiguous()  # [D, D], W @ W.T = I
+    wt = w.T.contiguous()
+    w_tt = ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    wt_tt = ttnn.from_torch(wt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cfg = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    _KV_HADAMARD_CACHE[key] = (w_tt, wt_tt, cfg)
+    return w_tt, wt_tt, cfg
+
 def gated_attention_forward_ttnn(
     hidden_states,
     q_proj_weight,
@@ -495,6 +526,32 @@ def gated_attention_forward_ttnn(
             query_states, key_states = apply_rotary_pos_emb_ttnn(query_states, key_states, cos_4d, sin_4d)
         else:
             query_states, key_states = apply_rotary_pos_emb_ttnn(query_states, key_states, cos, sin)
+
+    # Optional TurboQuant-style randomized Walsh-Hadamard KV rotation (QWEN4_KV_HADAMARD=1)
+    _kv_hadamard = _os.environ.get("QWEN4_KV_HADAMARD") == "1"
+    if _kv_hadamard:
+        _h_w, _h_wt, _h_cfg = _get_kv_hadamard_mats(device, head_dim)
+        _q_r = ttnn.matmul(query_states, _h_w, compute_kernel_config=_h_cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(query_states); query_states = _q_r
+        if 'q_decode' in locals():
+            q_decode = query_states
+        if 'k_sharded' in locals() and k_sharded is not None:
+            def _rot_sh(_t):
+                _mc = _t.memory_config()
+                _i = ttnn.to_memory_config(_t, ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(_t)
+                _r = ttnn.matmul(_i, _h_w, compute_kernel_config=_h_cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(_i)
+                _o = ttnn.to_memory_config(_r, _mc)
+                ttnn.deallocate(_r)
+                return _o
+            k_sharded = tuple(_rot_sh(_x) for _x in k_sharded) if isinstance(k_sharded, tuple) else _rot_sh(k_sharded)
+            v_sharded = tuple(_rot_sh(_x) for _x in v_sharded) if isinstance(v_sharded, tuple) else _rot_sh(v_sharded)
+        else:
+            _k_r = ttnn.matmul(key_states, _h_w, compute_kernel_config=_h_cfg, memory_config=key_states.memory_config())
+            ttnn.deallocate(key_states); key_states = _k_r
+            _v_r = ttnn.matmul(value_states, _h_w, compute_kernel_config=_h_cfg, memory_config=value_states.memory_config())
+            ttnn.deallocate(value_states); value_states = _v_r
 
     # KV cache handling
     _use_sdpa_decode = False
@@ -902,6 +959,17 @@ def gated_attention_forward_ttnn(
             compute_kernel_config=_get_sdpa_compute_kernel_config(),
         )
     ttnn.deallocate(query_states)
+
+    if _kv_hadamard:
+        if verify_two:
+            _ao_4d = ttnn.reshape(attn_output, [1, 2, num_attention_heads, head_dim])
+            _ao_u = ttnn.matmul(_ao_4d, _h_wt, compute_kernel_config=_h_cfg, memory_config=attn_output.memory_config())
+            ttnn.deallocate(attn_output)
+            attn_output = ttnn.reshape(_ao_u, [1, 2, num_attention_heads * head_dim])
+        else:
+            _ao_u = ttnn.matmul(attn_output, _h_wt, compute_kernel_config=_h_cfg, memory_config=attn_output.memory_config())
+            ttnn.deallocate(attn_output)
+            attn_output = _ao_u
 
     # Convert from [B, H, T, D] back to [B, T, H*D]
     if verify_two:
