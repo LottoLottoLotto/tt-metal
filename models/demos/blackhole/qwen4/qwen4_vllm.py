@@ -434,7 +434,11 @@ class Qwen4ForCausalLM:
             if REGISTRY.enabled:
                 self._drain_zero_mtp_blocks()
             elif page_table_row is not None:
-                pt_list = page_table_row.to(torch.int64).cpu().tolist()
+                pt_list = (
+                    [int(b) for b in page_table_row]
+                    if isinstance(page_table_row, (list, tuple))
+                    else page_table_row.to(torch.int64).cpu().tolist()
+                )
                 to_zero = []
                 for p_slot in (int(position), int(position) + 1):
                     b_idx = p_slot // _BLOCK_SIZE
