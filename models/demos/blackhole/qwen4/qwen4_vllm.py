@@ -31,12 +31,29 @@ class Qwen4ForCausalLM:
     """vLLM TT-plugin model wrapper for Qwen/Qwen4-35B-A3B on Blackhole P150."""
 
     model_capabilities = {
-        "supports_prefix_caching": False,
+        "supports_prefix_caching": True,
+        "exact_prefix_resume": True,
         "supports_async_decode": False,
         "supports_sample_on_device": False,
         "supports_greedy_only_sample_on_device": True,
         "supports_sampled_speculation": True,
     }
+
+    @classmethod
+    def get_max_tokens_all_users(
+        cls,
+        model_name: str,
+        num_devices: int,
+        tt_data_parallel: int,
+        max_model_len: int,
+        max_num_seqs: int,
+    ) -> int:
+        # Enlarged BFP8 paged-KV pool for multi-session prefix reuse (default 8,192 blocks = 524,288 tokens = 4x 131K).
+        default_blocks = 8192 if int(max_model_len) >= 131072 else max(4 * ((int(max_model_len) + _BLOCK_SIZE - 1) // _BLOCK_SIZE), 2048)
+        kv_blocks = int(os.environ.get("QWEN4_KV_NUM_BLOCKS", str(min(default_blocks, 8192))))
+        min_blocks = (int(max_model_len) + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+        kv_blocks = max(kv_blocks, min_blocks)
+        return kv_blocks * _BLOCK_SIZE
 
     def __init__(
         self,
@@ -59,6 +76,24 @@ class Qwen4ForCausalLM:
         self._last_topk_payload = None
         self._topk_sentinel = torch.zeros((1, 1, 1), dtype=torch.float32)
         self._last_draft_dist = None
+        self._pending_zero_mtp_blocks: set[int] = set()
+        self._active_req_mtp_blocks: set[int] = set()
+        if mtp is not None:
+            from vllm_tt_plugin.prefix_resume import REGISTRY
+
+            REGISTRY.register_block_callback(self._queue_zero_mtp_blocks)
+
+    def _queue_zero_mtp_blocks(self, block_ids: list[int]) -> None:
+        for b in block_ids:
+            if b > 0:
+                self._pending_zero_mtp_blocks.add(int(b))
+
+    def _drain_zero_mtp_blocks(self) -> int:
+        if self.mtp is None or not self._pending_zero_mtp_blocks:
+            return 0
+        ids = sorted(self._pending_zero_mtp_blocks)
+        self._pending_zero_mtp_blocks.clear()
+        return self.mtp.zero_kv_blocks(ids)
 
     # vLLM ModelRegistry text-generation protocol stubs (execution goes through TTModelRunner).
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -163,6 +198,16 @@ class Qwen4ForCausalLM:
             )
             logger.info("[Qwen4 vLLM] MTP-1 speculative drafter enabled")
 
+        from vllm_tt_plugin.prefix_resume import REGISTRY
+
+        max_snaps = int(os.environ.get("QWEN4_PREFIX_MAX_SNAPSHOTS", "32"))
+        REGISTRY.configure(
+            align=2048,
+            block_size=_BLOCK_SIZE,
+            max_snapshots=max_snaps,
+            fork_hints=True,
+            lookahead_tokens=(1 if mtp is not None else 0),
+        )
         return cls(model, args, mesh_device, mtp=mtp)
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
@@ -280,6 +325,7 @@ class Qwen4ForCausalLM:
         # GDN M=1 native_frontend/fused_output inboxes and _dec_* staging buffers) are
         # placed in free memory that active MTP traces overwrite on execution.
         if self.mtp_available():
+            self.mtp.zero_kv_blocks([1])
             self.mtp_warmup(capture=False)
         if enable_trace:
             model.reset()
@@ -294,15 +340,59 @@ class Qwen4ForCausalLM:
                 self.mtp_warmup(capture=True)
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
+        from vllm_tt_plugin.prefix_resume import REGISTRY
+
         model = self.model[0]
-        model.reset()
-        if self.mtp is not None:
-            self.mtp.reset()
-        if page_table is not None:
-            model.set_page_table_row(page_table[0])
+        # Per-request sampler/speculation state must NEVER be carried over across requests
+        self._last_topk_payload = None
+        self._last_draft_dist = None
+
         seq_len = int(prompt_lens[0]) if prompt_lens is not None else int(tokens.shape[1])
         input_ids = tokens[:1, :seq_len].to(torch.long).cpu()
-        logits = model.prefill(input_ids, mtp=self.mtp)  # [vocab_size] FP32
+        full_ids_1d = input_ids[0].numpy()
+
+        start_pos_arg = kwargs.get("start_pos")
+        start_pos = int(torch.as_tensor(start_pos_arg).reshape(-1)[0].item()) if start_pos_arg is not None else 0
+        req_ids = kwargs.get("prefill_request_ids")
+        req_id = req_ids[0] if req_ids else None
+
+        if page_table is not None:
+            model.set_page_table_row(page_table[0])
+        if self.mtp is not None:
+            if REGISTRY.enabled:
+                self._drain_zero_mtp_blocks()
+            elif page_table is not None:
+                # When --no-enable-prefix-caching is passed, zero this request's KV blocks in MTP
+                # (including the partial tail block where the first decode step will write).
+                pt_ids = [int(b) for b in page_table[0].to(torch.int64).cpu().tolist() if int(b) > 0]
+                n_used = (seq_len + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+                self._active_req_mtp_blocks = set(pt_ids[:n_used])
+                self.mtp.zero_kv_blocks(pt_ids[:n_used])
+
+        if start_pos > 0 and REGISTRY.active:
+            snap = REGISTRY.take(full_ids_1d, start_pos, request_id=req_id)
+            model.restore_resume_state(snap, start_pos=start_pos)
+        else:
+            start_pos = 0
+            model.reset()
+            if self.mtp is not None:
+                self.mtp.reset()
+
+        snapshot_cb = None
+        if REGISTRY.active and page_table is not None and seq_len > 2048:
+            pt_list = page_table[0].to(torch.int64).cpu().tolist()
+            last_full = ((seq_len - 1) // 2048) * 2048
+
+            def _snapshot_cb(s1: int) -> None:
+                need_last = (s1 == last_full) and (not REGISTRY.has(full_ids_1d, s1))
+                need_fork = REGISTRY.wanted(full_ids_1d, s1)
+                if need_last or need_fork:
+                    payload, nbytes = model.capture_resume_state()
+                    REGISTRY.put(full_ids_1d, s1, pt_list, payload, nbytes)
+
+            snapshot_cb = _snapshot_cb
+
+        logits = model.prefill(input_ids, mtp=self.mtp, start_pos=start_pos, snapshot_cb=snapshot_cb)  # [vocab_size] FP32
         out = logits.reshape(1, 1, -1)
         rope_deltas = torch.zeros(1, dtype=torch.long)
         return out, rope_deltas
@@ -334,10 +424,27 @@ class Qwen4ForCausalLM:
         return [int(first_token)]
 
     def mtp_step(self, committed_token: int, drafts, position: int, page_table_row, request=None):
+        from vllm_tt_plugin.prefix_resume import REGISTRY
+
         model = self.model[0]
         lm_mode = getattr(getattr(model, "lm_head", None), "mode", "unknown")
         if page_table_row is not None:
             model.set_page_table_row(page_table_row)
+        if self.mtp is not None:
+            if REGISTRY.enabled:
+                self._drain_zero_mtp_blocks()
+            elif page_table_row is not None:
+                pt_list = page_table_row.to(torch.int64).cpu().tolist()
+                to_zero = []
+                for p_slot in (int(position), int(position) + 1):
+                    b_idx = p_slot // _BLOCK_SIZE
+                    if 0 <= b_idx < len(pt_list):
+                        bid = int(pt_list[b_idx])
+                        if bid > 0 and bid not in self._active_req_mtp_blocks:
+                            self._active_req_mtp_blocks.add(bid)
+                            to_zero.append(bid)
+                if to_zero:
+                    self.mtp.zero_kv_blocks(to_zero)
         model.seq_pos = int(position)
         if request is not None:
             from collections import Counter

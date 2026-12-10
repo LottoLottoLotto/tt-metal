@@ -210,6 +210,41 @@ class Qwen4MTPDrafter:
         self.v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.layer.attention.set_paged_kv_cache(self.k_cache, self.v_cache)
         self._num_kv_blocks = num_blocks
+        # Pre-allocated static zero block + page table for zero-allocation in-place MTP KV block zeroing (Option 1).
+        self._zero_kv_block = ttnn.zeros(
+            [1, self.args.n_kv_heads, self.kv_block_size, self.args.head_dim],
+            dtype=self.kv_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._zero_kv_pt = ttnn.from_torch(
+            torch.zeros((1, 8), dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def zero_kv_blocks(self, block_ids) -> int:
+        """Zero specific physical KV blocks in MTP's paged K/V caches in-place (no device allocations)."""
+        if not self.use_paged_attention or self.k_cache is None or not block_ids:
+            return 0
+        count = 0
+        for bid in block_ids:
+            b = int(bid)
+            if b <= 0 or b >= self._num_kv_blocks:
+                continue
+            pt_h = torch.zeros((1, 8), dtype=torch.int32)
+            pt_h[0, 0] = b
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(pt_h, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+                self._zero_kv_pt,
+            )
+            ttnn.experimental.paged_fill_cache(self.k_cache, self._zero_kv_block, self._zero_kv_pt, batch_idx=0)
+            ttnn.experimental.paged_fill_cache(self.v_cache, self._zero_kv_block, self._zero_kv_pt, batch_idx=0)
+            count += 1
+        return count
 
     def reset(self):
         self.layer.reset_state()

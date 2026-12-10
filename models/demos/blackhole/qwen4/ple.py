@@ -117,6 +117,15 @@ class HostNGramTable:
     def reset(self, slot: int = 0) -> None:
         self._context.pop(slot, None)
 
+    def get_context(self, slot: int = 0) -> torch.Tensor:
+        ctx = self._context.get(slot)
+        if ctx is None:
+            return torch.full((1, self.context_len), self.eos_token_id, dtype=torch.long)
+        return ctx.clone()
+
+    def set_context(self, ctx: torch.Tensor, slot: int = 0) -> None:
+        self._context[slot] = ctx.long().cpu().clone()
+
     def _shift_right_ignore_eos(self, token_ids: torch.Tensor, shift: int) -> torch.Tensor:
         if shift == 0:
             return token_ids
@@ -301,6 +310,25 @@ class Qwen4PLELayer:
         )
         ttnn.copy_host_to_device_tensor(z9_host, self._conv_hist_9)
         self._conv_hist_cpu.zero_()
+
+    def snapshot_state(self) -> dict:
+        """Capture PLE conv ring + prefill conv history to CPU for exact prefix resume (~0.56 MiB)."""
+        ring_cpu = [ttnn.to_torch(r).to(torch.bfloat16).contiguous() for r in self._conv_ring]
+        hist9_cpu = ttnn.to_torch(self._conv_hist_9).to(torch.bfloat16).contiguous()
+        return {
+            "conv_ring": ring_cpu,
+            "conv_hist_9": hist9_cpu,
+            "conv_hist_cpu": self._conv_hist_cpu.clone(),
+        }
+
+    def restore_state(self, snap: dict) -> None:
+        """Restore PLE conv ring + prefill conv history in-place (preserving device addresses)."""
+        for t_cpu, r_dev in zip(snap["conv_ring"], self._conv_ring):
+            t_host = ttnn.from_torch(t_cpu.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            ttnn.copy_host_to_device_tensor(t_host, r_dev)
+        h9_host = ttnn.from_torch(snap["conv_hist_9"].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(h9_host, self._conv_hist_9)
+        self._conv_hist_cpu.copy_(snap["conv_hist_cpu"])
 
     def forward_traced_v2_ondevice(
         self,

@@ -390,6 +390,78 @@ class Qwen4Transformer:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
 
+    def capture_resume_state(self) -> tuple[dict, int]:
+        """Capture all non-KV model state (30 GDN rec + conv, Layer-1 PLE ring + n-gram ctx) to CPU."""
+        ttnn.synchronize_device(self.device)
+        gdn_rec = []
+        nbytes = 0
+        if self._native_gdn_states:
+            conv_cpu = ttnn.to_torch(self._native_gdn_conv_pool).to(torch.bfloat16).contiguous()
+            nbytes += int(conv_cpu.numel() * conv_cpu.element_size())
+            for _layer, rec, _conv in self._native_gdn_states:
+                r_cpu = ttnn.to_torch(rec).to(torch.bfloat16).contiguous()
+                nbytes += int(r_cpu.numel() * r_cpu.element_size())
+                gdn_rec.append(r_cpu)
+        else:
+            conv_cpu = None
+        ple_snap = None
+        for layer in self.layers:
+            if layer.ple is not None:
+                ple_snap = layer.ple.snapshot_state()
+                for t in ple_snap["conv_ring"]:
+                    nbytes += int(t.numel() * t.element_size())
+                nbytes += int(ple_snap["conv_hist_9"].numel() * ple_snap["conv_hist_9"].element_size())
+                nbytes += int(ple_snap["conv_hist_cpu"].numel() * ple_snap["conv_hist_cpu"].element_size())
+                break
+        ple_ctx = self.ple_table.get_context(slot=0) if self.ple_table is not None else None
+        if ple_ctx is not None:
+            nbytes += int(ple_ctx.numel() * ple_ctx.element_size())
+        return {
+            "gdn_rec": gdn_rec,
+            "gdn_conv": conv_cpu,
+            "ple_snap": ple_snap,
+            "ple_ctx": ple_ctx,
+        }, nbytes
+
+    def restore_resume_state(self, payload: dict, start_pos: int, skip_gdn_layer: int | None = None) -> None:
+        """Restore non-KV model state in-place (preserving device addresses for Metal traces)."""
+        self.seq_pos = int(start_pos)
+        if self.ple_table is not None and payload.get("ple_ctx") is not None:
+            self.ple_table.set_context(payload["ple_ctx"], slot=0)
+        for layer in self.layers:
+            if layer.ple is not None and payload.get("ple_snap") is not None:
+                layer.ple.restore_state(payload["ple_snap"])
+            if not layer.is_full_attention and self._native_gdn_states:
+                dn = layer.attention
+                if getattr(dn, "split_conv_state", None) is not None:
+                    for buf in dn.split_conv_state:
+                        ttnn.deallocate(buf)
+                    dn.split_conv_state = None
+        if self._native_gdn_states:
+            conv_host = ttnn.from_torch(
+                payload["gdn_conv"].contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            ttnn.copy_host_to_device_tensor(conv_host, self._native_gdn_conv_pool)
+            for idx, (layer, rec, conv) in enumerate(self._native_gdn_states):
+                if skip_gdn_layer is not None and idx == skip_gdn_layer:
+                    # Planted-bug hook: leave this layer zeroed to verify exactness harness catches missing state
+                    z_rec = ttnn.from_torch(
+                        torch.zeros(tuple(int(d) for d in rec.shape), dtype=torch.bfloat16),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                    )
+                    ttnn.copy_host_to_device_tensor(z_rec, rec)
+                else:
+                    r_host = ttnn.from_torch(
+                        payload["gdn_rec"][idx].contiguous(),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                    )
+                    ttnn.copy_host_to_device_tensor(r_host, rec)
+                layer.attention.set_external_state(rec, conv)
+
     def _compute_logits_cpu(self, h_last: ttnn.Tensor) -> torch.Tensor:
         """h_last: [1, 1, 1, 2048] BF16 TILE -> [vocab_size] FP32 CPU tensor."""
         return self.lm_head.forward_logits_cpu(h_last)
@@ -401,19 +473,29 @@ class Qwen4Transformer:
         diag_norms: list[float] | None = None,
         mtp=None,
         chunk_size: int = 2048,
+        start_pos: int = 0,
+        snapshot_cb=None,
     ) -> torch.Tensor:
         """Prefill prompt token IDs [1, T] or [T] -> returns last-token logits [vocab_size] FP32.
 
         Automatically chunks prompts longer than `chunk_size` (default 2048, multiple of
         kv_block_size=64) to bound GDN L1 + MoE routing memory and reuse compiled 2K kernels.
+        When `start_pos > 0`, assumes model state has been restored to `start_pos` (a multiple
+        of `chunk_size`) and prefills only `input_ids[:, start_pos:T]` with identical chunking.
         """
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
         T = int(input_ids.shape[1])
+        start_pos = int(start_pos)
+        if start_pos < 0 or start_pos >= T:
+            raise ValueError(f"Invalid start_pos={start_pos} for T={T}")
+        if start_pos > 0 and (start_pos % chunk_size != 0):
+            raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
+        tail_T = T - start_pos
 
         # Release active decode traces before long eager prefill so TT-Metal's allocator
         # never overlaps prefill buffers with live trace buffers (recapture takes ~15 ms).
-        if T > 256 and (
+        if tail_T > 256 and (
             getattr(self, "_v2_trace_captured", False)
             or getattr(self, "_trace_captured", False)
             or getattr(self, "_v3_trace_captured", False)
@@ -421,13 +503,11 @@ class Qwen4Transformer:
         ):
             self.release_traces()
 
-        # Host PLE lookup on the full sequence once so cross-chunk n-gram hashes are exact
-        if ple_embeddings_cpu is None and self.ple_table is not None:
-            ple_embeddings_cpu = self.ple_table.lookup(input_ids, slot=0, update_cache=True)
-
-        if T <= chunk_size or not self.use_paged_attention:
+        if (start_pos == 0 and T <= chunk_size) or not self.use_paged_attention:
+            if ple_embeddings_cpu is None and self.ple_table is not None:
+                ple_embeddings_cpu = self.ple_table.lookup(input_ids[:, start_pos:T], slot=0, update_cache=True)
             return self._prefill_single_chunk(
-                input_ids,
+                input_ids[:, start_pos:T],
                 ple_embeddings_cpu=ple_embeddings_cpu,
                 diag_norms=diag_norms,
                 mtp=mtp,
@@ -436,12 +516,16 @@ class Qwen4Transformer:
             )
 
         logits = None
-        for s0 in range(0, T, chunk_size):
+        for s0 in range(start_pos, T, chunk_size):
             s1 = min(s0 + chunk_size, T)
             is_last = (s1 == T)
             sub_ids = input_ids[:, s0:s1]
             if ple_embeddings_cpu is not None:
-                sub_ple = ple_embeddings_cpu[:, s0:s1, :] if ple_embeddings_cpu.ndim == 3 else ple_embeddings_cpu[s0:s1]
+                p0, p1 = s0 - start_pos, s1 - start_pos
+                sub_ple = ple_embeddings_cpu[:, p0:p1, :] if ple_embeddings_cpu.ndim == 3 else ple_embeddings_cpu[p0:p1]
+            elif self.ple_table is not None:
+                # Per-chunk PLE lookup keeps self.ple_table._context[0] exact at every chunk boundary s1!
+                sub_ple = self.ple_table.lookup(sub_ids, slot=0, update_cache=True)
             else:
                 sub_ple = None
             next_tok = int(input_ids[0, s1].item()) if not is_last else None
@@ -453,6 +537,8 @@ class Qwen4Transformer:
                 is_last=is_last,
                 next_tok_for_mtp=next_tok,
             )
+            if not is_last and snapshot_cb is not None and (s1 % chunk_size == 0):
+                snapshot_cb(s1)
         return logits
 
     def _prefill_single_chunk(
