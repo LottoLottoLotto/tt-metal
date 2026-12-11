@@ -315,3 +315,42 @@ class Qwen4MTPDrafter:
             return draft_h, hyper_out
         ttnn.deallocate(hyper_out)
         return draft_h
+
+    def forward_hidden_batched(
+        self,
+        next_token_emb: ttnn.Tensor,
+        prev_hidden: ttnn.Tensor,
+        cos: ttnn.Tensor,
+        sin: ttnn.Tensor,
+        position_tensor: ttnn.Tensor,
+        page_table: ttnn.Tensor,
+        batch: int = 2,
+    ) -> ttnn.Tensor:
+        """Batched MTP draft pass for B=2 independent sequences (shares 1 weight read, bit-identical to B=1)."""
+        mc = ttnn.L1_MEMORY_CONFIG
+        rn_cfg = _get_fp32_rmsnorm_cfg(self.device)
+        ne = ttnn.rms_norm(next_token_emb, weight=self.norm_emb_w, epsilon=self.args.norm_eps, compute_kernel_config=rn_cfg, memory_config=mc)
+        pe = ttnn.matmul(ne, self.w_fc_emb, program_config=self.pc_fc, compute_kernel_config=self.compute_decode, memory_config=mc)
+        ttnn.deallocate(ne)
+
+        if self.is_4stream_hidden:
+            nh = group_rms_norm_4(prev_hidden, self.norm_hid_w, eps=self.args.norm_eps, memory_config=mc)
+            ph = ttnn.linear(nh, self.w_fc_hid, compute_kernel_config=self.compute_decode, memory_config=mc)
+            ttnn.deallocate(nh)
+            hyper_x = ttnn.add(ph, pe, memory_config=mc)
+            ttnn.deallocate(ph); ttnn.deallocate(pe)
+        else:
+            nh = ttnn.rms_norm(prev_hidden, weight=self.norm_hid_w, epsilon=self.args.norm_eps, compute_kernel_config=rn_cfg, memory_config=mc)
+            ph = ttnn.linear(nh, self.w_fc_hid, compute_kernel_config=self.compute_decode, memory_config=mc)
+            ttnn.deallocate(nh)
+            fused = ttnn.add(pe, ph, memory_config=mc)
+            ttnn.deallocate(pe); ttnn.deallocate(ph)
+            hyper_x = ttnn.concat([fused] * self.args.hc_count, dim=1, memory_config=mc)
+            ttnn.deallocate(fused)
+
+        hyper_out, _ = self.layer.decode_batched(
+            hyper_x, cos, sin, position_tensor, page_table, batch=batch, hn_in=None, next_attn_hc=None,
+        )
+        draft_h, _ = self.final_mixer.mix(hyper_out)
+        ttnn.deallocate(hyper_out)
+        return draft_h

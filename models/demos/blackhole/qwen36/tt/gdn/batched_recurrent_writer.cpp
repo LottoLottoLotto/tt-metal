@@ -64,35 +64,20 @@ void kernel_main() {
         const uint32_t face_row = (slot / 16) * 1024 + (slot % 16) * 32;
         cb_reserve_back(0, 4); cb_reserve_back(1, 4); cb_reserve_back(2, 4);
         cb_reserve_back(3, 1); cb_reserve_back(4, 1); cb_reserve_back(6, 1); cb_reserve_back(7, 1);
-        // L1 rows: q and k to staging in natural key order, v straight into place.
+        // L1 rows: q, k, v straight into place in natural key order 0..127 (matches FusedGdnCore).
         const uint32_t sources[3] = {key * 4, 64 + key * 4, 128 + head * 4};
         for (uint32_t tile = 0; tile < 4; ++tile) {
             for (uint32_t face = 0; face < 2; ++face) {
-                for (uint32_t operand = 0; operand < 2; ++operand) {
+                for (uint32_t operand = 0; operand < 3; ++operand) {
                     noc_async_read(get_noc_addr(sources[operand] + tile, qkv) + face_row + face * 512,
-                                   stage + operand * 256 + (tile * 2 + face) * 32, 32);
+                                   get_write_ptr(operand) + tile * tile_bytes + face * 512, 32);
                 }
-                noc_async_read(get_noc_addr(sources[2] + tile, qkv) + face_row + face * 512,
-                               get_write_ptr(2) + tile * tile_bytes + face * 512, 32);
             }
         }
         const uint32_t scalar = face_row + (head / 16) * 512;
         noc_async_read(get_noc_addr(256, mega) + scalar, stage + 512, 32);
         noc_async_read(get_noc_addr(257, mega) + scalar, stage + 544, 32);
         noc_async_read_barrier();
-        // q, k: working column 16b + i <- key b + 8i, so word w of working row b pairs
-        // keys b + 16w (low half) and b + 16w + 8 (high half).
-        for (uint32_t operand = 0; operand < 2; ++operand) {
-            const uint32_t dst = get_write_ptr(operand);
-            for (uint32_t w = 0; w < 8; ++w) {
-                const auto* src = reinterpret_cast<volatile uint32_t*>(stage + operand * 256 + w * 32);
-                for (uint32_t k = 0; k < 4; ++k) {
-                    const uint32_t lo = src[k], hi = src[k + 4];
-                    reinterpret_cast<volatile uint32_t*>(dst + k * tile_bytes)[w] = (lo & 0xffffu) | (hi << 16);
-                    reinterpret_cast<volatile uint32_t*>(dst + k * tile_bytes + 512)[w] = (lo >> 16) | (hi & 0xffff0000u);
-                }
-            }
-        }
         const auto* scalars = reinterpret_cast<volatile uint16_t*>(stage + 512);
         const auto* constants = reinterpret_cast<volatile uint16_t*>(decay);
         reinterpret_cast<volatile uint16_t*>(get_write_ptr(3))[0] = scalars[head % 16];
@@ -127,8 +112,8 @@ void kernel_main() {
             cb_wait_front(17, 4);
             if (active) {
                 const uint32_t rows = get_read_ptr(17);
-                for (uint32_t run = 0; run < 2; ++run) {
-                    noc_async_write(rows + run * kRun, get_noc_addr(index * 128 + tile_row * 2 + run, state), kRun);
+                for (uint32_t r = 0; r < 32; ++r) {
+                    noc_async_write(rows + r * 256, get_noc_addr(index * 128 + tile_row * 32 + r, state), 256);
                 }
                 noc_async_writes_flushed();
             }

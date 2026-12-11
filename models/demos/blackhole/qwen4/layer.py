@@ -17,7 +17,12 @@ import torch
 import ttnn
 
 from models.demos.blackhole.qwen36.tt.attention import AttentionConfig, Qwen36GatedAttention
+from models.demos.blackhole.qwen36.tt.attention.batched import batched_decode_forward as attn_batched_forward
 from models.demos.blackhole.qwen36.tt.gdn import GDNConfig, Qwen36GatedDeltaNet
+from models.demos.blackhole.qwen36.tt.gdn.batched_decode import (
+    forward_batched as gdn_forward_batched,
+    forward_batched_verify_b2 as gdn_forward_batched_verify_b2,
+)
 from models.demos.blackhole.qwen36.tt.moe import Qwen36MoE
 from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection
 from models.demos.blackhole.qwen4.ple import Qwen4PLELayer
@@ -254,6 +259,95 @@ class Qwen4DecoderLayer:
 
         mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
         mlp_out = self.feed_forward.forward(mlp_in, mode="decode")
+        ttnn.deallocate(mlp_in)
+
+        if next_attn_hc is not None:
+            hyper_out, hn_next = self.mlp_hc.combine_and_rmsnorm(hyper_mid, mlp_out, mlp_inj, next_attn_hc)
+        else:
+            hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
+            hn_next = None
+        ttnn.deallocate(hyper_mid)
+        ttnn.deallocate(mlp_out)
+        ttnn.deallocate(mlp_inj)
+        return hyper_out, hn_next
+
+    def decode_batched(
+        self,
+        hyper_x: ttnn.Tensor,
+        cos: ttnn.Tensor,
+        sin: ttnn.Tensor,
+        position_tensor: ttnn.Tensor,
+        page_table: ttnn.Tensor,
+        batch: int,
+        hn_in: ttnn.Tensor | None = None,
+        next_attn_hc=None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
+        """Fused batched decode pass for B in {1, 2, 4, 8} independent requests (bit-identical to decode_one_fused)."""
+        if hn_in is not None:
+            attn_in_4d, attn_inj = self.attn_hc.mix_from_hn(hn_in)
+        else:
+            attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
+        if self.is_full_attention:
+            attn_out_4d = attn_batched_forward(
+                self.attention, attn_in_4d, cos, sin, position_tensor, page_table,
+            )
+        else:
+            attn_out_4d = gdn_forward_batched(self.attention, attn_in_4d, position_tensor)
+        ttnn.deallocate(attn_in_4d)
+
+        hyper_mid, hn_mlp = self.attn_hc.combine_and_rmsnorm(hyper_x, attn_out_4d, attn_inj, self.mlp_hc)
+        ttnn.deallocate(hyper_x)
+        ttnn.deallocate(attn_out_4d)
+        ttnn.deallocate(attn_inj)
+
+        mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
+        mlp_out = self.feed_forward._forward_routed(mlp_in, batch)
+        ttnn.deallocate(mlp_in)
+
+        if next_attn_hc is not None:
+            hyper_out, hn_next = self.mlp_hc.combine_and_rmsnorm(hyper_mid, mlp_out, mlp_inj, next_attn_hc)
+        else:
+            hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
+            hn_next = None
+        ttnn.deallocate(hyper_mid)
+        ttnn.deallocate(mlp_out)
+        ttnn.deallocate(mlp_inj)
+        return hyper_out, hn_next
+
+    def decode_batched_verify_b2(
+        self,
+        hyper_x: ttnn.Tensor,
+        cos: ttnn.Tensor,
+        sin: ttnn.Tensor,
+        pos4: ttnn.Tensor,
+        page_table: ttnn.Tensor,
+        shadow_rec=None,
+        shadow_conv=None,
+        hn_in: ttnn.Tensor | None = None,
+        next_attn_hc=None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
+        """Fused B=2 x MTP-1 verify pass (4 rows: [seq0_cur, seq0_dft, seq1_cur, seq1_dft])."""
+        if hn_in is not None:
+            attn_in_4d, attn_inj = self.attn_hc.mix_from_hn(hn_in)
+        else:
+            attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
+        if self.is_full_attention:
+            attn_out_4d = attn_batched_forward(
+                self.attention, attn_in_4d, cos, sin, pos4, page_table, verify_b2=True,
+            )
+        else:
+            attn_out_4d = gdn_forward_batched_verify_b2(
+                self.attention, attn_in_4d, pos4, shadow_rec, shadow_conv,
+            )
+        ttnn.deallocate(attn_in_4d)
+
+        hyper_mid, hn_mlp = self.attn_hc.combine_and_rmsnorm(hyper_x, attn_out_4d, attn_inj, self.mlp_hc)
+        ttnn.deallocate(hyper_x)
+        ttnn.deallocate(attn_out_4d)
+        ttnn.deallocate(attn_inj)
+
+        mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
+        mlp_out = self.feed_forward._forward_routed(mlp_in, 4)
         ttnn.deallocate(mlp_in)
 
         if next_attn_hc is not None:

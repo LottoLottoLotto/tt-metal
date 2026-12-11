@@ -33,6 +33,7 @@ class Qwen4ForCausalLM:
     model_capabilities = {
         "supports_prefix_caching": True,
         "exact_prefix_resume": True,
+        "supports_chunked_prefill_single_device_batched": True,
         "supports_async_decode": False,
         "supports_sample_on_device": False,
         "supports_greedy_only_sample_on_device": True,
@@ -62,6 +63,7 @@ class Qwen4ForCausalLM:
         mesh_device=None,
         mtp: Optional[Qwen4MTPDrafter] = None,
         *,
+        max_batch_size: int = 1,
         vllm_config=None,
         prefix: str = "",
     ):
@@ -69,6 +71,12 @@ class Qwen4ForCausalLM:
         self.model_args = [args] if args is not None else []
         self.mesh_device = mesh_device
         self.mtp = mtp
+        self.max_batch_size = int(max_batch_size)
+        self._active_l1_slot: int | None = None
+        self._active_l1_dirty: bool = False
+        self._slot_prefill_pos: dict[int, int] = {}
+        self._last_prefill_drafts: dict[int, tuple[int | None, torch.Tensor | None]] = {}
+        self._per_req_draft_dist: dict[str, tuple[torch.Tensor, torch.Tensor] | None] = {}
         self._mtp_compiled = False
         self._mtp_traces_captured = False
         self._fast_topk_enabled = os.environ.get("QWEN4_FAST_TOPK_SAMPLER", "1") == "1"
@@ -135,9 +143,9 @@ class Qwen4ForCausalLM:
         optimizations=None,
         **kwargs,
     ):
-        if int(max_batch_size) != 1:
+        if not (1 <= int(max_batch_size) <= 4):
             raise ValueError(
-                f"Qwen4ForCausalLM only supports max_num_seqs=1 (single-sequence runtime), got max_batch_size={max_batch_size}"
+                f"Qwen4ForCausalLM supports max_num_seqs in 1..4, got max_batch_size={max_batch_size}"
             )
         os.environ.setdefault("QWEN_GDN_OUTPUT_GATE_SIGMOID", "1")
         os.environ.setdefault("QWEN36_MOE_ROUTING", "parallel")
@@ -184,8 +192,12 @@ class Qwen4ForCausalLM:
             defer_kv_alloc=True,
         )
 
+        if int(max_batch_size) > 1:
+            model.init_batched_slots(capacity=int(max_batch_size))
+            logger.info(f"[Qwen4 vLLM] Batched DRAM state bank initialized (capacity={int(max_batch_size)})")
+
         mtp = None
-        if os.environ.get("QWEN4_MTP", "1") == "1" and max_batch_size == 1:
+        if os.environ.get("QWEN4_MTP", "1") == "1":
             mtp_sd = load_qwen4_mtp_state_dict(ckpt_dir, native_experts_dir=native_experts)
             mtp = Qwen4MTPDrafter(
                 mesh_device,
@@ -196,7 +208,7 @@ class Qwen4ForCausalLM:
                 kv_block_size=_BLOCK_SIZE,
                 defer_kv_alloc=True,
             )
-            logger.info("[Qwen4 vLLM] MTP-1 speculative drafter enabled")
+            logger.info(f"[Qwen4 vLLM] MTP-1 speculative drafter enabled (max_batch_size={int(max_batch_size)})")
 
         from vllm_tt_plugin.prefix_resume import REGISTRY
 
@@ -208,7 +220,7 @@ class Qwen4ForCausalLM:
             fork_hints=True,
             lookahead_tokens=(1 if mtp is not None else 0),
         )
-        return cls(model, args, mesh_device, mtp=mtp)
+        return cls(model, args, mesh_device, mtp=mtp, max_batch_size=int(max_batch_size))
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
         caches = self.model[0].allocate_kv_caches(kv_cache_shape)
@@ -327,6 +339,14 @@ class Qwen4ForCausalLM:
         if self.mtp_available():
             self.mtp.zero_kv_blocks([1])
             self.mtp_warmup(capture=False)
+        if self.max_batch_size > 1:
+            # Eagerly compile batched decode kernels for B=2 (and B=4 if capacity>=4) using no-op (-1) positions.
+            W = model._page_table_width
+            for _b in (2, 4):
+                if _b <= self.max_batch_size:
+                    _pt = torch.zeros(_b, W, dtype=torch.int32)
+                    _ = model.decode_batched([0] * _b, [-1] * _b, _pt, use_trace=False, bucket=_b)
+            logger.info(f"[Qwen4 vLLM] Batched decode kernels compiled (max_batch_size={self.max_batch_size})")
         if enable_trace:
             model.reset()
             _ = model.prefill(torch.tensor([[1, 2, 3, 4]], dtype=torch.long), mtp=None)
@@ -346,6 +366,9 @@ class Qwen4ForCausalLM:
         # Per-request sampler/speculation state must NEVER be carried over across requests
         self._last_topk_payload = None
         self._last_draft_dist = None
+
+        if self.max_batch_size > 1:
+            return self._prefill_forward_batched(tokens, page_table, kv_cache, prompt_lens, **kwargs)
 
         seq_len = int(prompt_lens[0]) if prompt_lens is not None else int(tokens.shape[1])
         input_ids = tokens[:1, :seq_len].to(torch.long).cpu()
@@ -397,9 +420,172 @@ class Qwen4ForCausalLM:
         rope_deltas = torch.zeros(1, dtype=torch.long)
         return out, rope_deltas
 
-    def mtp_first_drafts(self, first_token: int, first_position: int, request=None):
+    def _prefill_forward_batched(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
+        from vllm_tt_plugin.prefix_resume import REGISTRY
+
         model = self.model[0]
-        if request is not None and getattr(model, "_last_prefill_draft_logits", None) is not None:
+
+        N = int(tokens.shape[0])
+        plens = [int(prompt_lens[u]) for u in range(N)] if prompt_lens is not None else [int(tokens.shape[1])] * N
+        start_pos_arg = kwargs.get("start_pos")
+        if start_pos_arg is not None:
+            sp_flat = torch.as_tensor(start_pos_arg).reshape(-1).tolist()
+            starts = [int(sp_flat[u]) for u in range(N)]
+        else:
+            starts = [0] * N
+        empty_slots = kwargs.get("empty_slots")
+        slots = [int(s) for s in empty_slots] if empty_slots is not None else list(range(N))
+        req_ids = kwargs.get("prefill_request_ids")
+        final_rows = kwargs.get("prefill_final_rows")
+
+        pt_cpu = page_table if isinstance(page_table, torch.Tensor) else ttnn.to_torch(page_table)
+        if self.mtp is not None and REGISTRY.enabled:
+            self._drain_zero_mtp_blocks()
+
+        out_logits = []
+        for u in range(N):
+            slot = slots[u]
+            spos = starts[u]
+            plen = plens[u]
+            is_final = True if final_rows is None else bool(final_rows[u])
+            req_id = req_ids[u] if (req_ids is not None and u < len(req_ids)) else None
+            input_ids = tokens[u : u + 1, :plen].to(torch.long).cpu()
+            full_ids_1d = input_ids[0].numpy()
+
+            model.set_page_table_row(pt_cpu[u])
+            # Lazy flush: only save active L1 state to DRAM if switching away from a DIFFERENT live slot
+            if self._active_l1_dirty and self._active_l1_slot is not None and self._active_l1_slot != slot:
+                model.save_active_to_slot(self._active_l1_slot)
+                self._active_l1_dirty = False
+            if self.mtp is not None and not REGISTRY.enabled:
+                pt_ids = [int(b) for b in pt_cpu[u].to(torch.int64).cpu().tolist() if int(b) > 0]
+                n_used = (plen + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+                self.mtp.zero_kv_blocks(pt_ids[:n_used])
+
+            if spos == 0:
+                model.reset()
+                if self.mtp is not None:
+                    self.mtp.reset()
+                self._slot_prefill_pos.pop(slot, None)
+            elif self._slot_prefill_pos.get(slot) == spos:
+                # Chunked prefill continuation: only reload from DRAM if another slot overwrote L1
+                if self._active_l1_slot != slot:
+                    model.load_slot_to_active(slot)
+                model.seq_pos = spos
+            elif REGISTRY.active:
+                snap = REGISTRY.take(full_ids_1d, spos, request_id=req_id)
+                model.restore_resume_state(snap, start_pos=spos)
+                self._slot_prefill_pos.pop(slot, None)
+            else:
+                spos = 0
+                model.reset()
+                if self.mtp is not None:
+                    self.mtp.reset()
+                self._slot_prefill_pos.pop(slot, None)
+
+            snapshot_cb = None
+            if REGISTRY.active and plen > 2048:
+                pt_list = pt_cpu[u].to(torch.int64).cpu().tolist()
+                last_full = ((plen - 1) // 2048) * 2048
+
+                def _snapshot_cb(s1: int, _ids=full_ids_1d, _pt=pt_list, _lf=last_full) -> None:
+                    need_last = (s1 == _lf) and (not REGISTRY.has(_ids, s1))
+                    need_fork = REGISTRY.wanted(_ids, s1)
+                    if need_last or need_fork:
+                        payload, nbytes = model.capture_resume_state()
+                        REGISTRY.put(_ids, s1, _pt, payload, nbytes)
+
+                snapshot_cb = _snapshot_cb
+
+            # Capture snapshot at chunk boundary only if final chunk's last_full or fork-hinted (matches r4)
+            if REGISTRY.active and spos > 0 and (spos % 2048 == 0) and plen > spos and self._slot_prefill_pos.get(slot) == spos:
+                last_full_u = ((plen - 1) // 2048) * 2048
+                need_last_u = is_final and (spos == last_full_u) and (not REGISTRY.has(full_ids_1d, spos))
+                need_fork_u = REGISTRY.wanted(full_ids_1d, spos)
+                if need_last_u or need_fork_u:
+                    pt_list = pt_cpu[u].to(torch.int64).cpu().tolist()
+                    payload, nbytes = model.capture_resume_state()
+                    REGISTRY.put(full_ids_1d, spos, pt_list, payload, nbytes)
+
+            lg_u = model.prefill(input_ids, mtp=self.mtp, start_pos=spos, snapshot_cb=snapshot_cb, is_final=is_final)
+            # Keep live state in active L1 lazily; flush to DRAM only when switching slots or entering B>=2
+            self._active_l1_slot = slot
+            self._active_l1_dirty = True
+            if is_final:
+                self._slot_prefill_pos.pop(slot, None)
+                if self.mtp is not None:
+                    self._last_prefill_drafts[slot] = (
+                        getattr(model, "_last_prefill_draft", None),
+                        getattr(model, "_last_prefill_draft_logits", None),
+                    )
+            else:
+                self._slot_prefill_pos[slot] = plen
+            out_logits.append(lg_u.reshape(1, -1))
+
+        out = torch.stack(out_logits, dim=0)  # [N, 1, vocab_size]
+        rope_deltas = torch.zeros(N, dtype=torch.long)
+        return out, rope_deltas
+
+    def _apply_slot_remap(self, slot_remap) -> None:
+        if slot_remap is None or self.max_batch_size <= 1:
+            return
+        model = self.model[0]
+        if self._active_l1_dirty and self._active_l1_slot is not None:
+            model.save_active_to_slot(self._active_l1_slot)
+            self._active_l1_dirty = False
+        model.remap_batched_slots(slot_remap)
+        remap_list = (slot_remap.reshape(-1).tolist() if isinstance(slot_remap, torch.Tensor) else list(slot_remap))
+        old_pp = dict(self._slot_prefill_pos)
+        self._slot_prefill_pos = {
+            dst: old_pp[int(src)]
+            for dst, src in enumerate(remap_list)
+            if int(src) in old_pp
+        }
+        old_pd = dict(self._last_prefill_drafts)
+        self._last_prefill_drafts = {
+            dst: old_pd[int(src)]
+            for dst, src in enumerate(remap_list)
+            if int(src) in old_pd
+        }
+        self._active_l1_slot = None
+
+    def clear_req_draft_state(self, req_ids) -> None:
+        for rid in req_ids:
+            self._per_req_draft_dist.pop(rid, None)
+
+    def mtp_first_drafts(
+        self,
+        first_token: int,
+        first_position: int,
+        request=None,
+        *,
+        req_id: str | None = None,
+        slot: int | None = None,
+        from_prefill: bool = True,
+    ):
+        model = self.model[0]
+        if not from_prefill:
+            tok = int(first_token)
+            if request is not None:
+                qd = (torch.tensor([tok], dtype=torch.int64), torch.ones(1, dtype=torch.float32))
+                if req_id is not None:
+                    self._per_req_draft_dist[req_id] = qd
+                if slot in (None, 0):
+                    self._last_draft_dist = qd
+            else:
+                if req_id is not None:
+                    self._per_req_draft_dist[req_id] = None
+                if slot in (None, 0):
+                    self._last_draft_dist = None
+            return [tok]
+
+        if slot is not None and slot in self._last_prefill_drafts:
+            prefill_draft, prefill_draft_logits = self._last_prefill_drafts.pop(slot)
+        else:
+            prefill_draft = getattr(model, "_last_prefill_draft", None)
+            prefill_draft_logits = getattr(model, "_last_prefill_draft_logits", None)
+
+        if request is not None and prefill_draft_logits is not None:
             from collections import Counter
             from models.demos.blackhole.qwen4.sampled_mtp import (
                 P_DRAFT,
@@ -412,21 +598,47 @@ class Qwen4ForCausalLM:
             prompt_set = set(request.prompt) if (request.prompt is not None and spec.repetition_penalty != 1.0) else None
             output_counts = Counter(request.outputs) if (request.outputs and spec.has_penalties) else None
             q_ids, q_probs, _ = build_processed_dist_from_raw(
-                model._last_prefill_draft_logits, spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
+                prefill_draft_logits, spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
             )
             u_d = philox_uniform(spec.seed, int(first_position), P_DRAFT)
             d0 = sample_from_dist(q_ids, q_probs, u_d)
-            self._last_draft_dist = (q_ids, q_probs)
+            qd = (q_ids, q_probs)
+            if req_id is not None:
+                self._per_req_draft_dist[req_id] = qd
+            if self.max_batch_size == 1 or slot in (None, 0):
+                self._last_draft_dist = qd
             return [int(d0)]
-        self._last_draft_dist = None
-        if getattr(model, "_last_prefill_draft", None) is not None:
-            return [int(model._last_prefill_draft)]
+        if req_id is not None:
+            self._per_req_draft_dist[req_id] = None
+        if self.max_batch_size == 1 or slot in (None, 0):
+            self._last_draft_dist = None
+        if prefill_draft is not None:
+            return [int(prefill_draft)]
         return [int(first_token)]
 
-    def mtp_step(self, committed_token: int, drafts, position: int, page_table_row, request=None):
+    def mtp_step(
+        self,
+        committed_token: int,
+        drafts,
+        position: int,
+        page_table_row,
+        request=None,
+        *,
+        req_id: str | None = None,
+        slot_remap=None,
+    ):
         from vllm_tt_plugin.prefix_resume import REGISTRY
 
         model = self.model[0]
+        if self.max_batch_size > 1:
+            if slot_remap is not None:
+                self._apply_slot_remap(slot_remap)
+            if self._active_l1_slot != 0:
+                if self._active_l1_dirty and self._active_l1_slot is not None:
+                    model.save_active_to_slot(self._active_l1_slot)
+                    self._active_l1_dirty = False
+                model.load_slot_to_active(0)
+                self._active_l1_slot = 0
         lm_mode = getattr(getattr(model, "lm_head", None), "mode", "unknown")
         if page_table_row is not None:
             model.set_page_table_row(page_table_row)
@@ -463,8 +675,11 @@ class Qwen4ForCausalLM:
                 )
             prompt_set = set(request.prompt) if (request.prompt is not None and spec.repetition_penalty != 1.0) else None
             output_counts = Counter(request.outputs) if (request.outputs and spec.has_penalties) else None
-            if self._last_draft_dist is not None:
-                q_ids, q_probs = self._last_draft_dist
+            qd = self._per_req_draft_dist.get(req_id) if req_id is not None else self._last_draft_dist
+            if qd is None:
+                qd = self._last_draft_dist
+            if qd is not None:
+                q_ids, q_probs = qd
             else:
                 q_ids = torch.tensor([int(drafts[0])], dtype=torch.int64)
                 q_probs = torch.ones(1, dtype=torch.float32)
@@ -479,7 +694,12 @@ class Qwen4ForCausalLM:
                 output_counts=output_counts,
                 use_trace=True,
             )
-            self._last_draft_dist = (next_q_ids, next_q_probs)
+            next_qd = (next_q_ids, next_q_probs)
+            if req_id is not None:
+                self._per_req_draft_dist[req_id] = next_qd
+            self._last_draft_dist = next_qd
+            if self.max_batch_size > 1:
+                self._active_l1_dirty = True
             return emitted, [int(next_draft)]
 
         if not getattr(self, "_verify_op_mtp_logged", False):
@@ -491,17 +711,202 @@ class Qwen4ForCausalLM:
         t0, t1, accepted, next_draft = model.verify_two_step(
             int(committed_token), int(drafts[0]), self.mtp, use_trace=True
         )
+        if self.max_batch_size > 1:
+            self._active_l1_dirty = True
         emitted = [t0, t1] if accepted else [t0]
         return emitted, [next_draft]
 
+    def mtp_step_b2(
+        self,
+        committed_tokens,
+        drafts_list,
+        positions,
+        page_table_rows,
+        req_ids,
+        requests=None,
+        *,
+        slot_remap=None,
+    ):
+        from collections import Counter
+        from vllm_tt_plugin.prefix_resume import REGISTRY
+
+        model = self.model[0]
+        if slot_remap is not None:
+            self._apply_slot_remap(slot_remap)
+        if self._active_l1_dirty and self._active_l1_slot is not None:
+            model.save_active_to_slot(self._active_l1_slot)
+            self._active_l1_dirty = False
+        self._active_l1_slot = None
+        self._last_topk_payload = None
+
+        if self.mtp is not None:
+            if REGISTRY.enabled:
+                self._drain_zero_mtp_blocks()
+            else:
+                to_zero = []
+                for s in range(2):
+                    pt_row = page_table_rows[s]
+                    if pt_row is None:
+                        continue
+                    pt_list = (
+                        [int(b) for b in pt_row]
+                        if isinstance(pt_row, (list, tuple))
+                        else pt_row.to(torch.int64).cpu().tolist()
+                    )
+                    pos_s = int(positions[s])
+                    for p_slot in (pos_s, pos_s + 1):
+                        b_idx = p_slot // _BLOCK_SIZE
+                        if 0 <= b_idx < len(pt_list):
+                            bid = int(pt_list[b_idx])
+                            if bid > 0 and bid not in self._active_req_mtp_blocks:
+                                self._active_req_mtp_blocks.add(bid)
+                                to_zero.append(bid)
+                if to_zero:
+                    self.mtp.zero_kv_blocks(to_zero)
+
+        W = model._page_table_width
+        pt2 = torch.zeros((2, W), dtype=torch.int32)
+        for s in range(2):
+            row = page_table_rows[s]
+            if isinstance(row, torch.Tensor):
+                row_t = row.reshape(-1).to(torch.int32)
+                n = min(W, int(row_t.numel()))
+                pt2[s, :n] = row_t[:n]
+            else:
+                n = min(W, len(row))
+                if n > 0:
+                    pt2[s, :n] = torch.tensor(row[:n], dtype=torch.int32)
+
+        specs = [None, None]
+        q_dists = [None, None]
+        prompt_sets = [None, None]
+        output_counts_list = [None, None]
+        any_sampled = False
+        for s in range(2):
+            req_s = requests[s] if (requests is not None and s < len(requests)) else None
+            if req_s is not None:
+                any_sampled = True
+                spec_s = self._request_to_spec(req_s)
+                specs[s] = spec_s
+                prompt_sets[s] = (
+                    set(req_s.prompt)
+                    if (req_s.prompt is not None and spec_s.repetition_penalty != 1.0)
+                    else None
+                )
+                output_counts_list[s] = (
+                    Counter(req_s.outputs)
+                    if (req_s.outputs and spec_s.has_penalties)
+                    else None
+                )
+                qd = self._per_req_draft_dist.get(req_ids[s])
+                if qd is None:
+                    qd = (
+                        torch.tensor([int(drafts_list[s][0])], dtype=torch.int64),
+                        torch.ones(1, dtype=torch.float32),
+                    )
+                q_dists[s] = qd
+
+        if not getattr(self, "_verify_op_mtp_b2_logged", False):
+            self._verify_op_mtp_b2_logged = True
+            logger.info(
+                f"[VERIFY_OP] Qwen4ForCausalLM.mtp_step_b2 active "
+                f"(sampled={any_sampled}, positions={[int(positions[0]), int(positions[1])]})"
+            )
+
+        emitted_list, accepted_list, next_drafts, next_q_dists, _ = model.verify_batched_b2_mtp1(
+            [int(committed_tokens[0]), int(committed_tokens[1])],
+            [int(drafts_list[0][0]), int(drafts_list[1][0])],
+            [int(positions[0]), int(positions[1])],
+            pt2,
+            self.mtp,
+            specs=(specs if any_sampled else None),
+            q_dists=(q_dists if any_sampled else None),
+            prompt_sets=(prompt_sets if any_sampled else None),
+            output_counts_list=(output_counts_list if any_sampled else None),
+            use_trace=True,
+        )
+        for s in range(2):
+            self._per_req_draft_dist[req_ids[s]] = next_q_dists[s]
+        if next_q_dists[0] is not None:
+            self._last_draft_dist = next_q_dists[0]
+        return emitted_list, [[int(next_drafts[0])], [int(next_drafts[1])]]
+
     def decode_forward(self, tokens, start_pos, page_table, kv_cache, **kwargs):
         model = self.model[0]
+        use_tr = bool(kwargs.get("enable_trace", True))
+        if self.max_batch_size > 1:
+            slot_remap = kwargs.get("slot_remap")
+            if slot_remap is not None:
+                self._apply_slot_remap(slot_remap)
+
+            pos_list = [int(p) for p in torch.as_tensor(start_pos).reshape(-1).tolist()]
+            tok_list = [int(t) for t in torch.as_tensor(tokens).reshape(-1).tolist()]
+            active_indices = [i for i, p in enumerate(pos_list) if p >= 0]
+
+            if len(active_indices) == 1 and active_indices[0] == 0:
+                if self._active_l1_slot != 0:
+                    if self._active_l1_dirty and self._active_l1_slot is not None:
+                        model.save_active_to_slot(self._active_l1_slot)
+                        self._active_l1_dirty = False
+                    model.load_slot_to_active(0)
+                    self._active_l1_slot = 0
+                if page_table is not None:
+                    model.set_page_table_row(page_table[0])
+                model.seq_pos = pos_list[0]
+                tok = tok_list[0]
+                if self._fast_topk_enabled and use_tr:
+                    self._last_topk_payload = model.decode_step(
+                        tok, use_trace=True, return_token_only=False, return_topk=self._fast_topk_k
+                    )
+                    self._active_l1_dirty = True
+                    return [self._topk_sentinel]
+                self._last_topk_payload = None
+                logits = model.decode_step(tok, use_trace=use_tr, return_token_only=False)
+                self._active_l1_dirty = True
+                return [logits.reshape(1, 1, -1)]
+
+            # Batched decode (B >= 2 or active slot > 0)
+            if self._active_l1_dirty and self._active_l1_slot is not None:
+                model.save_active_to_slot(self._active_l1_slot)
+                self._active_l1_dirty = False
+            self._active_l1_slot = None
+            self._last_topk_payload = None
+            max_idx = max(active_indices) if active_indices else 0
+            bucket = 2 if max_idx < 2 else 4
+            if not getattr(self, "_verify_op_batched_decode_logged", False):
+                self._verify_op_batched_decode_logged = True
+                logger.info(
+                    f"[VERIFY_OP] Qwen4ForCausalLM.decode_forward BATCHED active "
+                    f"(bucket={bucket}, active={len(active_indices)}, use_trace={use_tr})"
+                )
+            while len(tok_list) < bucket:
+                tok_list.append(0)
+            while len(pos_list) < bucket:
+                pos_list.append(-1)
+            pt_cpu = page_table if isinstance(page_table, torch.Tensor) else ttnn.to_torch(page_table)
+            W = model._page_table_width
+            pt_b = torch.zeros(bucket, W, dtype=torch.int32)
+            rows_copy = min(bucket, int(pt_cpu.shape[0]))
+            cols_copy = min(W, int(pt_cpu.shape[1]))
+            pt_b[:rows_copy, :cols_copy] = pt_cpu[:rows_copy, :cols_copy].to(torch.int32)
+            if self._fast_topk_enabled and use_tr:
+                payload = model.decode_batched(
+                    tok_list[:bucket], pos_list[:bucket], pt_b, use_trace=True, bucket=bucket,
+                    return_topk=self._fast_topk_k,
+                )
+                payload["num_active"] = len(active_indices)
+                self._last_topk_payload = payload
+                return [torch.zeros((bucket, 1, 1), dtype=torch.float32)]
+            logits_b = model.decode_batched(
+                tok_list[:bucket], pos_list[:bucket], pt_b, use_trace=use_tr, bucket=bucket
+            )  # [bucket, vocab_size] FP32
+            return [logits_b.unsqueeze(1)]
+
         if page_table is not None:
             model.set_page_table_row(page_table[0])
         if start_pos is not None:
             model.seq_pos = int(torch.as_tensor(start_pos).reshape(-1)[0].item())
         tok = int(torch.as_tensor(tokens).reshape(-1)[0].item())
-        use_tr = bool(kwargs.get("enable_trace", True))
         if not getattr(self, "_verify_op_decode_logged", False):
             self._verify_op_decode_logged = True
             logger.info(
@@ -522,11 +927,14 @@ class Qwen4ForCausalLM:
         return tt_out[0], None
 
     def materialize_last_full_logits(self) -> torch.Tensor:
-        """Fallback: materialize full [1, vocab_size] FP32 logits when fast top-K cannot apply."""
+        """Fallback: materialize full [B, vocab_size] FP32 logits when fast top-K cannot apply."""
         payload = self._last_topk_payload
         self._last_topk_payload = None
         if payload is None:
             raise RuntimeError("No pending top-K payload to materialize")
+        if payload.get("batched", False):
+            n_act = int(payload.get("num_active", payload["batch"]))
+            return payload["materialize"]()[:n_act]
         return payload["materialize"]().unsqueeze(0)
 
     @staticmethod
@@ -585,6 +993,101 @@ class Qwen4ForCausalLM:
             or self._has_active_logitsprocs(logitsprocs)
         ):
             return None
+
+        if payload.get("batched", False):
+            sz = int(temperature.shape[0])
+            V = int(payload["vocab_size"])
+            out_toks = []
+            for r in range(sz):
+                top_ids = payload["top_ids"][r]
+                top_vals = payload["top_vals"][r]
+                K = int(top_vals.shape[0])
+                tail_upper = float(payload["tail_uppers"][r])
+                rep = float(repetition_penalty[r].item()) if repetition_penalty is not None else 1.0
+                pres = float(presence_penalty[r].item()) if presence_penalty is not None else 0.0
+                freq = float(frequency_penalty[r].item()) if frequency_penalty is not None else 0.0
+                has_pen = (not no_penalties) and (rep != 1.0 or pres != 0.0 or freq != 0.0)
+                if has_pen:
+                    if rep < 1.0 or pres < 0.0 or freq < 0.0:
+                        return None
+                    from collections import Counter
+                    from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec, apply_penalties_to_subset
+
+                    p_set = None
+                    if rep != 1.0 and prompt_tokens is not None:
+                        p_set = {int(t) for t in prompt_tokens[r].tolist() if 0 <= int(t) < V}
+                    o_cnts = None
+                    if output_tokens is not None:
+                        o_cnts = Counter(int(t) for t in output_tokens[r].tolist() if 0 <= int(t) < V)
+                    pen_spec = SamplingSpec(repetition_penalty=rep, presence_penalty=pres, frequency_penalty=freq)
+                    top_vals = apply_penalties_to_subset(top_vals, top_ids, pen_spec, p_set, o_cnts)
+
+                temp = float(temperature[r].item())
+                id_order = torch.argsort(top_ids, stable=True)
+                top_ids = top_ids[id_order]
+                top_vals = top_vals[id_order]
+                vals_s, order = torch.sort(top_vals, descending=True, stable=True)
+                ids_s = top_ids[order]
+
+                if temp <= 0.0:
+                    if has_pen and float(vals_s[0].item()) <= tail_upper:
+                        return None
+                    out_toks.append(int(ids_s[0].item()))
+                    continue
+
+                tk = int(top_k[r].item())
+                tp = float(top_p[r].item())
+                if 0 < tk < K:
+                    if float(vals_s[tk - 1].item()) <= tail_upper:
+                        return None
+                    kth = vals_s[tk - 1]
+                    if vals_s[tk] < kth:
+                        vals_s = vals_s[:tk]
+                        ids_s = ids_s[:tk]
+                    else:
+                        keep_tk = vals_s >= kth
+                        vals_s = vals_s[keep_tk]
+                        ids_s = ids_s[keep_tk]
+                elif tp < 1.0:
+                    v0 = float(vals_s[0].item())
+                    exp_k = torch.exp((vals_s - v0) / temp)
+                    s_k = float(exp_k.sum().item())
+                    tail_diff = (tail_upper - v0) / temp
+                    if tail_diff > 40.0:
+                        return None
+                    z_tail_ub = (V - K) * math.exp(tail_diff)
+                    z_ub = s_k + z_tail_ub
+                    if s_k / z_ub < tp:
+                        return None
+                    cum_k = torch.cumsum(exp_k, dim=-1)
+                    keep_ub = ((cum_k - exp_k) / s_k) < tp
+                    keep_lb = ((cum_k - exp_k) / z_ub) < tp
+                    keep_ub[0] = True
+                    keep_lb[0] = True
+                    if not bool(torch.equal(keep_ub, keep_lb)):
+                        return None
+                else:
+                    return None
+
+                scaled = (vals_s - vals_s[0]) / temp
+                probs = torch.softmax(scaled, dim=-1)
+                if tp < 1.0:
+                    cum = torch.cumsum(probs, dim=-1)
+                    keep = (cum - probs) < tp
+                    keep[0] = True
+                    probs = probs * keep.to(probs.dtype)
+                    probs = probs / probs.sum().clamp(min=1e-12)
+
+                gen = generators.get(r, None) if generators else None
+                u = float(torch.rand(1, generator=gen).item())
+                cdf = torch.cumsum(probs, dim=-1)
+                idx = int(torch.searchsorted(cdf, u).item())
+                if idx >= int(ids_s.shape[0]):
+                    idx = int(ids_s.shape[0]) - 1
+                out_toks.append(int(ids_s[idx].item()))
+
+            self._last_topk_payload = None
+            return torch.tensor(out_toks, dtype=torch.int64)
 
         top_ids = payload["top_ids"]    # [K] int64
         top_vals = payload["top_vals"]  # [K] float32

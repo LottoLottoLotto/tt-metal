@@ -14,7 +14,7 @@ import torch
 import ttnn
 
 from models.common.modules.moe.tt_moe_local import decode_program_config
-from models.demos.blackhole.qwen4.hc_kernels import hc_rmsnorm_pack, ple_conv_add, ple_gate, ple_ring_commit
+from models.demos.blackhole.qwen4.hc_kernels import hc_rmsnorm_pack, ple_conv_add, ple_conv_add_batched, ple_gate, ple_ring_commit
 from models.demos.blackhole.qwen4.hyper_connection import group_rms_norm_4
 
 
@@ -329,6 +329,96 @@ class Qwen4PLELayer:
         h9_host = ttnn.from_torch(snap["conv_hist_9"].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(h9_host, self._conv_hist_9)
         self._conv_hist_cpu.copy_(snap["conv_hist_cpu"])
+
+    def init_slot_rings(self, capacity: int) -> None:
+        """Allocate per-slot CPU PLE conv rings ([9, 4, 2048] BF16) for concurrent batched decode."""
+        self._slot_rings = {
+            s: torch.zeros(self.state_len, self.hc_count, self.hidden_size, dtype=torch.bfloat16)
+            for s in range(capacity)
+        }
+
+    def reset_slot_ring(self, slot: int) -> None:
+        if hasattr(self, "_slot_rings") and slot in self._slot_rings:
+            self._slot_rings[slot].zero_()
+
+    def save_slot_from_active(self, slot: int) -> None:
+        """Copy active device _conv_ring into CPU slot `slot` (exact BF16)."""
+        if not hasattr(self, "_slot_rings"):
+            return
+        ring_cpu = torch.stack(
+            [ttnn.to_torch(r).to(torch.bfloat16).reshape(self.hc_count, self.hidden_size) for r in self._conv_ring],
+            dim=0,
+        ).contiguous()
+        self._slot_rings[slot].copy_(ring_cpu)
+
+    def load_slot_to_active(self, slot: int) -> None:
+        """Restore CPU slot `slot` into active device _conv_ring + _conv_hist_9 + _conv_hist_cpu."""
+        if not hasattr(self, "_slot_rings") or slot not in self._slot_rings:
+            return
+        ring_s = self._slot_rings[slot]  # [9, 4, 2048] BF16
+        for i, r_dev in enumerate(self._conv_ring):
+            t_host = ttnn.from_torch(
+                ring_s[i].reshape(1, self.hc_count, 1, self.hidden_size).contiguous(),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            )
+            ttnn.copy_host_to_device_tensor(t_host, r_dev)
+        h9 = ring_s.permute(1, 0, 2).unsqueeze(0).contiguous()  # [1, 4, 9, 2048]
+        h9_host = ttnn.from_torch(h9, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(h9_host, self._conv_hist_9)
+        self._conv_hist_cpu.copy_(ring_s.float())
+
+    def build_batched_ring_inputs(self, slots: list[int], active_mask: list[bool], batch: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build [1, 4, batch, 2048] BF16 tensors (r0, r3, r6) for batched PLE conv+add."""
+        r0 = torch.zeros(1, self.hc_count, batch, self.hidden_size, dtype=torch.bfloat16)
+        r1 = torch.zeros(1, self.hc_count, batch, self.hidden_size, dtype=torch.bfloat16)
+        r2 = torch.zeros(1, self.hc_count, batch, self.hidden_size, dtype=torch.bfloat16)
+        for b, (s, act) in enumerate(zip(slots, active_mask)):
+            if act:
+                ring_s = self._slot_rings[s]
+                r0[0, :, b, :] = ring_s[0]
+                r1[0, :, b, :] = ring_s[3]
+                r2[0, :, b, :] = ring_s[6]
+        return r0.contiguous(), r1.contiguous(), r2.contiguous()
+
+    def commit_batched_rings(self, gvn_cpu: torch.Tensor, slots: list[int], active_mask: list[bool]) -> None:
+        """Advance each active slot's PLE ring by 1 row from gvn_cpu [1, 4, B, 2048]; inactive slots untouched."""
+        gvn_bf16 = gvn_cpu.to(torch.bfloat16)
+        for b, (s, act) in enumerate(zip(slots, active_mask)):
+            if act:
+                ring_s = self._slot_rings[s]
+                ring_s[:-1] = ring_s[1:].clone()
+                ring_s[-1] = gvn_bf16[0, :, b, :]
+
+    def forward_traced_batched(
+        self,
+        hidden_states: ttnn.Tensor,
+        emb_tt: ttnn.Tensor,
+        r0_b: ttnn.Tensor,
+        r1_b: ttnn.Tensor,
+        r2_b: ttnn.Tensor,
+        gvn_out_buf: ttnn.Tensor,
+    ) -> ttnn.Tensor:
+        """Metal-traceable batched PLE pass for B <= 16 rows (bit-identical to forward_traced_v1/v2_ondevice)."""
+        mc = ttnn.L1_MEMORY_CONFIG
+        key_2d = ttnn.matmul(
+            emb_tt, self.w_key_2d, program_config=self.pc_key, compute_kernel_config=self.compute_decode, memory_config=mc
+        )
+        value = ttnn.matmul(
+            emb_tt, self.w_value, program_config=self.pc_value, compute_kernel_config=self.compute_decode, memory_config=mc
+        )
+        key_normed = hc_rmsnorm_pack(key_2d, self.norm_key_w, eps=self.eps, split_k=4)
+        ttnn.deallocate(key_2d)
+        query_normed = hc_rmsnorm_pack(hidden_states, self.norm_query_w, eps=self.eps, split_k=4)
+
+        gated_val = ple_gate(key_normed, query_normed, value)
+        ttnn.deallocate(key_normed); ttnn.deallocate(query_normed); ttnn.deallocate(value)
+
+        gated_val_normed = hc_rmsnorm_pack(gated_val, self.norm_conv_w, eps=self.eps, split_k=4)
+        ttnn.copy(gated_val_normed, gvn_out_buf)
+        out = ple_conv_add_batched(gated_val_normed, gated_val, hidden_states, self.conv_taps, r0_b, r1_b, r2_b)
+        ttnn.deallocate(gated_val_normed)
+        ttnn.deallocate(gated_val)
+        return out
 
     def forward_traced_v2_ondevice(
         self,

@@ -9,7 +9,6 @@
 #include "api/tensor/noc_traits.h"
 
 void kernel_main() {
-    constexpr uint32_t kBanks = 8, kRun = 128 / kBanks * 256;
     const uint32_t first = get_arg_val<uint32_t>(0);
     const uint32_t stride = get_arg_val<uint32_t>(1);
     const uint32_t count = get_arg_val<uint32_t>(2);
@@ -18,8 +17,9 @@ void kernel_main() {
         const uint32_t index = first + job * stride;
         cb_reserve_back(8, 16);
         const uint32_t rows = get_write_ptr(8);
-        for (uint32_t bank = 0; bank < kBanks; ++bank) {
-            noc_async_read(get_noc_addr(index * 128 + bank, state), rows + bank * kRun, kRun);
+        // Canonical key order 0..127 so key-dimension reductions are bit-identical to FusedGdnCore (B=1).
+        for (uint32_t r = 0; r < 128; ++r) {
+            noc_async_read(get_noc_addr(index * 128 + r, state), rows + r * 256, 256);
         }
         noc_async_read_barrier();
         cb_push_back(8, 16);

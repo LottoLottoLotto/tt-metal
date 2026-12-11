@@ -187,6 +187,12 @@ class Qwen4Transformer:
         self._v2s_draft_logits = None
         self._last_prefill_draft_logits = None
 
+        # Concurrent batched decode state (Option B)
+        self._batched_capacity = 0
+        self._batched_gdn_states = []  # list of (layer, bat_rec [cap,32,128,128], bat_conv [cap,3,8192])
+        self._batched_traces = {}      # bucket -> trace_id
+        self._batched_bufs = {}        # bucket -> dict of persistent device IO buffers
+
         self.seq_pos = 0
         print(
             f"[Qwen4] Model ready ({lm_head_mode} LM head, paged_kv={use_paged_attention}) in {time.time() - t0:.1f}s",
@@ -343,6 +349,13 @@ class Qwen4Transformer:
                 if tid is not None:
                     ttnn.release_trace(self.device, tid)
                     setattr(self, attr, None)
+            if getattr(self, "_dec_h_last", None) is not None:
+                ttnn.deallocate(self._dec_h_last)
+                self._dec_h_last = None
+            if getattr(self, "_dec_logit_chunks", None) is not None:
+                for _c in self._dec_logit_chunks:
+                    ttnn.deallocate(_c)
+                self._dec_logit_chunks = None
             self._trace_captured = False
         if getattr(self, "_v3_trace_captured", False):
             if getattr(self, "_v3_trace_id", None) is not None:
@@ -356,6 +369,33 @@ class Qwen4Transformer:
                     ttnn.release_trace(self.device, tid)
                     setattr(self, attr, None)
             self._v2s_trace_captured = False
+        if getattr(self, "_batched_traces", None):
+            for _b, tid in list(self._batched_traces.items()):
+                if tid is not None:
+                    ttnn.release_trace(self.device, tid)
+            self._batched_traces.clear()
+            for _bufs in getattr(self, "_batched_bufs", {}).values():
+                if _bufs.get("logits_rm") is not None:
+                    for _c in _bufs["logits_rm"]:
+                        ttnn.deallocate(_c)
+                    _bufs["logits_rm"] = None
+        if getattr(self, "_b2_mtp_bufs", None) is not None:
+            _b2b = self._b2_mtp_bufs
+            for _k in ("v_trace_id", "d_trace_id"):
+                _tid = _b2b.get(_k)
+                if _tid is not None:
+                    ttnn.release_trace(self.device, _tid)
+                    _b2b[_k] = None
+            for _tid in _b2b.get("rb_traces", {}).values():
+                ttnn.release_trace(self.device, _tid)
+            _b2b["rb_traces"] = {}
+            if _b2b.get("v_chunks") is not None:
+                for _c in _b2b["v_chunks"]:
+                    ttnn.deallocate(_c)
+                _b2b["v_chunks"] = None
+            if _b2b.get("d_logits_rm") is not None:
+                ttnn.deallocate(_b2b["d_logits_rm"])
+                _b2b["d_logits_rm"] = None
 
     def reset(self):
         self.seq_pos = 0
@@ -475,6 +515,7 @@ class Qwen4Transformer:
         chunk_size: int = 2048,
         start_pos: int = 0,
         snapshot_cb=None,
+        is_final: bool = True,
     ) -> torch.Tensor:
         """Prefill prompt token IDs [1, T] or [T] -> returns last-token logits [vocab_size] FP32.
 
@@ -493,32 +534,43 @@ class Qwen4Transformer:
             raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
         tail_T = T - start_pos
 
-        # Release active decode traces before long eager prefill so TT-Metal's allocator
-        # never overlaps prefill buffers with live trace buffers (recapture takes ~15 ms).
-        if tail_T > 256 and (
+        # Release active decode traces before long eager prefill (>256 tokens), whenever
+        # batched traces are active, or when compiling a previously unseen prefill bucket.
+        _seen_buckets = getattr(self, "_compiled_prefill_buckets", None)
+        if _seen_buckets is None:
+            _seen_buckets = self._compiled_prefill_buckets = set()
+        _tail_rem = tail_T % chunk_size or chunk_size
+        _bucket_key = 128 if _tail_rem <= 128 else (((_tail_rem + 255) // 256) * 256)
+        _unseen_bucket = _bucket_key not in _seen_buckets
+        _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
+        if (tail_T > 256 or _unseen_bucket or bool(getattr(self, "_batched_traces", None)) or _has_b2_mtp) and (
             getattr(self, "_v2_trace_captured", False)
             or getattr(self, "_trace_captured", False)
             or getattr(self, "_v3_trace_captured", False)
             or getattr(self, "_v2s_trace_captured", False)
+            or bool(getattr(self, "_batched_traces", None))
+            or _has_b2_mtp
         ):
             self.release_traces()
+        _seen_buckets.add(_bucket_key)
 
         if (start_pos == 0 and T <= chunk_size) or not self.use_paged_attention:
             if ple_embeddings_cpu is None and self.ple_table is not None:
                 ple_embeddings_cpu = self.ple_table.lookup(input_ids[:, start_pos:T], slot=0, update_cache=True)
-            return self._prefill_single_chunk(
+            lg = self._prefill_single_chunk(
                 input_ids[:, start_pos:T],
                 ple_embeddings_cpu=ple_embeddings_cpu,
                 diag_norms=diag_norms,
                 mtp=mtp,
-                is_last=True,
+                is_last=is_final,
                 next_tok_for_mtp=None,
             )
+            return lg if lg is not None else torch.zeros(self.args.vocab_size, dtype=torch.float32)
 
         logits = None
         for s0 in range(start_pos, T, chunk_size):
             s1 = min(s0 + chunk_size, T)
-            is_last = (s1 == T)
+            is_last = is_final and (s1 == T)
             sub_ids = input_ids[:, s0:s1]
             if ple_embeddings_cpu is not None:
                 p0, p1 = s0 - start_pos, s1 - start_pos
@@ -528,7 +580,7 @@ class Qwen4Transformer:
                 sub_ple = self.ple_table.lookup(sub_ids, slot=0, update_cache=True)
             else:
                 sub_ple = None
-            next_tok = int(input_ids[0, s1].item()) if not is_last else None
+            next_tok = int(input_ids[0, s1].item()) if (s1 < T) else None
             logits = self._prefill_single_chunk(
                 sub_ids,
                 ple_embeddings_cpu=sub_ple,
@@ -539,7 +591,7 @@ class Qwen4Transformer:
             )
             if not is_last and snapshot_cb is not None and (s1 % chunk_size == 0):
                 snapshot_cb(s1)
-        return logits
+        return logits if logits is not None else torch.zeros(self.args.vocab_size, dtype=torch.float32)
 
     def _prefill_single_chunk(
         self,
@@ -665,7 +717,7 @@ class Qwen4Transformer:
 
         self._last_prefill_draft = None
         if mtp is not None:
-            next_tok = int(logits.argmax()) if is_last else int(next_tok_for_mtp)
+            next_tok = int(logits.argmax()) if is_last else (int(next_tok_for_mtp) if next_tok_for_mtp is not None else 0)
             mtp_ids = torch.cat([input_ids[0, 1:].to(torch.long), torch.tensor([next_tok], dtype=torch.long)], dim=0)
             mtp_emb = self.embed_weight_cpu[mtp_ids]  # [T, 2048]
             if pad_T > T:
@@ -742,7 +794,7 @@ class Qwen4Transformer:
         )
         self._dec_ple_emb1 = ttnn.from_torch(
             torch.zeros(1, 1, 1, self.args.dim, dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=L1,
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
         )
         self._dec_zero_i32 = ttnn.from_torch(
             torch.zeros(1, 1, dtype=torch.int32),
@@ -879,6 +931,8 @@ class Qwen4Transformer:
                 return logits
 
             if not self._trace_captured or self._trace_on_device_argmax != return_token_only:
+                if getattr(self, "_batched_traces", None):
+                    self.release_traces()
                 if self._trace_captured and self._trace_b_id is not None:
                     ttnn.release_trace(self.device, self._trace_b_id)
                     self._trace_b_id = None
@@ -994,7 +1048,7 @@ class Qwen4Transformer:
         )
         self._v2_ple_hist = ttnn.from_torch(
             torch.zeros(1, self.args.hc_count, 2, self.args.dim, dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=L1,
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
         )
         self._v2_ple_conv_x = ttnn.from_torch(
             torch.zeros(1, self.args.hc_count, 2, self.args.dim, dtype=torch.bfloat16),
@@ -1634,3 +1688,812 @@ class Qwen4Transformer:
 
         self.seq_pos += acc_cnt + 1
         return t0, t1, t2, acc_cnt, nd1, nd2
+
+    # ------------------------------------------------------------------
+    # Option B: Concurrent Batched Decode (bit-identical to single-user r4)
+    # ------------------------------------------------------------------
+
+    def init_batched_slots(self, capacity: int = 4) -> None:
+        """Allocate per-slot compact BF16 ROW_MAJOR DRAM GDN state bank + PLE slot rings."""
+        if self._batched_capacity == capacity and self._batched_gdn_states:
+            return
+        self._batched_capacity = int(capacity)
+        self._batched_gdn_states = []
+        cfg = GDNConfig.from_args(self.args)
+        conv_width = cfg.q_dim + cfg.k_dim + cfg.v_dim
+        conv_rows = cfg.conv_kernel_size - 1
+        z_rec = torch.zeros(capacity, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, dtype=torch.bfloat16)
+        z_conv = torch.zeros(capacity, conv_rows, conv_width, dtype=torch.bfloat16)
+        for layer in self.layers:
+            if not layer.is_full_attention:
+                bat_rec = ttnn.from_torch(
+                    z_rec, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                bat_conv = ttnn.from_torch(
+                    z_conv, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                self._batched_gdn_states.append((layer, bat_rec, bat_conv))
+        if self.layers[1].ple is not None:
+            self.layers[1].ple.init_slot_rings(capacity)
+        # Single-slot staging DRAM buffers for zero-host-hop L1 <-> DRAM slot transfers
+        self._stage_rec_dram = ttnn.from_torch(
+            torch.zeros(1, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._stage_conv_dram = ttnn.from_torch(
+            torch.zeros(1, conv_rows, conv_width, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.synchronize_device(self.device)
+        print(f"[Qwen4] Initialized batched slot bank: capacity={capacity} ({len(self._batched_gdn_states)} GDN layers)", flush=True)
+
+    def reset_slot(self, slot: int) -> None:
+        """Zero a single slot's GDN DRAM state, PLE ring, and PLE n-gram context without touching other slots."""
+        from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
+        cfg = GDNConfig.from_args(self.args)
+        z_r = ttnn.from_torch(
+            torch.zeros(1, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        z_c = ttnn.from_torch(
+            torch.zeros(1, cfg.conv_kernel_size - 1, cfg.q_dim + cfg.k_dim + cfg.v_dim, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        ttnn.copy_host_to_device_tensor(z_r, self._stage_rec_dram)
+        ttnn.copy_host_to_device_tensor(z_c, self._stage_conv_dram)
+        for _layer, bat_rec, bat_conv in self._batched_gdn_states:
+            copy_state_rows(self._stage_rec_dram, bat_rec, [0], [slot])
+            copy_state_rows(self._stage_conv_dram, bat_conv, [0], [slot])
+        if self.layers[1].ple is not None:
+            self.layers[1].ple.reset_slot_ring(slot)
+        if self.ple_table is not None:
+            self.ple_table.reset(slot=slot + 1)
+
+    def save_active_to_slot(self, slot: int) -> None:
+        """Copy active single-user L1 GDN + PLE state into batched DRAM slot `slot` (other slots untouched)."""
+        from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
+        for (layer, bat_rec, bat_conv), (_l2, l1_rec, l1_conv) in zip(self._batched_gdn_states, self._native_gdn_states):
+            rec_dram = ttnn.to_memory_config(l1_rec, ttnn.DRAM_MEMORY_CONFIG)
+            copy_state_rows(rec_dram, bat_rec, [0], [slot])
+            ttnn.deallocate(rec_dram)
+            conv_dram = ttnn.to_memory_config(l1_conv, ttnn.DRAM_MEMORY_CONFIG)
+            copy_state_rows(conv_dram, bat_conv, [0], [slot])
+            ttnn.deallocate(conv_dram)
+        if self.layers[1].ple is not None:
+            self.layers[1].ple.save_slot_from_active(slot)
+        if self.ple_table is not None:
+            self.ple_table.set_context(self.ple_table.get_context(slot=0), slot=slot + 1)
+
+    def load_slot_to_active(self, slot: int) -> None:
+        """Copy batched DRAM slot `slot` into active single-user L1 GDN + PLE state (in-place)."""
+        from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
+        conv_rows_cpu = []
+        for (layer, bat_rec, bat_conv), (_l2, l1_rec, l1_conv) in zip(self._batched_gdn_states, self._native_gdn_states):
+            copy_state_rows(bat_rec, self._stage_rec_dram, [slot], [0])
+            r_host = ttnn.from_torch(
+                ttnn.to_torch(self._stage_rec_dram).to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            ttnn.copy_host_to_device_tensor(r_host, l1_rec)
+            copy_state_rows(bat_conv, self._stage_conv_dram, [slot], [0])
+            conv_rows_cpu.append(ttnn.to_torch(self._stage_conv_dram).to(torch.bfloat16))
+            layer.attention.set_external_state(l1_rec, l1_conv)
+        if conv_rows_cpu and getattr(self, "_native_gdn_conv_pool", None) is not None:
+            conv_pool_cpu = torch.cat(conv_rows_cpu, dim=1).contiguous()
+            conv_host = ttnn.from_torch(conv_pool_cpu, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.copy_host_to_device_tensor(conv_host, self._native_gdn_conv_pool)
+        if self.layers[1].ple is not None:
+            self.layers[1].ple.load_slot_to_active(slot)
+        if self.ple_table is not None:
+            self.ple_table.set_context(self.ple_table.get_context(slot=slot + 1), slot=0)
+
+    def remap_batched_slots(self, remap) -> None:
+        """Apply vLLM's destination-to-source slot permutation across GDN, PLE ring, and HostNGramTable."""
+        remap_host = remap if isinstance(remap, torch.Tensor) else torch.as_tensor(remap)
+        cap = int(remap_host.numel())
+        indices = [
+            int(src) if 0 <= int(src) < cap else dst
+            for dst, src in enumerate(remap_host.reshape(-1).tolist())
+        ]
+        if indices == list(range(cap)):
+            return
+        if not self._batched_gdn_states:
+            return
+        from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
+        if not hasattr(self, "_remap_scratch_rec") or int(self._remap_scratch_rec.shape[0]) < cap:
+            cfg = self._batched_gdn_states[0][0].attention.cfg
+            self._remap_scratch_rec = ttnn.from_torch(
+                torch.zeros(cap, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self._remap_scratch_conv = ttnn.from_torch(
+                torch.zeros(cap, cfg.conv_kernel_size - 1, cfg.q_dim + cfg.k_dim + cfg.v_dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        dsts = list(range(cap))
+        for _layer, bat_rec, bat_conv in self._batched_gdn_states:
+            copy_state_rows(bat_rec, self._remap_scratch_rec, indices, dsts)
+            copy_state_rows(self._remap_scratch_rec, bat_rec, dsts, dsts)
+            copy_state_rows(bat_conv, self._remap_scratch_conv, indices, dsts)
+            copy_state_rows(self._remap_scratch_conv, bat_conv, dsts, dsts)
+        if self.layers[1].ple is not None and hasattr(self.layers[1].ple, "_slot_rings"):
+            old_rings = {s: self.layers[1].ple._slot_rings[s].clone() for s in range(cap)}
+            for dst, src in enumerate(indices):
+                self.layers[1].ple._slot_rings[dst].copy_(old_rings[src])
+        if self.ple_table is not None:
+            old_ctxs = {s: self.ple_table.get_context(slot=s + 1) for s in range(cap)}
+            for dst, src in enumerate(indices):
+                self.ple_table.set_context(old_ctxs[src], slot=dst + 1)
+
+    def _bind_batched_gdn_states(self, use_batched: bool) -> None:
+        """Switch GDN layers between batched DRAM slot bank and active single-user L1 states."""
+        if use_batched:
+            for layer, bat_rec, bat_conv in self._batched_gdn_states:
+                layer.attention.recurrent_state = bat_rec
+                layer.attention.fused_conv_state = bat_conv
+        else:
+            for layer, l1_rec, l1_conv in self._native_gdn_states:
+                layer.attention.recurrent_state = l1_rec
+                layer.attention.fused_conv_state = l1_conv
+
+    def _ensure_batched_bucket_bufs(self, bucket: int) -> dict:
+        if bucket in self._batched_bufs:
+            return self._batched_bufs[bucket]
+        DRAM = ttnn.DRAM_MEMORY_CONFIG
+        L1 = ttnn.L1_MEMORY_CONFIG
+        if getattr(self, "_embed_dev", None) is None:
+            self._embed_dev = ttnn.from_torch(
+                self.embed_weight_cpu, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            self._cos_dev = ttnn.from_torch(
+                self.rope.cos_cpu.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            self._sin_dev = ttnn.from_torch(
+                self.rope.sin_cpu.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+        pt_width = self._page_table_width
+        bufs = {
+            "tok": ttnn.from_torch(
+                torch.zeros(1, bucket, dtype=torch.int32),
+                dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "pos_i32": ttnn.from_torch(
+                torch.full((bucket,), -1, dtype=torch.int32),
+                dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "pos_u32": ttnn.from_torch(
+                torch.zeros(1, bucket, dtype=torch.int32),
+                dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "page_table": ttnn.from_torch(
+                torch.zeros(bucket, pt_width, dtype=torch.int32),
+                dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "ple_emb": ttnn.from_torch(
+                torch.zeros(1, 1, bucket, self.args.dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "ple_r0": ttnn.from_torch(
+                torch.zeros(1, self.args.hc_count, bucket, self.args.dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "ple_r1": ttnn.from_torch(
+                torch.zeros(1, self.args.hc_count, bucket, self.args.dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "ple_r2": ttnn.from_torch(
+                torch.zeros(1, self.args.hc_count, bucket, self.args.dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "ple_gvn_out": ttnn.from_torch(
+                torch.zeros(1, self.args.hc_count, bucket, self.args.dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+            ),
+            "logits_rm": None,
+        }
+        self._batched_bufs[bucket] = bufs
+        return bufs
+
+    def _run_batched_body(self, bucket: int, bufs: dict):
+        L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+        emb_3d = ttnn.embedding(bufs["tok"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
+        emb_4d = ttnn.reshape(emb_3d, [1, 1, bucket, self.args.dim])
+        hx = ttnn.concat([emb_4d] * self.args.hc_count, dim=1, memory_config=L1)
+        ttnn.deallocate(emb_4d)
+
+        cos_b = ttnn.reshape(
+            ttnn.embedding(bufs["pos_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM),
+            [1, 1, bucket, 64],
+        )
+        sin_b = ttnn.reshape(
+            ttnn.embedding(bufs["pos_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM),
+            [1, 1, bucket, 64],
+        )
+        pos_i32 = bufs["pos_i32"]
+        pt_b = bufs["page_table"]
+
+        # Layer 0 (no next_attn_hc fusion across L0->L1 because PLE runs between L0 and L1)
+        hx, _ = self.layers[0].decode_batched(
+            hx, cos_b, sin_b, pos_i32, pt_b, batch=bucket, hn_in=None, next_attn_hc=None,
+        )
+        if self.layers[1].ple is not None:
+            hx_ple = self.layers[1].ple.forward_traced_batched(
+                hx, bufs["ple_emb"], bufs["ple_r0"], bufs["ple_r1"], bufs["ple_r2"], bufs["ple_gvn_out"],
+            )
+            ttnn.deallocate(hx)
+            hx = hx_ple
+
+        hn_next = None
+        n_layers = len(self.layers)
+        for idx in range(1, n_layers):
+            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
+            hx, hn_next = self.layers[idx].decode_batched(
+                hx, cos_b, sin_b, pos_i32, pt_b, batch=bucket, hn_in=hn_next, next_attn_hc=next_hc,
+            )
+        ttnn.deallocate(cos_b); ttnn.deallocate(sin_b)
+
+        h_last, _ = self.final_mixer.mix(hx)
+        ttnn.deallocate(hx)
+        chunks = self.lm_head.forward_chunks_device(h_last)
+        ttnn.deallocate(h_last)
+        rm_chunks = []
+        for ch in chunks:
+            rm_ch = ttnn.to_layout(ch, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+            ttnn.deallocate(ch)
+            rm_chunks.append(rm_ch)
+        return rm_chunks
+
+    def decode_batched(
+        self,
+        token_ids: list[int],
+        positions: list[int],
+        page_table_rows: torch.Tensor,
+        use_trace: bool = True,
+        bucket: int | None = None,
+        return_topk: int = 0,
+    ):
+        """Advance `bucket` slots in one device pass (bit-identical to single-user r4 on every active slot).
+
+        `token_ids`, `positions`, and `page_table_rows` are indexed by slot `0 .. bucket - 1`.
+        Inactive slots have `positions[s] == -1` and leave KV / GDN / PLE state byte-for-byte untouched.
+        Returns CPU FP32 logits `[bucket, vocab_size]`.
+        """
+        if bucket is None:
+            bucket = len(positions)
+        if bucket not in (1, 2, 4, 8):
+            raise ValueError(f"Unsupported batched decode bucket={bucket}")
+        if not self._batched_gdn_states or bucket > self._batched_capacity:
+            self.init_batched_slots(max(bucket, 4))
+        bufs = self._ensure_batched_bucket_bufs(bucket)
+        self._bind_batched_gdn_states(True)
+        try:
+            # Capture trace on a no-op all-(-1) pass so capture never mutates any live slot state!
+            if use_trace and bucket not in self._batched_traces:
+                if (
+                    getattr(self, "_trace_captured", False)
+                    or getattr(self, "_v2_trace_captured", False)
+                    or getattr(self, "_v2s_trace_captured", False)
+                    or getattr(self, "_v3_trace_captured", False)
+                    or (getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None)
+                ):
+                    self.release_traces()
+                noop_pos = ttnn.from_torch(torch.full((bucket,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.copy_host_to_device_tensor(noop_pos, bufs["pos_i32"])
+                # Eager warmup (builds program descriptors outside trace)
+                warm_chunks = self._run_batched_body(bucket, bufs)
+                ttnn.synchronize_device(self.device)
+                for c in warm_chunks:
+                    ttnn.deallocate(c)
+                if bufs["logits_rm"] is not None:
+                    for c in bufs["logits_rm"]:
+                        ttnn.deallocate(c)
+                    bufs["logits_rm"] = None
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                try:
+                    bufs["logits_rm"] = self._run_batched_body(bucket, bufs)
+                finally:
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                self._batched_traces[bucket] = tid
+
+            active_mask = [int(p) >= 0 for p in positions]
+            slots = list(range(bucket))
+
+            _prof = os.environ.get("QWEN4_PROFILE_STEP", "0") == "1"
+            if _prof:
+                _t0 = time.perf_counter()
+
+            # Stage token IDs, positions, page table, PLE embeddings & PLE ring rows
+            tok_t = torch.tensor([[int(t) if a else 0 for t, a in zip(token_ids, active_mask)]], dtype=torch.int32)
+            pos_i32_t = torch.tensor([int(p) for p in positions], dtype=torch.int32)
+            pos_u32_t = torch.tensor([[int(p) if p >= 0 else 0 for p in positions]], dtype=torch.int32)
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(tok_t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["tok"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos_i32_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos_i32"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos_u32_t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos_u32"])
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(page_table_rows[:bucket, :self._page_table_width].to(torch.int32).contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+                bufs["page_table"],
+            )
+
+            if self.ple_table is not None:
+                ple_rows = []
+                for s, (tok, act) in enumerate(zip(token_ids, active_mask)):
+                    if act:
+                        pe = self.ple_table.lookup(torch.tensor([[int(tok)]], dtype=torch.long), slot=s + 1, update_cache=True)
+                        ple_rows.append(pe.reshape(1, self.args.dim).to(torch.bfloat16))
+                    else:
+                        ple_rows.append(torch.zeros(1, self.args.dim, dtype=torch.bfloat16))
+                ple_emb_t = torch.cat(ple_rows, dim=0).reshape(1, 1, bucket, self.args.dim).contiguous()
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(ple_emb_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_emb"])
+
+            if self.layers[1].ple is not None:
+                r0_t, r1_t, r2_t = self.layers[1].ple.build_batched_ring_inputs(slots, active_mask, bucket)
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(r0_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_r0"])
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(r1_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_r1"])
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(r2_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_r2"])
+
+            if _prof:
+                _t1 = time.perf_counter()
+
+            if use_trace:
+                ttnn.execute_trace(self.device, self._batched_traces[bucket], cq_id=0, blocking=False)
+                out_chunks = bufs["logits_rm"]
+            else:
+                out_chunks = self._run_batched_body(bucket, bufs)
+
+            if _prof:
+                ttnn.synchronize_device(self.device)
+                _t2 = time.perf_counter()
+
+            # Read back logits + PLE gvn_out
+            logit_parts = [ttnn.to_torch(ch).reshape(bucket, -1) for ch in out_chunks]
+            if not use_trace:
+                for ch in out_chunks:
+                    ttnn.deallocate(ch)
+            if _prof:
+                _t3 = time.perf_counter()
+            if self.layers[1].ple is not None:
+                gvn_cpu = ttnn.to_torch(bufs["ple_gvn_out"]).reshape(1, self.args.hc_count, bucket, self.args.dim)
+                self.layers[1].ple.commit_batched_rings(gvn_cpu, slots, active_mask)
+            if _prof:
+                _t4 = time.perf_counter()
+            if return_topk > 0:
+                raw_bf16 = logit_parts[0][:, :self.args.vocab_size] if len(logit_parts) == 1 else torch.cat(logit_parts, dim=-1)[:, :self.args.vocab_size]
+                K = min(int(return_topk), int(self.args.vocab_size))
+                top_vals_bf16, top_ids = torch.topk(raw_bf16, K, dim=-1)
+                top_vals_f32 = top_vals_bf16.float()
+                tail_uppers = top_vals_f32[:, -1].tolist()
+                if _prof:
+                    _t5 = time.perf_counter()
+                    st = getattr(self, "_prof_batched", None)
+                    if st is None:
+                        st = self._prof_batched = {2: [], 4: []}
+                    st.setdefault(bucket, []).append((
+                        (_t1 - _t0) * 1000, (_t2 - _t1) * 1000, (_t3 - _t2) * 1000,
+                        (_t4 - _t3) * 1000, (_t5 - _t4) * 1000, (_t5 - _t0) * 1000,
+                    ))
+                    if len(st[bucket]) % 64 == 0:
+                        import statistics
+                        rows = st[bucket][-64:]
+                        meds = [round(statistics.median(r[i] for r in rows), 3) for i in range(6)]
+                        print(f"[PROF_BATCHED B={bucket} n={len(st[bucket])}] stage_h2d={meds[0]}ms dev_trace={meds[1]}ms rd_logits={meds[2]}ms ple_rd_commit={meds[3]}ms topk={meds[4]}ms total={meds[5]}ms", flush=True)
+                return {
+                    "batched": True,
+                    "batch": bucket,
+                    "top_ids": top_ids,            # [bucket, K] int64
+                    "top_vals": top_vals_f32,      # [bucket, K] float32
+                    "tail_uppers": tail_uppers,    # list[float] len bucket
+                    "vocab_size": int(self.args.vocab_size),
+                    "materialize": lambda _r=raw_bf16: _r.float(),
+                }
+            logits_cpu = torch.cat(logit_parts, dim=-1)[:, :self.args.vocab_size].float()
+            return logits_cpu
+        finally:
+            self._bind_batched_gdn_states(False)
+
+    # ------------------------------------------------------------------
+    # Clean B=2 x MTP-1: FusedBatchedGdnVerify2Step + B=2 MTP draft
+    # ------------------------------------------------------------------
+    def _ensure_b2_mtp_bufs(self) -> dict:
+        if hasattr(self, "_b2_mtp_bufs") and self._b2_mtp_bufs is not None:
+            return self._b2_mtp_bufs
+        DRAM = ttnn.DRAM_MEMORY_CONFIG
+        if getattr(self, "_embed_dev", None) is None:
+            self._embed_dev = ttnn.from_torch(
+                self.embed_weight_cpu, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            self._cos_dev = ttnn.from_torch(
+                self.rope.cos_cpu.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            self._sin_dev = ttnn.from_torch(
+                self.rope.sin_cpu.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+        W = self._page_table_width
+        cfg = self._batched_gdn_states[0][0].attention.cfg
+        shadows = []
+        for _layer, _, _ in self._batched_gdn_states:
+            s_rec = ttnn.from_torch(
+                torch.zeros(2, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            s_conv = ttnn.from_torch(
+                torch.zeros(2, cfg.conv_kernel_size - 1, cfg.q_dim + cfg.k_dim + cfg.v_dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            shadows.append((s_rec, s_conv))
+        self._b2_mtp_bufs = {
+            "shadows": shadows,
+            "tok4": ttnn.from_torch(torch.zeros(1, 4, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "pos4": ttnn.from_torch(torch.full((4,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "pos4_u32": ttnn.from_torch(torch.zeros(1, 4, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "pt4": ttnn.from_torch(torch.zeros(4, W, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "ple_emb4": ttnn.from_torch(torch.zeros(1, 1, 4, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "ple_r0": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 4, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "ple_r1": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 4, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "ple_r2": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 4, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "ple_gvn4": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 4, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "hx4_out": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 4, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "d_tok2": ttnn.from_torch(torch.zeros(1, 2, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "d_pos2": ttnn.from_torch(torch.full((2,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "d_pos2_u32": ttnn.from_torch(torch.zeros(1, 2, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "d_pt2": ttnn.from_torch(torch.zeros(2, W, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
+            "d_hx2": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 2, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "v_trace_id": None,
+            "v_chunks": None,
+            "d_trace_id": None,
+            "d_logits_rm": None,
+            "rb_traces": {},
+        }
+        return self._b2_mtp_bufs
+
+    def _run_b2_mtp_verify_body(self, bufs: dict):
+        L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+        emb4 = ttnn.reshape(ttnn.embedding(bufs["tok4"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1), [1, 1, 4, self.args.dim])
+        hx = ttnn.concat([emb4] * self.args.hc_count, dim=1, memory_config=L1)
+        ttnn.deallocate(emb4)
+        cos4 = ttnn.reshape(ttnn.embedding(bufs["pos4_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 4, 64])
+        sin4 = ttnn.reshape(ttnn.embedding(bufs["pos4_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 4, 64])
+        gdn_i = 0
+        s0_rec, s0_conv = bufs["shadows"][gdn_i]; gdn_i += 1
+        hx, _ = self.layers[0].decode_batched_verify_b2(
+            hx, cos4, sin4, bufs["pos4"], bufs["pt4"],
+            shadow_rec=s0_rec, shadow_conv=s0_conv, hn_in=None, next_attn_hc=None,
+        )
+        if self.layers[1].ple is not None:
+            hx_ple = self.layers[1].ple.forward_traced_batched(
+                hx, bufs["ple_emb4"], bufs["ple_r0"], bufs["ple_r1"], bufs["ple_r2"], bufs["ple_gvn4"],
+            )
+            ttnn.deallocate(hx)
+            hx = hx_ple
+        hn_next = None
+        n_layers = len(self.layers)
+        for idx in range(1, n_layers):
+            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
+            if self.layers[idx].is_full_attention:
+                sr = sc = None
+            else:
+                sr, sc = bufs["shadows"][gdn_i]; gdn_i += 1
+            hx, hn_next = self.layers[idx].decode_batched_verify_b2(
+                hx, cos4, sin4, bufs["pos4"], bufs["pt4"],
+                shadow_rec=sr, shadow_conv=sc, hn_in=hn_next, next_attn_hc=next_hc,
+            )
+        ttnn.deallocate(cos4); ttnn.deallocate(sin4)
+        ttnn.copy(hx, bufs["hx4_out"])
+        h_last, _ = self.final_mixer.mix(hx)
+        ttnn.deallocate(hx)
+        chunks = self.lm_head.forward_chunks_device(h_last)
+        ttnn.deallocate(h_last)
+        rm_chunks = []
+        for ch in chunks:
+            rm_ch = ttnn.to_layout(ch, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+            ttnn.deallocate(ch)
+            rm_chunks.append(rm_ch)
+        return rm_chunks
+
+    def _run_b2_mtp_draft_body(self, bufs: dict, mtp):
+        L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+        emb2 = ttnn.reshape(ttnn.embedding(bufs["d_tok2"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1), [1, 1, 2, self.args.dim])
+        cos2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
+        sin2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
+        draft_h = mtp.forward_hidden_batched(emb2, bufs["d_hx2"], cos2, sin2, bufs["d_pos2"], bufs["d_pt2"], batch=2)
+        ttnn.deallocate(emb2); ttnn.deallocate(cos2); ttnn.deallocate(sin2)
+        draft_logits = self.lm_head.forward_draft_logits_device(draft_h, num_chunks=3)
+        ttnn.deallocate(draft_h)
+        rm = ttnn.to_layout(draft_logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+        ttnn.deallocate(draft_logits)
+        return rm
+
+    def verify_batched_b2_mtp1(
+        self,
+        cur_toks: list[int],
+        draft_toks: list[int],
+        positions: list[int],
+        page_table_rows: torch.Tensor,
+        mtp,
+        specs=None,
+        q_dists=None,
+        prompt_sets=None,
+        output_counts_list=None,
+        use_trace: bool = True,
+        return_logits: bool = False,
+        return_draft_logits: bool = False,
+        swap_rollback_bug: bool = False,
+    ):
+        """Fused B=2 x MTP-1 verify + per-slot selective rollback + B=2 MTP draft pass.
+
+        Bit-identical (max_abs=0.0) to solo r4 verify_two_step / verify_two_step_sampled.
+        Returns (emitted_list, accepted_list, next_drafts, next_q_dists, extra_dict).
+        """
+        from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
+
+        if not self._batched_gdn_states or self._batched_capacity < 2:
+            self.init_batched_slots(max(4, self._batched_capacity))
+        bufs = self._ensure_b2_mtp_bufs()
+        self._bind_batched_gdn_states(True)
+        try:
+            if use_trace and bufs["v_trace_id"] is None:
+                if (
+                    getattr(self, "_trace_captured", False)
+                    or getattr(self, "_v2_trace_captured", False)
+                    or getattr(self, "_v2s_trace_captured", False)
+                    or getattr(self, "_v3_trace_captured", False)
+                    or bool(getattr(self, "_batched_traces", None))
+                ):
+                    self.release_traces()
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((4,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4"])
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((2,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2"])
+                wc = self._run_b2_mtp_verify_body(bufs)
+                wd = self._run_b2_mtp_draft_body(bufs, mtp)
+                ttnn.synchronize_device(self.device)
+                for c in wc:
+                    ttnn.deallocate(c)
+                ttnn.deallocate(wd)
+                vid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                try:
+                    bufs["v_chunks"] = self._run_b2_mtp_verify_body(bufs)
+                finally:
+                    ttnn.end_trace_capture(self.device, vid, cq_id=0)
+                bufs["v_trace_id"] = vid
+                did = ttnn.begin_trace_capture(self.device, cq_id=0)
+                try:
+                    bufs["d_logits_rm"] = self._run_b2_mtp_draft_body(bufs, mtp)
+                finally:
+                    ttnn.end_trace_capture(self.device, did, cq_id=0)
+                bufs["d_trace_id"] = did
+                bufs["rb_traces"] = {}
+                # Copy live slot [0,1] into shadows first so rb_traces warmup is a 100% identity no-op!
+                for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                    copy_state_rows(bat_rec, s_rec, [0, 1], [0, 1])
+                    copy_state_rows(bat_conv, s_conv, [0, 1], [0, 1])
+                for mask_key, rslots in ((1, [0]), (2, [1]), (3, [0, 1])):
+                    for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                        copy_state_rows(s_rec, bat_rec, rslots, rslots)
+                        copy_state_rows(s_conv, bat_conv, rslots, rslots)
+                    ttnn.synchronize_device(self.device)
+                    rid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
+                        for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                            copy_state_rows(s_rec, bat_rec, rslots, rslots)
+                            copy_state_rows(s_conv, bat_conv, rslots, rslots)
+                    finally:
+                        ttnn.end_trace_capture(self.device, rid, cq_id=0)
+                    bufs["rb_traces"][mask_key] = rid
+
+            _prof = os.environ.get("QWEN4_PROFILE_STEP", "0") == "1"
+            if _prof:
+                _t0 = time.perf_counter()
+
+            p0, p1 = int(positions[0]), int(positions[1])
+            c0, c1 = int(cur_toks[0]), int(cur_toks[1])
+            d0, d1 = int(draft_toks[0]), int(draft_toks[1])
+            W = self._page_table_width
+            pt0 = page_table_rows[0, :W].to(torch.int32)
+            pt1 = page_table_rows[1, :W].to(torch.int32)
+            pt4_t = torch.stack([pt0, pt0, pt1, pt1], dim=0).contiguous()
+            pt2_t = torch.stack([pt0, pt1], dim=0).contiguous()
+
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[c0, d0, c1, d1]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["tok4"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([p0, p0 + 1, p1, p1 + 1], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[p0, p0 + 1, p1, p1 + 1]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4_u32"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt4_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pt4"])
+
+            if self.ple_table is not None:
+                pe0 = self.ple_table.lookup(torch.tensor([[c0, d0]], dtype=torch.long), slot=1, update_cache=False).reshape(2, self.args.dim).to(torch.bfloat16)
+                pe1 = self.ple_table.lookup(torch.tensor([[c1, d1]], dtype=torch.long), slot=2, update_cache=False).reshape(2, self.args.dim).to(torch.bfloat16)
+                pe4 = torch.cat([pe0, pe1], dim=0).reshape(1, 1, 4, self.args.dim).contiguous()
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(pe4, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_emb4"])
+
+            if self.layers[1].ple is not None:
+                ring0 = self.layers[1].ple._slot_rings[0]
+                ring1 = self.layers[1].ple._slot_rings[1]
+                r0_t = torch.stack([ring0[0], ring0[1], ring1[0], ring1[1]], dim=1).unsqueeze(0).contiguous()
+                r1_t = torch.stack([ring0[3], ring0[4], ring1[3], ring1[4]], dim=1).unsqueeze(0).contiguous()
+                r2_t = torch.stack([ring0[6], ring0[7], ring1[6], ring1[7]], dim=1).unsqueeze(0).contiguous()
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(r0_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_r0"])
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(r1_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_r1"])
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(r2_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["ple_r2"])
+
+            if _prof:
+                _t1 = time.perf_counter()
+
+            if use_trace:
+                ttnn.execute_trace(self.device, bufs["v_trace_id"], cq_id=0, blocking=False)
+                out_chunks = bufs["v_chunks"]
+            else:
+                out_chunks = self._run_b2_mtp_verify_body(bufs)
+
+            if _prof:
+                ttnn.synchronize_device(self.device)
+                _t2 = time.perf_counter()
+
+            logit_parts = [ttnn.to_torch(ch).reshape(4, -1) for ch in out_chunks]
+            if not use_trace:
+                for ch in out_chunks:
+                    ttnn.deallocate(ch)
+            logits4_bf16 = logit_parts[0][:, :self.args.vocab_size] if len(logit_parts) == 1 else torch.cat(logit_parts, dim=-1)[:, :self.args.vocab_size]
+            hx4_cpu = ttnn.to_torch(bufs["hx4_out"]).to(torch.bfloat16).reshape(1, self.args.hc_count, 4, self.args.dim)
+            gvn4_cpu = ttnn.to_torch(bufs["ple_gvn4"]).to(torch.bfloat16).reshape(1, self.args.hc_count, 4, self.args.dim) if self.layers[1].ple is not None else None
+
+            if _prof:
+                _t3 = time.perf_counter()
+
+            emitted_list, accepted_list, next_toks, mtp_pos_list, next_pos_list, out_counts_next_list = [], [], [], [], [], []
+            for s, (c_tok, d_tok, pos_s) in enumerate(((c0, d0, p0), (c1, d1, p1))):
+                lg_cur = logits4_bf16[2 * s]
+                lg_dft = logits4_bf16[2 * s + 1]
+                if specs is not None and specs[s] is not None:
+                    from models.demos.blackhole.qwen4.sampled_mtp import (
+                        P_ACCEPT, P_RESIDUAL, P_SAMPLE,
+                        build_processed_dist_from_raw, philox_uniform, sample_from_dist, speculative_accept_reject,
+                    )
+                    spec_s = specs[s]
+                    q_ids, q_probs = q_dists[s]
+                    p_set = prompt_sets[s] if prompt_sets is not None else None
+                    o_cnt = output_counts_list[s] if output_counts_list is not None else None
+                    p0_ids, p0_probs, _ = build_processed_dist_from_raw(
+                        lg_cur, spec_s, prompt_set=p_set, output_counts=o_cnt, k_cand=256
+                    )
+                    u_acc = philox_uniform(spec_s.seed, pos_s, P_ACCEPT)
+                    u_res = philox_uniform(spec_s.seed, pos_s, P_RESIDUAL)
+                    acc_bool, t0 = speculative_accept_reject(
+                        int(d_tok), p0_ids, p0_probs, q_ids, q_probs, u_acc, u_res
+                    )
+                    oc_next = dict(o_cnt) if (o_cnt and spec_s.has_penalties) else ({} if spec_s.has_penalties else None)
+                    if oc_next is not None:
+                        oc_next[t0] = oc_next.get(t0, 0) + 1
+                    if acc_bool:
+                        p1_ids, p1_probs, _ = build_processed_dist_from_raw(
+                            lg_dft, spec_s, prompt_set=p_set, output_counts=oc_next, k_cand=256
+                        )
+                        u_bonus = philox_uniform(spec_s.seed, pos_s + 1, P_SAMPLE)
+                        t1 = sample_from_dist(p1_ids, p1_probs, u_bonus)
+                        em = [t0, t1]
+                        acc = 1
+                        if oc_next is not None:
+                            oc_next[t1] = oc_next.get(t1, 0) + 1
+                    else:
+                        em = [t0]
+                        acc = 0
+                    emitted_list.append(em)
+                    accepted_list.append(acc)
+                    next_toks.append(int(em[-1]))
+                    mtp_pos_list.append(pos_s + acc)
+                    next_pos_list.append(pos_s + len(em))
+                    out_counts_next_list.append(oc_next)
+                else:
+                    t0 = int(lg_cur.argmax().item())
+                    t1 = int(lg_dft.argmax().item())
+                    acc = int(t0 == d_tok)
+                    em = [t0, t1] if acc else [t0]
+                    emitted_list.append(em)
+                    accepted_list.append(acc)
+                    next_toks.append(em[-1])
+                    mtp_pos_list.append(pos_s + acc)
+                    next_pos_list.append(pos_s + len(em))
+                    out_counts_next_list.append(None)
+
+            if _prof:
+                _t4 = time.perf_counter()
+
+            # Selective GDN rollback ONLY for rejected slot(s) (traced when use_trace=True)
+            rej_slots = [s for s in (0, 1) if accepted_list[s] == 0]
+            if swap_rollback_bug:
+                # Planted-bug hook: swap the two clients' shadow rollback state
+                for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                    copy_state_rows(s_rec, bat_rec, [1, 0], [0, 1])
+                    copy_state_rows(s_conv, bat_conv, [1, 0], [0, 1])
+            elif rej_slots:
+                mask_key = (1 if 0 in rej_slots else 0) | (2 if 1 in rej_slots else 0)
+                if use_trace and mask_key in bufs.get("rb_traces", {}):
+                    ttnn.execute_trace(self.device, bufs["rb_traces"][mask_key], cq_id=0, blocking=False)
+                else:
+                    for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                        copy_state_rows(s_rec, bat_rec, rej_slots, rej_slots)
+                        copy_state_rows(s_conv, bat_conv, rej_slots, rej_slots)
+
+            if _prof:
+                ttnn.synchronize_device(self.device)
+                _t5 = time.perf_counter()
+
+            for s, (c_tok, d_tok) in enumerate(((c0, d0), (c1, d1))):
+                acc = accepted_list[s]
+                if self.layers[1].ple is not None and gvn4_cpu is not None:
+                    ring_s = self.layers[1].ple._slot_rings[s]
+                    if acc:
+                        ring_s[:-2] = ring_s[2:].clone()
+                        ring_s[-2] = gvn4_cpu[0, :, 2 * s, :]
+                        ring_s[-1] = gvn4_cpu[0, :, 2 * s + 1, :]
+                    else:
+                        ring_s[:-1] = ring_s[1:].clone()
+                        ring_s[-1] = gvn4_cpu[0, :, 2 * s, :]
+                if self.ple_table is not None:
+                    toks_commit = [c_tok, d_tok] if acc else [c_tok]
+                    self.ple_table.compute_ngram_ids(torch.tensor([toks_commit], dtype=torch.long), slot=s + 1, update_cache=True)
+
+            # Batched B=2 MTP draft pass
+            sel_hx2 = torch.stack([hx4_cpu[0, :, 0 + accepted_list[0], :], hx4_cpu[0, :, 2 + accepted_list[1], :]], dim=1).unsqueeze(0).contiguous()
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([next_toks], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_tok2"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor(mtp_pos_list, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([mtp_pos_list], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2_u32"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt2_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pt2"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(sel_hx2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["d_hx2"])
+
+            if use_trace:
+                ttnn.execute_trace(self.device, bufs["d_trace_id"], cq_id=0, blocking=False)
+                d_rm = bufs["d_logits_rm"]
+            else:
+                d_rm = self._run_b2_mtp_draft_body(bufs, mtp)
+            d_logits2 = ttnn.to_torch(d_rm).reshape(2, -1).contiguous()
+            if not use_trace:
+                ttnn.deallocate(d_rm)
+
+            if _prof:
+                _t6 = time.perf_counter()
+
+            next_drafts, next_q_dists = [], []
+            for s in (0, 1):
+                if specs is not None and specs[s] is not None:
+                    from models.demos.blackhole.qwen4.sampled_mtp import P_DRAFT, build_processed_dist_from_raw, philox_uniform, sample_from_dist
+                    p_set = prompt_sets[s] if prompt_sets is not None else None
+                    q_ids, q_probs, _ = build_processed_dist_from_raw(
+                        d_logits2[s], specs[s], prompt_set=p_set, output_counts=out_counts_next_list[s], k_cand=256
+                    )
+                    u_d = philox_uniform(specs[s].seed, next_pos_list[s], P_DRAFT)
+                    next_drafts.append(int(sample_from_dist(q_ids, q_probs, u_d)))
+                    next_q_dists.append((q_ids, q_probs))
+                else:
+                    next_drafts.append(int(d_logits2[s].argmax().item()))
+                    next_q_dists.append(None)
+
+            if _prof:
+                _t7 = time.perf_counter()
+                st = getattr(self, "_prof_b2_mtp", None)
+                if st is None:
+                    st = self._prof_b2_mtp = []
+                st.append((
+                    (_t1 - _t0) * 1000, (_t2 - _t1) * 1000, (_t3 - _t2) * 1000,
+                    (_t4 - _t3) * 1000, (_t5 - _t4) * 1000, (_t6 - _t5) * 1000,
+                    (_t7 - _t6) * 1000, (_t7 - _t0) * 1000,
+                ))
+                if len(st) % 32 == 0:
+                    import statistics
+                    rows = st[-32:]
+                    meds = [round(statistics.median(r[i] for r in rows), 3) for i in range(8)]
+                    print(
+                        f"[PROF_B2_MTP n={len(st)}] stage={meds[0]}ms v_dev={meds[1]}ms rd={meds[2]}ms "
+                        f"acc_samp={meds[3]}ms rb={meds[4]}ms draft={meds[5]}ms d_samp={meds[6]}ms total={meds[7]}ms",
+                        flush=True,
+                    )
+
+            extra = {}
+            if return_logits:
+                extra["logits4"] = logits4_bf16.float()
+            if return_draft_logits:
+                extra["d_logits2"] = d_logits2.float()
+            return emitted_list, accepted_list, next_drafts, next_q_dists, extra
+        finally:
+            self._bind_batched_gdn_states(False)

@@ -114,7 +114,37 @@ def _validate(attention, x, cos, sin, positions, page_table):
     return batch
 
 
-def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table):
+def _apply_partial_rope_exact(x, cos, sin, n_heads, batch, rope_dim=64):
+    """Exact BF16 partial RoPE matching rope_to_sdpa (independent BF16 pack boundaries on neg/mul/add)."""
+    hd = int(x.shape[-1])
+    half = rope_dim // 2
+    cos_b = ttnn.transpose(ttnn.reshape(cos, (1, 1, batch, rope_dim)), 1, 2)  # [1, B, 1, 64]
+    sin_b = ttnn.transpose(ttnn.reshape(sin, (1, 1, batch, rope_dim)), 1, 2)  # [1, B, 1, 64]
+    x_rope = ttnn.slice(x, (0, 0, 0, 0), (1, batch, n_heads, rope_dim), memory_config=_DRAM)
+    x_lo = ttnn.slice(x_rope, (0, 0, 0, 0), (1, batch, n_heads, half), memory_config=_DRAM)
+    x_hi = ttnn.slice(x_rope, (0, 0, 0, half), (1, batch, n_heads, rope_dim), memory_config=_DRAM)
+    neg_hi = ttnn.neg(x_hi, memory_config=_DRAM)
+    ttnn.deallocate(x_hi)
+    rot_x = ttnn.concat([neg_hi, x_lo], dim=-1, memory_config=_DRAM)
+    ttnn.deallocate(neg_hi)
+    ttnn.deallocate(x_lo)
+    p_cos = ttnn.multiply(x_rope, cos_b, memory_config=_DRAM)
+    p_sin = ttnn.multiply(rot_x, sin_b, memory_config=_DRAM)
+    ttnn.deallocate(x_rope)
+    ttnn.deallocate(rot_x)
+    ttnn.deallocate(cos_b)
+    ttnn.deallocate(sin_b)
+    roped = ttnn.add(p_cos, p_sin, memory_config=_DRAM)
+    ttnn.deallocate(p_cos)
+    ttnn.deallocate(p_sin)
+    x_pass = ttnn.slice(x, (0, 0, 0, rope_dim), (1, batch, n_heads, hd), memory_config=_DRAM)
+    result = ttnn.concat([roped, x_pass], dim=-1, memory_config=_DRAM)
+    ttnn.deallocate(roped)
+    ttnn.deallocate(x_pass)
+    return result
+
+
+def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, verify_b2: bool = False):
     """Return BF16 DRAM [1,1,B,2048]; inactive rows are exactly zero.
 
     No input ownership is transferred. The external paged K/V buffers alone
@@ -147,30 +177,76 @@ def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table):
     k_norm = ttnn.rms_norm(k, weight=weights.k_norm, epsilon=config.norm_eps, memory_config=_DRAM)
     ttnn.deallocate(q)
     ttnn.deallocate(k)
-    q = apply_partial_rope_decode(q_norm, cos, sin, heads, batch, 64)
-    k = apply_partial_rope_decode(k_norm, cos, sin, kv_heads, batch, 64)
+    q = _apply_partial_rope_exact(q_norm, cos, sin, heads, batch, 64)
+    k = _apply_partial_rope_exact(k_norm, cos, sin, kv_heads, batch, 64)
     ttnn.deallocate(q_norm)
     ttnn.deallocate(k_norm)
     grid = attention.device.compute_with_storage_grid_size()
-    shard_grid = ttnn.num_cores_to_corerangeset(batch, grid, row_wise=True)
-    shard_spec = ttnn.ShardSpec(shard_grid, [32, 256], ttnn.ShardOrientation.ROW_MAJOR)
-    shard_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
-    for states, cache in ((k, attention.paged_kv_cache_key), (v, attention.paged_kv_cache_value)):
-        sharded = ttnn.to_memory_config(states, shard_mc)
-        ttnn.deallocate(states)
-        ttnn.experimental.paged_update_cache(
-            cache, sharded, update_idxs_tensor=position_tensor, page_table=page_table,
+    if verify_b2 and batch == 4:
+        # Rows are [seq0_cur, seq0_dft, seq1_cur, seq1_dft]. Update cur rows [0,2] first,
+        # then draft rows [1,3], so two rows of the same sequence never race on the same 32-token KV tile.
+        shard_grid2 = ttnn.num_cores_to_corerangeset(2, grid, row_wise=True)
+        shard_mc2 = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+            ttnn.ShardSpec(shard_grid2, [32, 256], ttnn.ShardOrientation.ROW_MAJOR),
         )
-        ttnn.deallocate(sharded)
-    output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-        q, attention.paged_kv_cache_key, attention.paged_kv_cache_value,
-        cur_pos_tensor=position_tensor, page_table_tensor=page_table,
-        is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
-        program_config=ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=(grid.x, grid.y),
-            q_chunk_size=0, k_chunk_size=0, exp_approx_mode=False,
-        ),
+        W = int(page_table.shape[1])
+        pos_c = ttnn.concat([ttnn.slice(position_tensor, (0,), (1,), memory_config=_DRAM), ttnn.slice(position_tensor, (2,), (3,), memory_config=_DRAM)], dim=0, memory_config=_DRAM)
+        pos_d = ttnn.concat([ttnn.slice(position_tensor, (1,), (2,), memory_config=_DRAM), ttnn.slice(position_tensor, (3,), (4,), memory_config=_DRAM)], dim=0, memory_config=_DRAM)
+        pt_2 = ttnn.concat([ttnn.slice(page_table, (0, 0), (1, W), memory_config=_DRAM), ttnn.slice(page_table, (2, 0), (3, W), memory_config=_DRAM)], dim=0, memory_config=_DRAM)
+        for states, cache in ((k, attention.paged_kv_cache_key), (v, attention.paged_kv_cache_value)):
+            s_c = ttnn.concat([ttnn.slice(states, (0, 0, 0, 0), (1, 1, kv_heads, 256), memory_config=_DRAM), ttnn.slice(states, (0, 2, 0, 0), (1, 3, kv_heads, 256), memory_config=_DRAM)], dim=1, memory_config=_DRAM)
+            s_d = ttnn.concat([ttnn.slice(states, (0, 1, 0, 0), (1, 2, kv_heads, 256), memory_config=_DRAM), ttnn.slice(states, (0, 3, 0, 0), (1, 4, kv_heads, 256), memory_config=_DRAM)], dim=1, memory_config=_DRAM)
+            ttnn.deallocate(states)
+            sh_c = ttnn.to_memory_config(s_c, shard_mc2); ttnn.deallocate(s_c)
+            ttnn.experimental.paged_update_cache(cache, sh_c, update_idxs_tensor=pos_c, page_table=pt_2)
+            ttnn.deallocate(sh_c)
+            sh_d = ttnn.to_memory_config(s_d, shard_mc2); ttnn.deallocate(s_d)
+            ttnn.experimental.paged_update_cache(cache, sh_d, update_idxs_tensor=pos_d, page_table=pt_2)
+            ttnn.deallocate(sh_d)
+        ttnn.deallocate(pos_c); ttnn.deallocate(pos_d); ttnn.deallocate(pt_2)
+    else:
+        shard_grid = ttnn.num_cores_to_corerangeset(batch, grid, row_wise=True)
+        shard_spec = ttnn.ShardSpec(shard_grid, [32, 256], ttnn.ShardOrientation.ROW_MAJOR)
+        shard_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+        for states, cache in ((k, attention.paged_kv_cache_key), (v, attention.paged_kv_cache_value)):
+            sharded = ttnn.to_memory_config(states, shard_mc)
+            ttnn.deallocate(states)
+            ttnn.experimental.paged_update_cache(
+                cache, sharded, update_idxs_tensor=position_tensor, page_table=page_table,
+            )
+            ttnn.deallocate(sharded)
+    sdpa_cfg = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(8, 8),
+        q_chunk_size=32, k_chunk_size=64, exp_approx_mode=False,
     )
+    if batch <= 2:
+        output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+            q, attention.paged_kv_cache_key, attention.paged_kv_cache_value,
+            cur_pos_tensor=position_tensor, page_table_tensor=page_table,
+            is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
+            program_config=sdpa_cfg,
+        )
+    else:
+        # Split B>2 into B=2 chunks so every (row, kv_head) gets the exact same split-K
+        # worker count and reduction tree as single-user r4 (bit-identical max_abs=0.0 at all depths).
+        parts = []
+        for start in range(0, batch, 2):
+            end = min(start + 2, batch)
+            q_sub = ttnn.slice(q, (0, start, 0, 0), (1, end, heads, 256), memory_config=_DRAM)
+            pos_sub = ttnn.slice(position_tensor, (start,), (end,), memory_config=_DRAM)
+            pt_sub = ttnn.slice(page_table, (start, 0), (end, int(page_table.shape[1])), memory_config=_DRAM)
+            out_sub = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q_sub, attention.paged_kv_cache_key, attention.paged_kv_cache_value,
+                cur_pos_tensor=pos_sub, page_table_tensor=pt_sub,
+                is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
+                program_config=sdpa_cfg,
+            )
+            ttnn.deallocate(q_sub); ttnn.deallocate(pos_sub); ttnn.deallocate(pt_sub)
+            parts.append(out_sub)
+        output = ttnn.concat(parts, dim=1, memory_config=_DRAM)
+        for p_t in parts:
+            ttnn.deallocate(p_t)
     ttnn.deallocate(q)
     sigmoid_gate = ttnn.sigmoid(gate, memory_config=_DRAM)
     ttnn.deallocate(gate)

@@ -24,6 +24,7 @@ _UP_MIX_KERNEL = str(_DIR / "hc_up_mix_kernel.cpp")
 _COMBINE_RMSNORM_KERNEL = str(_DIR / "hc_combine_rmsnorm_kernel.cpp")
 _PLE_RING_COMMIT_KERNEL = str(_DIR / "ple_ring_commit_kernel.cpp")
 _PLE_CONV_ADD_KERNEL = str(_DIR / "ple_conv_add_kernel.cpp")
+_PLE_CONV_ADD_BATCHED_KERNEL = str(_DIR / "ple_conv_add_batched_kernel.cpp")
 _V2_SELECT_ROW_KERNEL = str(_DIR / "v2_select_row_kernel.cpp")
 _PLE_GATE_KERNEL = str(_DIR / "ple_gate_kernel.cpp")
 
@@ -763,6 +764,66 @@ def ple_conv_add(
     )
     ttnn.generic_op([gvn, gv, hs] + list(taps[:4]) + ring_used + [out, x0, x1], prog)
     return out, x0, x1
+
+
+def ple_conv_add_batched(
+    gvn: ttnn.Tensor,
+    gv: ttnn.Tensor,
+    hs: ttnn.Tensor,
+    taps: list[ttnn.Tensor],
+    r0_b: ttnn.Tensor,
+    r1_b: ttnn.Tensor,
+    r2_b: ttnn.Tensor,
+) -> ttnn.Tensor:
+    """Batched 64-core PLE 4-tap dilated conv + SiLU + residual add for rows B <= 16 (bit-identical to ple_conv_add)."""
+    device = gvn.device()
+    batch_rows = int(gvn.shape[2])
+    L1 = ttnn.L1_MEMORY_CONFIG
+    out = ttnn.empty([1, 4, batch_rows, 2048], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=L1)
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        dst_full_sync_en=False,
+    )
+    desc = UnifiedKernelDescriptor(
+        kernel_source=_PLE_CONV_ADD_BATCHED_KERNEL,
+        core_ranges=_CORES,
+        defines=[
+            ("PLE_GVN_IS_DRAM", _is_dram(gvn)),
+            ("PLE_GV_IS_DRAM", _is_dram(gv)),
+            ("PLE_HS_IS_DRAM", _is_dram(hs)),
+            ("PLE_R_IS_DRAM", _is_dram(r0_b)),
+        ],
+        ncrisc_common_runtime_args=[
+            int(gvn.buffer_address()),
+            int(gv.buffer_address()),
+            int(hs.buffer_address()),
+        ] + [int(t.buffer_address()) for t in taps[:4]] + [
+            int(r0_b.buffer_address()),
+            int(r1_b.buffer_address()),
+            int(r2_b.buffer_address()),
+            batch_rows,
+        ],
+        brisc_common_runtime_args=[int(out.buffer_address())],
+        trisc_compute_config=compute,
+        per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+            ncrisc_args=_COL_OFFSETS,
+            brisc_args=_COL_OFFSETS,
+        ),
+    )
+    prog = ttnn.ProgramDescriptor(
+        kernels=desc.get_kernel_descriptors().kernels,
+        cbs=[
+            _cb(0, 2), _cb(1, 2), _cb(2, 2), _cb(3, 2),
+            _cb(4, 2), _cb(5, 2), _cb(6, 2), _cb(7, 2),
+            _cb(8, 2), _cb(9, 2),
+            _cb(16, 4),
+        ],
+        semaphores=[],
+    )
+    ttnn.generic_op([gvn, gv, hs] + list(taps[:4]) + [r0_b, r1_b, r2_b, out], prog)
+    return out
 
 
 def v2_select_row(

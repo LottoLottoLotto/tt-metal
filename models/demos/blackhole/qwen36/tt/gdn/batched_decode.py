@@ -180,9 +180,12 @@ class BatchedDecode:
 
     def __call__(self, gdn, x, positions):
         w = gdn.weights
-        mega = ttnn.linear(x, w.mega_fused_weight_decode, memory_config=ttnn.L1_MEMORY_CONFIG,
-                           compute_kernel_config=gdn.compute_kernel_config_decode,
-                           program_config=gdn.mega_decode_program_config)
+        if getattr(gdn, "mega_decode_runner", None) is not None:
+            mega = gdn.mega_decode_runner(x)
+        else:
+            mega = ttnn.linear(x, w.mega_fused_weight_decode, memory_config=ttnn.L1_MEMORY_CONFIG,
+                               compute_kernel_config=gdn.compute_kernel_config_decode,
+                               program_config=gdn.mega_decode_program_config)
         self._frontend(mega, w.native_frontend_weight_taps, w.native_frontend_bias,
                        gdn.fused_conv_state, positions)
         self._recurrence(mega, gdn.recurrent_state, w.native_decay_bias, w.native_decay_scale, positions)
@@ -238,3 +241,154 @@ def forward_batched(gdn, x, position_tensor):
             shared[key] = BatchedWorkspace(gdn.device, batch, shared[rows_key])
         gdn._batched_decode[batch] = BatchedDecode(gdn.device, batch, shared[key])
     return gdn._batched_decode[batch](gdn, x, position_tensor)
+
+
+class BatchedVerify2:
+    """Fused 2-step transactional GDN verify for B=2 x MTP-1 (4 rows: [s0_cur, s0_dft, s1_cur, s1_dft]).
+
+    Same launch count as plain B=4: 1 mega_decode_runner, 1 frontend, 1 recurrence (64 cores,
+    reads DRAM state once, feeds s1->Step 2 via L1 CB 11, writes s1 shadow + s2 state),
+    1 native_output, 1 out_proj. Bit-identical (max_abs=0.0) to sequential r4 M=1.
+    """
+
+    def __init__(self, device, workspace):
+        self.device = device
+        self.workspace = workspace
+        self.frontend_program = self.recurrent_program = None
+        self.frontend_signature = self.recurrent_signature = None
+        self.output = NativeOutput(value=workspace.output)
+
+    def _frontend(self, mega, taps, bias, history, shadow_conv, positions):
+        ws = self.workspace
+        if bias is None:
+            bias = ws.zero_bias
+        tensors = [mega, *taps, bias, history, shadow_conv, positions, ws.qkv]
+        signature = tuple(int(t.buffer_address()) for t in tensors) + tuple(_positions_metadata(positions))
+        if self.frontend_program is None or signature != self.frontend_signature:
+            grid = self.device.compute_with_storage_grid_size()
+            per = -(-_QKV_TILES // (grid.x * grid.y))
+            cores, core_set = _grid(self.device, -(-_QKV_TILES // per))
+            runs = [(c, [i * per, min(per, _QKV_TILES - i * per)]) for i, c in enumerate(cores)]
+            activations = [int(t.buffer_address()) for t in (mega, history, shadow_conv, positions)]
+            params = [int(t.buffer_address()) for t in (ws.qkv, *taps, bias)]
+            kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=_ROOT + "batched_frontend_verify2_reader.cpp",
+                    core_ranges=core_set,
+                    compile_time_args=[_is_dram(mega), *[value for _, value in _positions_metadata(positions)]],
+                    runtime_args=[(c, [*run, *activations]) for c, run in runs],
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_ROOT + "batched_frontend_writer.cpp",
+                    core_ranges=core_set,
+                    compile_time_args=[_is_dram(ws.qkv), _is_dram(taps[0]), _is_dram(bias)],
+                    runtime_args=[(c, [*run, *params]) for c, run in runs],
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_ROOT + "batched_frontend_compute.cpp",
+                    core_ranges=core_set,
+                    compile_time_args=[4],
+                    runtime_args=[(c, [run[1]]) for c, run in runs],
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=False,
+                        dst_full_sync_en=False,
+                    ),
+                ),
+            ]
+            sizes = (
+                (0, 3 * per), (1, per), (2, 5 * per), (3, 5 * per), (4, 3 * per),
+                (5, 1), (6, 1), (7, 1), (16, per),
+            )
+            self.frontend_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs(core_set, sizes), semaphores=[])
+            self.frontend_signature = signature
+        ttnn.generic_op(tensors, self.frontend_program)
+
+    def _recurrence(self, mega, state, shadow_rec, bias, scale, positions):
+        ws = self.workspace
+        tensors = [ws.qkv, mega, state, shadow_rec, bias, scale, positions, ws.recurrent]
+        signature = tuple(int(t.buffer_address()) for t in tensors) + tuple(_positions_metadata(positions))
+        if self.recurrent_program is None or signature != self.recurrent_signature:
+            cores, jobs = _workers(self.device, 2 * 32)  # 64 (slot, head) pairs -> 1 pair per core on 64 cores
+            readers = [(c, [*args, int(state.buffer_address())]) for c, args in jobs]
+            writer_inputs = [
+                int(t.buffer_address())
+                for t in (ws.qkv, mega, bias, scale, ws.recurrent, state, shadow_rec, positions)
+            ]
+            writers = [(c, [*args, *writer_inputs]) for c, args in jobs]
+            sqrt_k = struct.unpack("<f", struct.pack("<f", math.sqrt(128.0)))[0]
+            kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=_ROOT + "batched_recurrent_verify2_reader.cpp",
+                    core_ranges=cores,
+                    compile_time_args=[],
+                    runtime_args=readers,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_ROOT + "batched_recurrent_verify2_writer.cpp",
+                    core_ranges=cores,
+                    compile_time_args=[_is_dram(mega), *[value for _, value in _positions_metadata(positions)]],
+                    runtime_args=writers,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=_ROOT + "batched_recurrent_compute.cpp",
+                    core_ranges=cores,
+                    compile_time_args=[4, 4, 1, _bits(1.0 / sqrt_k), _bits(1e-6)],
+                    runtime_args=[(c, [2 * args[2]]) for c, args in jobs],  # 2 steps (cur + dft) per pair
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi2,
+                        fp32_dest_acc_en=True,
+                        math_approx_mode=False,
+                    ),
+                ),
+            ]
+            # CB 11 (16 tiles = 32 KB) passes s1 from writer -> reader in L1 (unused by compute)
+            sizes = (
+                (0, 8), (1, 8), (2, 8), (3, 2), (4, 2), (5, 16), (6, 2), (7, 2), (8, 32), (9, 1),
+                (10, 3), (11, 16), (16, 8), (17, 16), (18, 16), (19, 4), (20, 4), (21, 4), (22, 4), (23, 16),
+                (24, 16), (25, 1), (26, 1), (27, 4), (28, 1), (29, 1), (30, 4), (31, 4),
+            )
+            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs(cores, sizes), semaphores=[])
+            self.recurrent_signature = signature
+        ttnn.generic_op(tensors, self.recurrent_program)
+
+    def __call__(self, gdn, x4, pos4, shadow_rec, shadow_conv):
+        w = gdn.weights
+        if getattr(gdn, "mega_decode_runner", None) is not None:
+            mega4 = gdn.mega_decode_runner(x4)
+        else:
+            mega4 = ttnn.linear(
+                x4, w.mega_fused_weight_decode, memory_config=ttnn.L1_MEMORY_CONFIG,
+                compute_kernel_config=gdn.compute_kernel_config_decode,
+                program_config=gdn.mega_decode_program_config,
+            )
+        self._frontend(mega4, w.native_frontend_weight_taps, w.native_frontend_bias, gdn.fused_conv_state, shadow_conv, pos4)
+        self._recurrence(mega4, gdn.recurrent_state, shadow_rec, w.native_decay_bias, w.native_decay_scale, pos4)
+        gate4 = ttnn.reshape(mega4, (1, 4, 12352))
+        value4 = native_output(self.workspace.recurrent, gate4, w.o_norm_weight, self.output, 8256)
+        projected = ttnn.linear(
+            value4, w.o_proj_weight, memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=gdn.compute_kernel_config_decode,
+            program_config=gdn.out_decode_program_config,
+        )
+        ttnn.deallocate(mega4)
+        return ttnn.reshape(projected, (1, 1, 4, 2048))
+
+
+def forward_batched_verify_b2(gdn, x4, pos4, shadow_rec, shadow_conv):
+    """Fused B=2 x MTP-1 GDN verify pass (4 rows: [seq0_cur, seq0_dft, seq1_cur, seq1_dft])."""
+    if not hasattr(gdn, "_batched_verify2"):
+        key = (id(gdn.device), 4)
+        shared = type(gdn)._shared_batched_workspace
+        if key not in shared:
+            rows_key = (id(gdn.device), "qkv")
+            if rows_key not in shared:
+                shared[rows_key] = _zeros(gdn.device, (1, 1, 32, 8192), ttnn.L1_MEMORY_CONFIG)
+            shared[key] = BatchedWorkspace(gdn.device, 4, shared[rows_key])
+        gdn._batched_verify2 = BatchedVerify2(gdn.device, shared[key])
+    return gdn._batched_verify2(gdn, x4, pos4, shadow_rec, shadow_conv)
