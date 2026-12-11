@@ -173,23 +173,28 @@ def _get_sdpa_program_config(device, seq_len, q_seq_len=None, chunk_start_idx=No
     )
 
 
-def _get_flexible_sdpa_program_config(device):
+def _get_flexible_sdpa_program_config(device, q_len=None):
     """Fixed SDPAProgramConfig for the FLEXIBLE chunked SDPA (chunk_start_idx supplied as a
     runtime device tensor). The chunk size must divide every chunk_start (all multiples of the
     2048-token GDN chunk) so ONE program serves all chunk positions — required so a single
     captured trace can be replayed per chunk in chunk-outer prefill.
 
-    Default 128 (not 64): 128 still divides 2048, and a microbench showed q/k=128 is ~2x faster
-    than 64 on the prefill SDPA shape (16 q-heads / 4 kv-heads, d=256, KV~32k) — numerically exact
-    (only tiling granularity changes). Opt back to 64 with QWEN9B_SDPA_QK64=1 if 128 ever clashes
-    with L1 in the paged chunked-SDPA path on a given prompt length.
+    C1 prefill optimization: q_chunk=256, k_chunk=128 (with fp32_dest_acc_en=False on
+    Blackhole streaming v2 compute). q_chunk is clamped to <= q_len for short resumed tails.
     """
     from models.demos.blackhole.qwen36.tt.attention.config import optimized_27b_attention
-    qk = 64 if optimized_27b_attention() or _os.environ.get("QWEN9B_SDPA_QK64") == "1" else 128
+    if optimized_27b_attention() or _os.environ.get("QWEN9B_SDPA_QK64") == "1":
+        q_chunk, k_chunk = 64, 64
+    else:
+        q_chunk = int(_os.environ.get("QWEN4_PREFILL_SDPA_Q_CHUNK", "256"))
+        k_chunk = int(_os.environ.get("QWEN4_PREFILL_SDPA_K_CHUNK", "128"))
+    if q_len is not None and q_len < q_chunk:
+        while q_chunk > 32 and q_chunk > q_len:
+            q_chunk //= 2
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
-        q_chunk_size=qk,
-        k_chunk_size=qk,
+        q_chunk_size=q_chunk,
+        k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
 
@@ -210,11 +215,12 @@ def _get_paged_sdpa_decode_program_config(device, max_seq_len):
 
 
 def _get_sdpa_compute_kernel_config():
-    """WormholeComputeKernelConfig for SDPA -- HiFi2 with fp32 accumulation."""
+    """WormholeComputeKernelConfig for prefill SDPA (C1: fp32_dest_acc_en=False default for Blackhole streaming v2)."""
+    fp32_acc = _os.environ.get("QWEN4_PREFILL_SDPA_FP32_ACC", "0") != "0"
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
-        fp32_dest_acc_en=True,
+        fp32_dest_acc_en=fp32_acc,
         packer_l1_acc=False,
     )
 
@@ -717,7 +723,7 @@ def gated_attention_forward_ttnn(
                 page_table,
                 chunk_start_idx_tensor=chunk_start_idx_tensor,
                 scale=scaling,
-                program_config=_get_flexible_sdpa_program_config(device),
+                program_config=_get_flexible_sdpa_program_config(device, q_len=T),
                 compute_kernel_config=_get_sdpa_compute_kernel_config(),
             )
         else:

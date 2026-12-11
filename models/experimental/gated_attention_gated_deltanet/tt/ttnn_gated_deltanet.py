@@ -1181,35 +1181,52 @@ def gated_deltanet_forward_ttnn(
             # The native kernel emits the packed projection input directly.
             o = native_output_runner(o, gate_raw, o_norm_weight, gate_column_offset)
         elif chunk_prefill and not _GENERIC_BASELINE:
-            # Normalize in head-major layout, then concatenate heads directly.
-            # This avoids tiled token->head->token reshapes of output and gate.
+            # Normalize in head-major layout, then fuse head->token tile permute + gate on 110 cores.
             normalized = rms_norm_ttnn(o, o_norm_weight, eps=norm_eps, memory_config=mc)
             ttnn.deallocate(o)
-            # Shuffle rows before tilizing the flattened projection input. The
-            # large-head concat kernel exceeds L1 beside persistent GDN state.
-            rows = ttnn.to_layout(normalized, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(normalized)
-            rows = ttnn.reshape(rows, [B, num_v_heads, T, head_v_dim])
-            tokens = ttnn.permute(rows, (0, 2, 1, 3), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            del rows
-            flat = ttnn.reshape(tokens, [B, T, num_v_heads * head_v_dim])
-            o = ttnn.to_layout(flat, ttnn.TILE_LAYOUT, memory_config=mc)
-            ttnn.deallocate(flat)
-            if use_gate and (_mega_extracted or g_proj_weight is not None):
+            if (
+                B == 1
+                and num_v_heads == 32
+                and head_v_dim == 128
+                and T % 32 == 0
+                and use_gate
+                and (_mega_extracted or g_proj_weight is not None)
+                and (mc is None or mc == ttnn.DRAM_MEMORY_CONFIG)
+                and normalized.dtype in (ttnn.bfloat16, ttnn.float32)
+            ):
+                from models.experimental.gated_attention_gated_deltanet.tt.gdn_prefill_kernels import gdn_prefill_head_gate
+
                 gate = gate_raw if _mega_extracted else ttnn.linear(
                     hidden_states, g_proj_weight, memory_config=mc, compute_kernel_config=ckc
                 )
-                activation = ttnn.silu if output_gate_type in ("swish", "silu") else ttnn.sigmoid
-                gate_act = activation(gate, memory_config=mc)
-                gate_clipped = ttnn.clip(gate_act, min=-1e4, max=1e4)
-                ttnn.deallocate(gate_act)
-                gated = ttnn.multiply(o, gate_clipped, memory_config=mc)
-                ttnn.deallocate(gate_clipped)
+                o = gdn_prefill_head_gate(normalized, gate, use_silu=(output_gate_type in ("swish", "silu")))
+                ttnn.deallocate(normalized)
+                if not _mega_extracted:
+                    ttnn.deallocate(gate)
+            else:
+                rows = ttnn.to_layout(normalized, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(normalized)
+                rows = ttnn.reshape(rows, [B, num_v_heads, T, head_v_dim])
+                tokens = ttnn.permute(rows, (0, 2, 1, 3), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                del rows
+                flat = ttnn.reshape(tokens, [B, T, num_v_heads * head_v_dim])
+                o = ttnn.to_layout(flat, ttnn.TILE_LAYOUT, memory_config=mc)
+                ttnn.deallocate(flat)
+                if use_gate and (_mega_extracted or g_proj_weight is not None):
+                    gate = gate_raw if _mega_extracted else ttnn.linear(
+                        hidden_states, g_proj_weight, memory_config=mc, compute_kernel_config=ckc
+                    )
+                    activation = ttnn.silu if output_gate_type in ("swish", "silu") else ttnn.sigmoid
+                    gate_act = activation(gate, memory_config=mc)
+                    gate_clipped = ttnn.clip(gate_act, min=-1e4, max=1e4)
+                    ttnn.deallocate(gate_act)
+                    gated = ttnn.multiply(o, gate_clipped, memory_config=mc)
+                    ttnn.deallocate(gate_clipped)
+                    ttnn.deallocate(o)
+                    o = gated
+                clipped = ttnn.clip(o, min=-1e4, max=1e4, memory_config=mc)
                 ttnn.deallocate(o)
-                o = gated
-            clipped = ttnn.clip(o, min=-1e4, max=1e4, memory_config=mc)
-            ttnn.deallocate(o)
-            o = clipped
+                o = clipped
         else:
             if use_gate and (_mega_extracted or g_proj_weight is not None):
                 if _mega_extracted:

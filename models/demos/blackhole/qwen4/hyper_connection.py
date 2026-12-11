@@ -16,6 +16,10 @@ from pathlib import Path
 import torch
 import ttnn
 from models.common.modules.moe.tt_moe_local import decode_program_config
+from models.demos.blackhole.qwen4.hc_prefill_kernels import (
+    hc_prefill_mix_reduce,
+    hc_prefill_pack4,
+)
 from models.demos.blackhole.qwen4.hc_kernels import (
     hc_combine,
     hc_combine_rmsnorm,
@@ -288,14 +292,18 @@ class Qwen4HyperConnection:
             ttnn.deallocate(hn4)
             return mixed, inj_raw
         else:
-            # Prefill (rows > 32): exact 2D/1D mcast w_down + bit-identical batched-4 w_up_4 with fused sigmoid
-            streams = [
-                ttnn.slice(hn4, [0, s, 0, 0], [1, s + 1, rows, self.hidden_size], memory_config=mc)
-                for s in range(self.hc_count)
-            ]
-            hn8 = ttnn.concat(streams, dim=-1, memory_config=mc)
-            for st in streams:
-                ttnn.deallocate(st)
+            # Prefill (rows > 32): fused 110-core DRAM-streaming pack4 + mix_reduce
+            use_pf_fused = (rows % 32 == 0 and self.hc_count == 4 and self.hidden_size == 2048 and mc == ttnn.DRAM_MEMORY_CONFIG)
+            if use_pf_fused:
+                hn8 = hc_prefill_pack4(hn4)
+            else:
+                streams = [
+                    ttnn.slice(hn4, [0, s, 0, 0], [1, s + 1, rows, self.hidden_size], memory_config=mc)
+                    for s in range(self.hc_count)
+                ]
+                hn8 = ttnn.concat(streams, dim=-1, memory_config=mc)
+                for st in streams:
+                    ttnn.deallocate(st)
             di = ttnn.linear(hn8, self.w_down_inj, compute_kernel_config=self.compute_prefill, memory_config=mc)
             ttnn.deallocate(hn8)
             if self.use_combine:
@@ -311,6 +319,11 @@ class Qwen4HyperConnection:
                 low_act, self.w_up_4, activation="sigmoid", compute_kernel_config=self.compute_prefill, memory_config=mc
             )
             ttnn.deallocate(low_act)
+            if use_pf_fused:
+                mixed = hc_prefill_mix_reduce(w4, hn4)
+                ttnn.deallocate(w4)
+                ttnn.deallocate(hn4)
+                return mixed, inj_raw
             prod = ttnn.multiply(w4, hn4, memory_config=mc)
             ttnn.deallocate(w4)
             ttnn.deallocate(hn4)
