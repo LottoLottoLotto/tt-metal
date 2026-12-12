@@ -335,22 +335,35 @@ class Qwen4MTPDrafter:
 
         if self.is_4stream_hidden:
             nh = group_rms_norm_4(prev_hidden, self.norm_hid_w, eps=self.args.norm_eps, memory_config=mc)
-            ph = ttnn.linear(nh, self.w_fc_hid, compute_kernel_config=self.compute_decode, memory_config=mc)
+            nh_2d = ttnn.reshape(nh, [1, 1, self.args.hc_count * batch, self.args.dim])
+            ph_2d = ttnn.matmul(nh_2d, self.w_fc_hid, program_config=self.pc_fc, compute_kernel_config=self.compute_decode, memory_config=mc)
             ttnn.deallocate(nh)
+            ph = ttnn.reshape(ph_2d, [1, self.args.hc_count, batch, self.args.dim])
             hyper_x = ttnn.add(ph, pe, memory_config=mc)
             ttnn.deallocate(ph); ttnn.deallocate(pe)
         else:
             nh = ttnn.rms_norm(prev_hidden, weight=self.norm_hid_w, epsilon=self.args.norm_eps, compute_kernel_config=rn_cfg, memory_config=mc)
-            ph = ttnn.linear(nh, self.w_fc_hid, compute_kernel_config=self.compute_decode, memory_config=mc)
+            ph = ttnn.matmul(nh, self.w_fc_hid, program_config=self.pc_fc, compute_kernel_config=self.compute_decode, memory_config=mc)
             ttnn.deallocate(nh)
             fused = ttnn.add(pe, ph, memory_config=mc)
             ttnn.deallocate(pe); ttnn.deallocate(ph)
             hyper_x = ttnn.concat([fused] * self.args.hc_count, dim=1, memory_config=mc)
             ttnn.deallocate(fused)
 
-        hyper_out, _ = self.layer.decode_batched(
-            hyper_x, cos, sin, position_tensor, page_table, batch=batch, hn_in=None, next_attn_hc=None,
+        # Match solo forward_hidden (which uses layer.forward mode='decode': unfused attn_hc.combine + mlp_hc.mix)
+        from models.demos.blackhole.qwen36.tt.attention.batched import batched_decode_forward as attn_batched_forward
+        attn_in_4d, attn_inj = self.layer.attn_hc.mix(hyper_x)
+        attn_out_4d = attn_batched_forward(
+            self.layer.attention, attn_in_4d, cos, sin, position_tensor, page_table,
         )
+        ttnn.deallocate(attn_in_4d)
+        hyper_mid = self.layer.attn_hc.combine(hyper_x, attn_out_4d, attn_inj)
+        ttnn.deallocate(hyper_x); ttnn.deallocate(attn_out_4d); ttnn.deallocate(attn_inj)
+        mlp_in, mlp_inj = self.layer.mlp_hc.mix(hyper_mid)
+        mlp_out = self.layer.feed_forward._forward_routed(mlp_in, batch)
+        ttnn.deallocate(mlp_in)
+        hyper_out = self.layer.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
+        ttnn.deallocate(hyper_mid); ttnn.deallocate(mlp_out); ttnn.deallocate(mlp_inj)
         draft_h, _ = self.final_mixer.mix(hyper_out)
         ttnn.deallocate(hyper_out)
         return draft_h

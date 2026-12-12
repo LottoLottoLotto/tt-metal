@@ -2222,6 +2222,7 @@ class Qwen4Transformer:
         return_logits: bool = False,
         return_draft_logits: bool = False,
         swap_rollback_bug: bool = False,
+        final_only_gens=None,
     ):
         """Fused B=2 x MTP-1 verify + per-slot selective rollback + B=2 MTP draft pass.
 
@@ -2345,7 +2346,29 @@ class Qwen4Transformer:
             for s, (c_tok, d_tok, pos_s) in enumerate(((c0, d0, p0), (c1, d1, p1))):
                 lg_cur = logits4_bf16[2 * s]
                 lg_dft = logits4_bf16[2 * s + 1]
-                if specs is not None and specs[s] is not None:
+                if final_only_gens is not None and final_only_gens[s] is not None and specs is not None and specs[s] is not None:
+                    # Slot s has remaining == 1 (final token): sample 1 token with the exact same
+                    # top-256 + vLLM generator draw as solo try_fast_sample_topk so neither slot diverges.
+                    from models.demos.blackhole.qwen4.sampled_mtp import build_processed_dist_from_raw, sample_from_dist
+                    spec_s = specs[s]
+                    p_set = prompt_sets[s] if prompt_sets is not None else None
+                    o_cnt = output_counts_list[s] if output_counts_list is not None else None
+                    p0_ids, p0_probs, _ = build_processed_dist_from_raw(
+                        lg_cur, spec_s, prompt_set=p_set, output_counts=o_cnt, k_cand=256
+                    )
+                    gen_s = final_only_gens[s]
+                    gen_s = gen_s if isinstance(gen_s, torch.Generator) else None
+                    u_f = float(torch.rand(1, generator=gen_s).item())
+                    t0 = int(sample_from_dist(p0_ids, p0_probs, u_f))
+                    em = [t0]
+                    acc = 0
+                    emitted_list.append(em)
+                    accepted_list.append(acc)
+                    next_toks.append(t0)
+                    mtp_pos_list.append(pos_s)
+                    next_pos_list.append(pos_s + 1)
+                    out_counts_next_list.append(None)
+                elif specs is not None and specs[s] is not None:
                     from models.demos.blackhole.qwen4.sampled_mtp import (
                         P_ACCEPT, P_RESIDUAL, P_SAMPLE,
                         build_processed_dist_from_raw, philox_uniform, sample_from_dist, speculative_accept_reject,
@@ -2386,9 +2409,13 @@ class Qwen4Transformer:
                     out_counts_next_list.append(oc_next)
                 else:
                     t0 = int(lg_cur.argmax().item())
-                    t1 = int(lg_dft.argmax().item())
-                    acc = int(t0 == d_tok)
-                    em = [t0, t1] if acc else [t0]
+                    if final_only_gens is not None and final_only_gens[s] is not None:
+                        acc = 0
+                        em = [t0]
+                    else:
+                        t1 = int(lg_dft.argmax().item())
+                        acc = int(t0 == d_tok)
+                        em = [t0, t1] if acc else [t0]
                     emitted_list.append(em)
                     accepted_list.append(acc)
                     next_toks.append(em[-1])

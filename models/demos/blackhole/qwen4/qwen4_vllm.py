@@ -726,6 +726,7 @@ class Qwen4ForCausalLM:
         requests=None,
         *,
         slot_remap=None,
+        final_only_gens=None,
     ):
         from collections import Counter
         from vllm_tt_plugin.prefix_resume import REGISTRY
@@ -824,6 +825,7 @@ class Qwen4ForCausalLM:
             prompt_sets=(prompt_sets if any_sampled else None),
             output_counts_list=(output_counts_list if any_sampled else None),
             use_trace=True,
+            final_only_gens=final_only_gens,
         )
         for s in range(2):
             self._per_req_draft_dist[req_ids[s]] = next_q_dists[s]
