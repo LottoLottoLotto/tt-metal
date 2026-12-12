@@ -648,19 +648,22 @@ class Qwen4Transformer:
 
         if self.use_paged_attention:
             chunk_start = self.seq_pos
-            if chunk_start == 0:
-                chunk_pt = self._page_table
-            else:
-                blk_off = chunk_start // self.kv_block_size
-                shifted = torch.zeros_like(self._page_table_cpu)
-                rem = self._page_table_width - blk_off
-                if rem > 0:
-                    shifted[:, :rem] = self._page_table_cpu[:, blk_off:]
-                ttnn.copy_host_to_device_tensor(
-                    ttnn.from_torch(shifted.contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
-                    self._chunk_page_table,
+            blk_off = chunk_start // self.kv_block_size
+            n_valid_blocks = (T + self.kv_block_size - 1) // self.kv_block_size
+            shifted = torch.zeros_like(self._page_table_cpu)
+            rem = min(n_valid_blocks, max(0, self._page_table_width - blk_off))
+            if rem > 0:
+                shifted[:, :rem] = self._page_table_cpu[:, blk_off : blk_off + rem]
+            if os.environ.get("QWEN4_ASSERT_BLOCK_OWNERSHIP", "0") == "1":
+                assert int(shifted[:, n_valid_blocks:].abs().sum().item()) == 0, (
+                    f"QWEN4_ASSERT_BLOCK_OWNERSHIP failed: non-zero padding blocks in chunk_pt "
+                    f"(T={T}, pad_T={pad_T}, n_valid_blocks={n_valid_blocks})"
                 )
-                chunk_pt = self._chunk_page_table
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(shifted.contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+                self._chunk_page_table,
+            )
+            chunk_pt = self._chunk_page_table
             # Use runtime chunk_start_idx_tensor for pad_T >= 128 so ONE compiled SDPA program
             # serves all chunk_start values (0, 2048, 4096, ...) with zero recompiles AND avoids
             # the scalar-offset double-add bug (99285ecac8).

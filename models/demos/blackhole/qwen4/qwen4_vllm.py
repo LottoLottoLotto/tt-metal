@@ -380,7 +380,11 @@ class Qwen4ForCausalLM:
         req_id = req_ids[0] if req_ids else None
 
         if page_table is not None:
-            model.set_page_table_row(page_table[0])
+            pt_row0 = page_table[0].clone()
+            n_used0 = (seq_len + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+            if n_used0 < pt_row0.numel():
+                pt_row0[n_used0:] = 0
+            model.set_page_table_row(pt_row0)
         if self.mtp is not None:
             if REGISTRY.enabled:
                 self._drain_zero_mtp_blocks()
@@ -452,7 +456,11 @@ class Qwen4ForCausalLM:
             input_ids = tokens[u : u + 1, :plen].to(torch.long).cpu()
             full_ids_1d = input_ids[0].numpy()
 
-            model.set_page_table_row(pt_cpu[u])
+            pt_row_u = pt_cpu[u].clone()
+            n_used_u = (plen + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+            if n_used_u < pt_row_u.numel():
+                pt_row_u[n_used_u:] = 0
+            model.set_page_table_row(pt_row_u)
             # Lazy flush: only save active L1 state to DRAM if switching away from a DIFFERENT live slot
             if self._active_l1_dirty and self._active_l1_slot is not None and self._active_l1_slot != slot:
                 model.save_active_to_slot(self._active_l1_slot)
