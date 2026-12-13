@@ -13,21 +13,51 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 from loguru import logger
 import torch
 import ttnn
+from vllm.model_executor.models.interfaces import SupportsMultiModal
+from vllm.model_executor.models.qwen3_5 import (
+    Qwen3_5ProcessingInfo,
+    Qwen3VLDummyInputsBuilder,
+    Qwen3VLMultiModalProcessor,
+)
+from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from models.demos.blackhole.qwen4.config import Qwen4ModelArgs
 from models.demos.blackhole.qwen4.model import Qwen4Transformer
 from models.demos.blackhole.qwen4.mtp import Qwen4MTPDrafter, load_qwen4_mtp_state_dict
 from models.demos.blackhole.qwen4.ple import HostNGramTable
+from models.demos.blackhole.qwen4.vision import Qwen4VisionEncoder
 
 _BLOCK_SIZE = 64
 
 
-class Qwen4ForCausalLM:
+class TT_Qwen4ProcessingInfo(Qwen3_5ProcessingInfo):
+    def get_hf_config(self):
+        return self.ctx.get_hf_config()
+
+    def get_supported_mm_limits(self) -> Mapping[str, Optional[int]]:
+        if os.environ.get("QWEN4_VISION", "0") != "1":
+            return {"image": 0, "video": 0}
+        max_imgs = int(os.environ.get("QWEN4_VISION_MAX_IMAGES", "8"))
+        return {"image": max_imgs, "video": 0}
+
+    def get_image_processor(self, **kwargs):
+        if "min_pixels" not in kwargs and "size" not in kwargs:
+            min_p = int(os.environ.get("QWEN4_VISION_MIN_PIXELS", "65536"))
+            max_p = int(os.environ.get("QWEN4_VISION_MAX_PIXELS", "1048576"))
+            kwargs["min_pixels"] = min_p
+            kwargs["max_pixels"] = max_p
+        return super().get_image_processor(**kwargs)
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    Qwen3VLMultiModalProcessor, info=TT_Qwen4ProcessingInfo, dummy_inputs=Qwen3VLDummyInputsBuilder
+)
+class Qwen4ForCausalLM(SupportsMultiModal):
     """vLLM TT-plugin model wrapper for Qwen/Qwen4-35B-A3B on Blackhole P150."""
 
     model_capabilities = {
@@ -62,6 +92,7 @@ class Qwen4ForCausalLM:
         args: Optional[Qwen4ModelArgs] = None,
         mesh_device=None,
         mtp: Optional[Qwen4MTPDrafter] = None,
+        vision_encoder: Optional[Qwen4VisionEncoder] = None,
         *,
         max_batch_size: int = 1,
         vllm_config=None,
@@ -71,6 +102,7 @@ class Qwen4ForCausalLM:
         self.model_args = [args] if args is not None else []
         self.mesh_device = mesh_device
         self.mtp = mtp
+        self.vision_encoder = vision_encoder
         self.max_batch_size = int(max_batch_size)
         self._active_l1_slot: int | None = None
         self._active_l1_dirty: bool = False
@@ -210,6 +242,30 @@ class Qwen4ForCausalLM:
             )
             logger.info(f"[Qwen4 vLLM] MTP-1 speculative drafter enabled (max_batch_size={int(max_batch_size)})")
 
+        vision_encoder = None
+        tower_mode = ""
+        mm_min_p = int(os.environ.get("QWEN4_VISION_MIN_PIXELS", "65536"))
+        if os.environ.get("QWEN4_VISION", "0") == "1":
+            tower_mode = os.environ.get("QWEN4_VISION_MODE", "cpu_bf16")
+            default_max_p = "4194304" if tower_mode.startswith("tt_") else "1048576"
+            mm_max_p = int(os.environ.get("QWEN4_VISION_MAX_PIXELS", default_max_p))
+            max_cache = int(os.environ.get("QWEN4_VISION_CACHE_ENTRIES", "32"))
+            vision_encoder = Qwen4VisionEncoder(
+                ckpt_dir,
+                tower_mode=tower_mode,
+                max_cache_entries=max_cache,
+                min_pixels=mm_min_p,
+                max_pixels=mm_max_p,
+                device=mesh_device,
+            )
+            logger.info(
+                f"[Qwen4 vLLM] Vision encoder enabled (mode={tower_mode}, "
+                f"load={vision_encoder.load_time_s:.2f}s, cache={max_cache}, "
+                f"pixels=[{mm_min_p}, {mm_max_p}])"
+            )
+        else:
+            mm_max_p = int(os.environ.get("QWEN4_VISION_MAX_PIXELS", "1048576"))
+
         from vllm_tt_plugin.prefix_resume import REGISTRY
 
         max_snaps = int(os.environ.get("QWEN4_PREFIX_MAX_SNAPSHOTS", "32"))
@@ -219,8 +275,14 @@ class Qwen4ForCausalLM:
             max_snapshots=max_snaps,
             fork_hints=True,
             lookahead_tokens=(1 if mtp is not None else 0),
+            tower_mode=tower_mode,
+            mm_min_pixels=mm_min_p if vision_encoder is not None else 0,
+            mm_max_pixels=mm_max_p if vision_encoder is not None else 0,
         )
-        return cls(model, args, mesh_device, mtp=mtp, max_batch_size=int(max_batch_size))
+        return cls(
+            model, args, mesh_device, mtp=mtp, vision_encoder=vision_encoder,
+            max_batch_size=int(max_batch_size),
+        )
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
         caches = self.model[0].allocate_kv_caches(kv_cache_shape)
@@ -378,6 +440,8 @@ class Qwen4ForCausalLM:
         start_pos = int(torch.as_tensor(start_pos_arg).reshape(-1)[0].item()) if start_pos_arg is not None else 0
         req_ids = kwargs.get("prefill_request_ids")
         req_id = req_ids[0] if req_ids else None
+        mm_keys_list = kwargs.get("mm_keys")
+        mm0 = tuple(mm_keys_list[0]) if (mm_keys_list and mm_keys_list[0]) else ()
 
         if page_table is not None:
             pt_row0 = page_table[0].clone()
@@ -397,7 +461,7 @@ class Qwen4ForCausalLM:
                 self.mtp.zero_kv_blocks(pt_ids[:n_used])
 
         if start_pos > 0 and REGISTRY.active:
-            snap = REGISTRY.take(full_ids_1d, start_pos, request_id=req_id)
+            snap = REGISTRY.take(full_ids_1d, start_pos, request_id=req_id, mm=mm0)
             model.restore_resume_state(snap, start_pos=start_pos)
         else:
             start_pos = 0
@@ -405,21 +469,42 @@ class Qwen4ForCausalLM:
             if self.mtp is not None:
                 self.mtp.reset()
 
+        vision_embeds_by_span = None
+        all_grid_thw = None
+        pv_list = kwargs.get("pixel_values")
+        grid_list = kwargs.get("image_grid_thw")
+        if self.vision_encoder is not None and pv_list and pv_list[0] is not None and grid_list and grid_list[0] is not None:
+            mm_meta0 = [(int(m[0]), int(m[1]), str(m[2])) for m in mm0] if mm0 else None
+            vision_embeds_by_span, all_grid_thw = self.vision_encoder.encode_request_images(
+                pv_list[0], grid_list[0], mm_items_meta=mm_meta0, skip_before=start_pos,
+            )
+            logger.info(
+                f"[QWEN4_VISION] prefill seq_len={seq_len} start={start_pos} "
+                f"encoded_spans={len(vision_embeds_by_span)} stats={self.vision_encoder.stats}"
+            )
+
         snapshot_cb = None
         if REGISTRY.active and page_table is not None and seq_len > 2048:
             pt_list = page_table[0].to(torch.int64).cpu().tolist()
             last_full = ((seq_len - 1) // 2048) * 2048
 
             def _snapshot_cb(s1: int) -> None:
-                need_last = (s1 == last_full) and (not REGISTRY.has(full_ids_1d, s1))
-                need_fork = REGISTRY.wanted(full_ids_1d, s1)
+                need_last = (s1 == last_full) and (not REGISTRY.has(full_ids_1d, s1, mm=mm0))
+                need_fork = REGISTRY.wanted(full_ids_1d, s1, mm=mm0)
                 if need_last or need_fork:
                     payload, nbytes = model.capture_resume_state()
-                    REGISTRY.put(full_ids_1d, s1, pt_list, payload, nbytes)
+                    REGISTRY.put(full_ids_1d, s1, pt_list, payload, nbytes, mm=mm0)
 
             snapshot_cb = _snapshot_cb
 
-        logits = model.prefill(input_ids, mtp=self.mtp, start_pos=start_pos, snapshot_cb=snapshot_cb)  # [vocab_size] FP32
+        if start_pos > 0 and all_grid_thw is not None and vision_embeds_by_span:
+            model.rope.build_request_rope(input_ids, image_grid_thw=all_grid_thw)
+        logits = model.prefill(
+            input_ids, mtp=self.mtp, start_pos=start_pos, snapshot_cb=snapshot_cb,
+            vision_embeds_by_span=vision_embeds_by_span,
+            image_grid_thw=(all_grid_thw if start_pos == 0 else None),
+            keep_staged_rope=(start_pos > 0 and all_grid_thw is not None and bool(vision_embeds_by_span)),
+        )  # [vocab_size] FP32
         out = logits.reshape(1, 1, -1)
         rope_deltas = torch.zeros(1, dtype=torch.long)
         return out, rope_deltas
@@ -441,6 +526,11 @@ class Qwen4ForCausalLM:
         slots = [int(s) for s in empty_slots] if empty_slots is not None else list(range(N))
         req_ids = kwargs.get("prefill_request_ids")
         final_rows = kwargs.get("prefill_final_rows")
+        next_tokens = kwargs.get("prefill_next_tokens")
+        full_toks_mm = kwargs.get("prefill_full_token_ids")
+        mm_keys_list = kwargs.get("mm_keys")
+        pv_list = kwargs.get("pixel_values")
+        grid_list = kwargs.get("image_grid_thw")
 
         pt_cpu = page_table if isinstance(page_table, torch.Tensor) else ttnn.to_torch(page_table)
         if self.mtp is not None and REGISTRY.enabled:
@@ -470,6 +560,8 @@ class Qwen4ForCausalLM:
                 n_used = (plen + _BLOCK_SIZE - 1) // _BLOCK_SIZE
                 self.mtp.zero_kv_blocks(pt_ids[:n_used])
 
+            mm_u = tuple(mm_keys_list[u]) if (mm_keys_list and u < len(mm_keys_list) and mm_keys_list[u]) else ()
+            is_chunk_cont = False
             if spos == 0:
                 model.reset()
                 if self.mtp is not None:
@@ -477,11 +569,16 @@ class Qwen4ForCausalLM:
                 self._slot_prefill_pos.pop(slot, None)
             elif self._slot_prefill_pos.get(slot) == spos:
                 # Chunked prefill continuation: only reload from DRAM if another slot overwrote L1
+                is_chunk_cont = True
                 if self._active_l1_slot != slot:
                     model.load_slot_to_active(slot)
                 model.seq_pos = spos
+                model.rope.rope_delta = model._slot_rope_deltas.get(slot, 0)
+                rc, rs = model._slot_req_rope.get(slot, (None, None))
+                model.rope._req_cos = rc
+                model.rope._req_sin = rs
             elif REGISTRY.active:
-                snap = REGISTRY.take(full_ids_1d, spos, request_id=req_id)
+                snap = REGISTRY.take(full_ids_1d, spos, request_id=req_id, mm=mm_u)
                 model.restore_resume_state(snap, start_pos=spos)
                 self._slot_prefill_pos.pop(slot, None)
             else:
@@ -491,31 +588,62 @@ class Qwen4ForCausalLM:
                     self.mtp.reset()
                 self._slot_prefill_pos.pop(slot, None)
 
+            vision_embeds_u = None
+            all_grid_u = None
+            full_ids_rope_u = None
+            if (
+                self.vision_encoder is not None
+                and pv_list and u < len(pv_list) and pv_list[u] is not None
+                and grid_list and u < len(grid_list) and grid_list[u] is not None
+            ):
+                mm_meta_u = [(int(m[0]), int(m[1]), str(m[2])) for m in mm_u] if mm_u else None
+                vision_embeds_u, all_grid_u = self.vision_encoder.encode_request_images(
+                    pv_list[u], grid_list[u], mm_items_meta=mm_meta_u, skip_before=spos,
+                )
+                if full_toks_mm and u < len(full_toks_mm) and full_toks_mm[u] is not None:
+                    full_ids_rope_u = torch.tensor([full_toks_mm[u]], dtype=torch.long)
+
             snapshot_cb = None
             if REGISTRY.active and plen > 2048:
                 pt_list = pt_cpu[u].to(torch.int64).cpu().tolist()
                 last_full = ((plen - 1) // 2048) * 2048
 
-                def _snapshot_cb(s1: int, _ids=full_ids_1d, _pt=pt_list, _lf=last_full) -> None:
-                    need_last = (s1 == _lf) and (not REGISTRY.has(_ids, s1))
-                    need_fork = REGISTRY.wanted(_ids, s1)
+                def _snapshot_cb(s1: int, _ids=full_ids_1d, _pt=pt_list, _lf=last_full, _mm=mm_u) -> None:
+                    need_last = (s1 == _lf) and (not REGISTRY.has(_ids, s1, mm=_mm))
+                    need_fork = REGISTRY.wanted(_ids, s1, mm=_mm)
                     if need_last or need_fork:
                         payload, nbytes = model.capture_resume_state()
-                        REGISTRY.put(_ids, s1, _pt, payload, nbytes)
+                        REGISTRY.put(_ids, s1, _pt, payload, nbytes, mm=_mm)
 
                 snapshot_cb = _snapshot_cb
 
             # Capture snapshot at chunk boundary only if final chunk's last_full or fork-hinted (matches r4)
-            if REGISTRY.active and spos > 0 and (spos % 2048 == 0) and plen > spos and self._slot_prefill_pos.get(slot) == spos:
+            if REGISTRY.active and spos > 0 and (spos % 2048 == 0) and plen > spos and is_chunk_cont:
                 last_full_u = ((plen - 1) // 2048) * 2048
-                need_last_u = is_final and (spos == last_full_u) and (not REGISTRY.has(full_ids_1d, spos))
-                need_fork_u = REGISTRY.wanted(full_ids_1d, spos)
+                need_last_u = is_final and (spos == last_full_u) and (not REGISTRY.has(full_ids_1d, spos, mm=mm_u))
+                need_fork_u = REGISTRY.wanted(full_ids_1d, spos, mm=mm_u)
                 if need_last_u or need_fork_u:
                     pt_list = pt_cpu[u].to(torch.int64).cpu().tolist()
                     payload, nbytes = model.capture_resume_state()
-                    REGISTRY.put(full_ids_1d, spos, pt_list, payload, nbytes)
+                    REGISTRY.put(full_ids_1d, spos, pt_list, payload, nbytes, mm=mm_u)
 
-            lg_u = model.prefill(input_ids, mtp=self.mtp, start_pos=spos, snapshot_cb=snapshot_cb, is_final=is_final)
+            if spos > 0 and not is_chunk_cont and all_grid_u is not None and vision_embeds_u:
+                rope_ids_u = full_ids_rope_u if full_ids_rope_u is not None else input_ids
+                model.rope.build_request_rope(rope_ids_u, image_grid_thw=all_grid_u)
+            next_tok_u = next_tokens[u] if (next_tokens is not None and u < len(next_tokens)) else None
+            lg_u = model.prefill(
+                input_ids, mtp=self.mtp, start_pos=spos, snapshot_cb=snapshot_cb,
+                is_final=is_final, next_tok_for_mtp=next_tok_u,
+                vision_embeds_by_span=vision_embeds_u,
+                image_grid_thw=(all_grid_u if spos == 0 else None),
+                full_ids_for_rope=full_ids_rope_u,
+                keep_staged_rope=(is_chunk_cont or (spos > 0 and all_grid_u is not None and bool(vision_embeds_u))),
+            )
+            model._slot_rope_deltas[slot] = int(getattr(model.rope, "rope_delta", 0))
+            if is_final:
+                model._slot_req_rope.pop(slot, None)
+            else:
+                model._slot_req_rope[slot] = (model.rope._req_cos, model.rope._req_sin)
             # Keep live state in active L1 lazily; flush to DRAM only when switching slots or entering B>=2
             self._active_l1_slot = slot
             self._active_l1_dirty = True
@@ -554,6 +682,18 @@ class Qwen4ForCausalLM:
             dst: old_pd[int(src)]
             for dst, src in enumerate(remap_list)
             if int(src) in old_pd
+        }
+        old_rd = dict(model._slot_rope_deltas)
+        model._slot_rope_deltas = {
+            dst: old_rd[int(src)]
+            for dst, src in enumerate(remap_list)
+            if int(src) in old_rd
+        }
+        old_rr = dict(model._slot_req_rope)
+        model._slot_req_rope = {
+            dst: old_rr[int(src)]
+            for dst, src in enumerate(remap_list)
+            if int(src) in old_rr
         }
         self._active_l1_slot = None
 

@@ -189,6 +189,10 @@ class Qwen4Transformer:
 
         # Concurrent batched decode state (Option B)
         self._batched_capacity = 0
+        self._slot_rope_deltas: dict[int, int] = {}
+        self._slot_req_rope: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+        self._dec_rope_pos1 = None
+        self._v2_rope_pos2 = None
         self._batched_gdn_states = []  # list of (layer, bat_rec [cap,32,128,128], bat_conv [cap,3,8192])
         self._batched_traces = {}      # bucket -> trace_id
         self._batched_bufs = {}        # bucket -> dict of persistent device IO buffers
@@ -461,11 +465,15 @@ class Qwen4Transformer:
             "gdn_conv": conv_cpu,
             "ple_snap": ple_snap,
             "ple_ctx": ple_ctx,
+            "rope_delta": int(getattr(self.rope, "rope_delta", 0)),
         }, nbytes
 
     def restore_resume_state(self, payload: dict, start_pos: int, skip_gdn_layer: int | None = None) -> None:
         """Restore non-KV model state in-place (preserving device addresses for Metal traces)."""
         self.seq_pos = int(start_pos)
+        self.rope._req_cos = None
+        self.rope._req_sin = None
+        self.rope.rope_delta = int(payload.get("rope_delta", 0))
         if self.ple_table is not None and payload.get("ple_ctx") is not None:
             self.ple_table.set_context(payload["ple_ctx"], slot=0)
         for layer in self.layers:
@@ -516,6 +524,11 @@ class Qwen4Transformer:
         start_pos: int = 0,
         snapshot_cb=None,
         is_final: bool = True,
+        next_tok_for_mtp: int | None = None,
+        vision_embeds_by_span: dict[tuple[int, int], torch.Tensor] | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        full_ids_for_rope: torch.Tensor | None = None,
+        keep_staged_rope: bool = False,
     ) -> torch.Tensor:
         """Prefill prompt token IDs [1, T] or [T] -> returns last-token logits [vocab_size] FP32.
 
@@ -554,16 +567,35 @@ class Qwen4Transformer:
             self.release_traces()
         _seen_buckets.add(_bucket_key)
 
+        # Stage per-request 3D M-RoPE table on sequence start (text-only clears table & rope_delta=0).
+        if start_pos == 0 and not keep_staged_rope:
+            if image_grid_thw is not None:
+                rope_ids = full_ids_for_rope if full_ids_for_rope is not None else input_ids
+                self.rope.build_request_rope(rope_ids, image_grid_thw=image_grid_thw)
+            else:
+                self.rope.build_request_rope(input_ids, image_grid_thw=None)
+
+        def _vision_embed_at(abs_pos: int) -> torch.Tensor | None:
+            if not vision_embeds_by_span:
+                return None
+            for (off, ilen), v_emb in vision_embeds_by_span.items():
+                if off <= abs_pos < off + ilen:
+                    return v_emb[abs_pos - off]
+            return None
+
         if (start_pos == 0 and T <= chunk_size) or not self.use_paged_attention:
             if ple_embeddings_cpu is None and self.ple_table is not None:
                 ple_embeddings_cpu = self.ple_table.lookup(input_ids[:, start_pos:T], slot=0, update_cache=True)
+            next_emb = _vision_embed_at(T) if (not is_final) else None
             lg = self._prefill_single_chunk(
                 input_ids[:, start_pos:T],
                 ple_embeddings_cpu=ple_embeddings_cpu,
                 diag_norms=diag_norms,
                 mtp=mtp,
                 is_last=is_final,
-                next_tok_for_mtp=None,
+                next_tok_for_mtp=next_tok_for_mtp,
+                vision_embeds_by_span=vision_embeds_by_span,
+                next_embed_for_mtp=next_emb,
             )
             return lg if lg is not None else torch.zeros(self.args.vocab_size, dtype=torch.float32)
 
@@ -580,7 +612,8 @@ class Qwen4Transformer:
                 sub_ple = self.ple_table.lookup(sub_ids, slot=0, update_cache=True)
             else:
                 sub_ple = None
-            next_tok = int(input_ids[0, s1].item()) if (s1 < T) else None
+            next_tok = int(input_ids[0, s1].item()) if (s1 < T) else next_tok_for_mtp
+            next_emb = _vision_embed_at(s1) if (not is_last) else None
             logits = self._prefill_single_chunk(
                 sub_ids,
                 ple_embeddings_cpu=sub_ple,
@@ -588,6 +621,8 @@ class Qwen4Transformer:
                 mtp=mtp,
                 is_last=is_last,
                 next_tok_for_mtp=next_tok,
+                vision_embeds_by_span=vision_embeds_by_span,
+                next_embed_for_mtp=next_emb,
             )
             if not is_last and snapshot_cb is not None and (s1 % chunk_size == 0):
                 snapshot_cb(s1)
@@ -601,11 +636,22 @@ class Qwen4Transformer:
         mtp=None,
         is_last: bool = True,
         next_tok_for_mtp: int | None = None,
+        vision_embeds_by_span: dict[tuple[int, int], torch.Tensor] | None = None,
+        next_embed_for_mtp: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         T = int(input_ids.shape[1])
 
         # Embed on CPU and broadcast to 4-stream [1, 4, pad_T, 2048]
         emb = self.embed_weight_cpu[input_ids[0].long()]  # [T, 2048]
+        if vision_embeds_by_span:
+            emb = emb.clone()
+            c_start = self.seq_pos
+            c_end = c_start + T
+            for (off, ilen), v_emb in vision_embeds_by_span.items():
+                ov_s = max(off, c_start)
+                ov_e = min(off + ilen, c_end)
+                if ov_s < ov_e:
+                    emb[ov_s - c_start : ov_e - c_start] = v_emb[ov_s - off : ov_e - off].to(dtype=emb.dtype)
         if self.use_paged_attention:
             # Fixed prefill buckets (multiples of kv_block_size=64; warmed up before Trace-AB
             # capture -> zero post-trace DRAM cache allocations and zero serving-time JIT).
@@ -632,11 +678,21 @@ class Qwen4Transformer:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-        # RoPE cos/sin for positions [seq_pos .. seq_pos + pad_T) (safely zero-pad past max_seq_len)
-        max_rope = int(self.rope.cos_cpu.shape[0])
-        end_pos = min(self.seq_pos + pad_T, max_rope)
-        cos_slice = self.rope.cos_cpu[self.seq_pos : end_pos]
-        sin_slice = self.rope.sin_cpu[self.seq_pos : end_pos]
+        # RoPE cos/sin for positions [seq_pos .. seq_pos + pad_T) (M-RoPE when staged or rope_delta != 0)
+        if getattr(self.rope, "_req_cos", None) is not None:
+            cos_slice, sin_slice = self.rope.prefill_cos_sin_torch(self.seq_pos, pad_T)
+        elif int(getattr(self.rope, "rope_delta", 0)) != 0:
+            rdelta = int(self.rope.rope_delta)
+            max_rope = int(self.rope.cos_cpu.shape[0])
+            r0 = max(0, self.seq_pos + rdelta)
+            r1 = min(r0 + pad_T, max_rope)
+            cos_slice = self.rope.cos_cpu[r0:r1]
+            sin_slice = self.rope.sin_cpu[r0:r1]
+        else:
+            max_rope = int(self.rope.cos_cpu.shape[0])
+            end_pos = min(self.seq_pos + pad_T, max_rope)
+            cos_slice = self.rope.cos_cpu[self.seq_pos : end_pos]
+            sin_slice = self.rope.sin_cpu[self.seq_pos : end_pos]
         if cos_slice.shape[0] < pad_T:
             pad_r = pad_T - cos_slice.shape[0]
             cos_slice = torch.cat([cos_slice, torch.ones((pad_r, cos_slice.shape[1]), dtype=cos_slice.dtype)], dim=0)
@@ -721,8 +777,15 @@ class Qwen4Transformer:
         self._last_prefill_draft = None
         if mtp is not None:
             next_tok = int(logits.argmax()) if is_last else (int(next_tok_for_mtp) if next_tok_for_mtp is not None else 0)
-            mtp_ids = torch.cat([input_ids[0, 1:].to(torch.long), torch.tensor([next_tok], dtype=torch.long)], dim=0)
-            mtp_emb = self.embed_weight_cpu[mtp_ids]  # [T, 2048]
+            if vision_embeds_by_span or next_embed_for_mtp is not None:
+                if (not is_last) and next_embed_for_mtp is not None:
+                    last_emb = next_embed_for_mtp.to(dtype=emb.dtype).reshape(1, self.args.dim)
+                else:
+                    last_emb = self.embed_weight_cpu[next_tok : next_tok + 1]
+                mtp_emb = torch.cat([emb[1:T], last_emb], dim=0)
+            else:
+                mtp_ids = torch.cat([input_ids[0, 1:].to(torch.long), torch.tensor([next_tok], dtype=torch.long)], dim=0)
+                mtp_emb = self.embed_weight_cpu[mtp_ids]  # [T, 2048]
             if pad_T > T:
                 mtp_emb = torch.cat([mtp_emb, torch.zeros((pad_T - T, self.args.dim), dtype=mtp_emb.dtype)], dim=0)
             mtp_emb_tt = ttnn.from_torch(
@@ -795,6 +858,10 @@ class Qwen4Transformer:
             torch.zeros(1, 1, dtype=torch.int32),
             dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
         )
+        self._dec_rope_pos1 = ttnn.from_torch(
+            torch.zeros(1, 1, dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
         self._dec_ple_emb1 = ttnn.from_torch(
             torch.zeros(1, 1, 1, self.args.dim, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
@@ -821,6 +888,11 @@ class Qwen4Transformer:
             dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
         )
         ttnn.copy_host_to_device_tensor(pos_h, self._dec_pos1)
+        rpos_h = ttnn.from_torch(
+            torch.tensor([[max(0, int(self.seq_pos) + int(getattr(self.rope, "rope_delta", 0)))]], dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        ttnn.copy_host_to_device_tensor(rpos_h, self._dec_rope_pos1)
         if ple_embeddings_cpu is not None:
             pe_h = ttnn.from_torch(
                 ple_embeddings_cpu.reshape(1, 1, 1, self.args.dim).to(torch.bfloat16).contiguous(),
@@ -840,7 +912,7 @@ class Qwen4Transformer:
         hx = ttnn.concat([emb_4d] * self.args.hc_count, dim=1, memory_config=L1)
         ttnn.deallocate(emb_4d)
 
-        pos_u32 = ttnn.typecast(self._dec_pos1, ttnn.uint32)
+        pos_u32 = ttnn.typecast(self._dec_rope_pos1, ttnn.uint32)
         cos1 = ttnn.embedding(pos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
         sin1 = ttnn.embedding(pos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
         ttnn.deallocate(pos_u32)
@@ -982,8 +1054,9 @@ class Qwen4Transformer:
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
 
-        cos_t = self.rope.cos_cpu[self.seq_pos : self.seq_pos + 1].unsqueeze(0).to(torch.bfloat16).contiguous()
-        sin_t = self.rope.sin_cpu[self.seq_pos : self.seq_pos + 1].unsqueeze(0).to(torch.bfloat16).contiguous()
+        rpos_e = max(0, int(self.seq_pos) + int(getattr(self.rope, "rope_delta", 0)))
+        cos_t = self.rope.cos_cpu[rpos_e : rpos_e + 1].unsqueeze(0).to(torch.bfloat16).contiguous()
+        sin_t = self.rope.sin_cpu[rpos_e : rpos_e + 1].unsqueeze(0).to(torch.bfloat16).contiguous()
         cos_tt = ttnn.from_torch(cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
         sin_tt = ttnn.from_torch(sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
         pos_tt = (
@@ -1041,6 +1114,10 @@ class Qwen4Transformer:
             torch.zeros((1, 2), dtype=torch.int32),
             dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
         )
+        self._v2_rope_pos2 = ttnn.from_torch(
+            torch.zeros((1, 2), dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
         self._v2_out4 = ttnn.from_torch(
             torch.zeros((1, 4), dtype=torch.int32),
             dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
@@ -1067,6 +1144,8 @@ class Qwen4Transformer:
 
     def _stage_v2_inputs(self, cur_tok: int, draft_tok: int, ple_emb2: torch.Tensor | None):
         pos = self.seq_pos
+        rdelta = int(getattr(self.rope, "rope_delta", 0))
+        rpos = max(0, pos + rdelta)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(torch.tensor([[cur_tok, draft_tok]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
             self._v2_tokens,
@@ -1074,6 +1153,10 @@ class Qwen4Transformer:
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(torch.tensor([[pos, pos + 1]], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
             self._v2_pos2,
+        )
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(torch.tensor([[rpos, rpos + 1]], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            self._v2_rope_pos2,
         )
         if self.layers[1].ple is not None and ple_emb2 is not None:
             pe = ple_emb2.reshape(1, 1, 2, self.args.ple_embed_dim).to(torch.bfloat16).contiguous()
@@ -1129,7 +1212,7 @@ class Qwen4Transformer:
             emb2 = ttnn.reshape(emb2_3d, [1, 1, 2, self.args.dim])
             hx = ttnn.concat([emb2] * self.args.hc_count, dim=1, memory_config=L1)
             ttnn.deallocate(emb2)
-            pos2_u32 = ttnn.typecast(self._v2_pos2, ttnn.uint32)
+            pos2_u32 = ttnn.typecast(self._v2_rope_pos2, ttnn.uint32)
             cos2 = ttnn.embedding(pos2_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             sin2 = ttnn.embedding(pos2_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             ttnn.deallocate(pos2_u32)
@@ -1174,14 +1257,18 @@ class Qwen4Transformer:
             sel_hyper, next_tok_u32, mtp_pos_u32, mtp_pos_1d = v2_select_row(
                 hx, accepted, targets_i32, self._v2_pos2
             )
-            ttnn.deallocate(hx)
+            _unused_hx, mtp_rpos_u32, _unused_p1, _unused_p2 = v2_select_row(
+                hx, accepted, self._v2_rope_pos2, self._v2_pos2
+            )
+            ttnn.deallocate(_unused_hx); ttnn.deallocate(_unused_p1); ttnn.deallocate(_unused_p2)
+            ttnn.deallocate(mtp_pos_u32); ttnn.deallocate(hx)
 
             mtp_emb_3d = ttnn.embedding(next_tok_u32, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
             mtp_emb = ttnn.reshape(mtp_emb_3d, [1, 1, 1, self.args.dim])
             ttnn.deallocate(next_tok_u32)
-            mtp_cos = ttnn.embedding(mtp_pos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
-            mtp_sin = ttnn.embedding(mtp_pos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
-            ttnn.deallocate(mtp_pos_u32)
+            mtp_cos = ttnn.embedding(mtp_rpos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            mtp_sin = ttnn.embedding(mtp_rpos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            ttnn.deallocate(mtp_rpos_u32)
 
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
@@ -1313,7 +1400,7 @@ class Qwen4Transformer:
             emb2 = ttnn.reshape(emb2_3d, [1, 1, 2, self.args.dim])
             hx = ttnn.concat([emb2] * self.args.hc_count, dim=1, memory_config=L1)
             ttnn.deallocate(emb2)
-            pos2_u32 = ttnn.typecast(self._v2_pos2, ttnn.uint32)
+            pos2_u32 = ttnn.typecast(self._v2_rope_pos2, ttnn.uint32)
             cos2 = ttnn.embedding(pos2_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             sin2 = ttnn.embedding(pos2_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             ttnn.deallocate(pos2_u32)
@@ -1451,8 +1538,9 @@ class Qwen4Transformer:
             ttnn.from_torch(torch.tensor([[next_tok]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
             self._v2s_next_tok_u32,
         )
+        mtp_rpos = max(0, mtp_pos + int(getattr(self.rope, "rope_delta", 0)))
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(torch.tensor([[mtp_pos]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            ttnn.from_torch(torch.tensor([[mtp_rpos]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
             self._v2s_mtp_pos_u32,
         )
         ttnn.copy_host_to_device_tensor(
@@ -1773,6 +1861,10 @@ class Qwen4Transformer:
 
     def load_slot_to_active(self, slot: int) -> None:
         """Copy batched DRAM slot `slot` into active single-user L1 GDN + PLE state (in-place)."""
+        self.rope.rope_delta = self._slot_rope_deltas.get(slot, 0)
+        rc, rs = self._slot_req_rope.get(slot, (None, None))
+        self.rope._req_cos = rc
+        self.rope._req_sin = rs
         from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
         conv_rows_cpu = []
         for (layer, bat_rec, bat_conv), (_l2, l1_rec, l1_conv) in zip(self._batched_gdn_states, self._native_gdn_states):
@@ -2013,7 +2105,10 @@ class Qwen4Transformer:
             # Stage token IDs, positions, page table, PLE embeddings & PLE ring rows
             tok_t = torch.tensor([[int(t) if a else 0 for t, a in zip(token_ids, active_mask)]], dtype=torch.int32)
             pos_i32_t = torch.tensor([int(p) for p in positions], dtype=torch.int32)
-            pos_u32_t = torch.tensor([[int(p) if p >= 0 else 0 for p in positions]], dtype=torch.int32)
+            pos_u32_t = torch.tensor(
+                [[max(0, int(p) + self._slot_rope_deltas.get(s, 0)) if p >= 0 else 0 for s, p in enumerate(positions)]],
+                dtype=torch.int32,
+            )
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(tok_t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["tok"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos_i32_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos_i32"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos_u32_t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos_u32"])
@@ -2300,9 +2395,12 @@ class Qwen4Transformer:
             pt4_t = torch.stack([pt0, pt0, pt1, pt1], dim=0).contiguous()
             pt2_t = torch.stack([pt0, pt1], dim=0).contiguous()
 
+            rd0 = self._slot_rope_deltas.get(0, 0)
+            rd1 = self._slot_rope_deltas.get(1, 0)
+            rp0, rp1 = max(0, p0 + rd0), max(0, p1 + rd1)
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[c0, d0, c1, d1]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["tok4"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([p0, p0 + 1, p1, p1 + 1], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4"])
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[p0, p0 + 1, p1, p1 + 1]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4_u32"])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[rp0, rp0 + 1, rp1, rp1 + 1]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4_u32"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt4_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pt4"])
 
             if self.ple_table is not None:
@@ -2468,7 +2566,8 @@ class Qwen4Transformer:
             sel_hx2 = torch.stack([hx4_cpu[0, :, 0 + accepted_list[0], :], hx4_cpu[0, :, 2 + accepted_list[1], :]], dim=1).unsqueeze(0).contiguous()
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([next_toks], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_tok2"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor(mtp_pos_list, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2"])
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([mtp_pos_list], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2_u32"])
+            mtp_rpos_list = [max(0, mtp_pos_list[0] + rd0), max(0, mtp_pos_list[1] + rd1)]
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([mtp_rpos_list], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2_u32"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt2_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pt2"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(sel_hx2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["d_hx2"])
 
