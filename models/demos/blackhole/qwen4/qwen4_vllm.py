@@ -405,6 +405,15 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 if (ckpt_dir.parent / cand).is_dir():
                     native_experts = str(ckpt_dir.parent / cand)
                     break
+        if (native_experts is None or not Path(native_experts).is_dir()) and os.environ.get(
+            "QWEN4_ALLOW_EXPERT_FALLBACK", "0"
+        ) != "1":
+            raise FileNotFoundError(
+                f"Pre-quantized GPTQ BFP4 routed experts directory not found "
+                f"(checked QWEN4_NATIVE_EXPERTS={os.environ.get('QWEN4_NATIVE_EXPERTS')!r} and "
+                f"{ckpt_dir.parent}/experts_bfp4_gptq_131k). "
+                "Set QWEN4_ALLOW_EXPERT_FALLBACK=1 only for development/reference runs."
+            )
         tensor_cache = os.environ.get("QWEN4_TENSOR_CACHE")
         if tensor_cache is None and (ckpt_dir.parent / "tensor_cache").is_dir():
             tensor_cache = str(ckpt_dir.parent / "tensor_cache")

@@ -848,6 +848,11 @@ class Qwen4Transformer:
             rem = min(n_valid_blocks, max(0, self._page_table_width - blk_off))
             if rem > 0:
                 shifted[:, :rem] = self._page_table_cpu[:, blk_off : blk_off + rem]
+            if os.environ.get("QWEN4_ASSERT_BLOCK_OWNERSHIP", "0") == "1":
+                assert int(shifted[:, n_valid_blocks:].abs().sum().item()) == 0, (
+                    f"QWEN4_ASSERT_BLOCK_OWNERSHIP failed: non-zero padding blocks in chunk_pt "
+                    f"(T={T}, pad_T={pad_T}, n_valid_blocks={n_valid_blocks})"
+                )
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(shifted.contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
                 self._chunk_page_table,

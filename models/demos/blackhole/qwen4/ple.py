@@ -81,6 +81,13 @@ class HostNGramTable:
             self._context: dict[int, torch.Tensor] = {}
             return
 
+        if os.environ.get("QWEN4_ALLOW_BF16_PLE_FALLBACK", "0") != "1":
+            raise FileNotFoundError(
+                f"INT8 PLE table not found at {int8_dir / 'ple_int8_meta.json'}. "
+                "The shipped Qwen4-35B-A3B release requires ple_int8/ alongside hf/ in the weights snapshot "
+                "to match published numerics. Set QWEN4_ALLOW_BF16_PLE_FALLBACK=1 only for development/reference runs."
+            )
+
         row_cursor = 0
         for s in range(num_shards):
             key = f"{prefix}.ngram_embedding.shard_{s}.weight"
