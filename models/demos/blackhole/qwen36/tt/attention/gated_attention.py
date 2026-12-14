@@ -91,6 +91,7 @@ class Qwen36GatedAttention:
         chunk_page_table=None,
         chunk_start_idx=None,
         chunk_start_idx_tensor=None,
+        qsa_sparse_hook=None,
     ):
         T = x.shape[1]
         mc = ttnn.DRAM_MEMORY_CONFIG if self.optimized_27b else (ttnn.L1_MEMORY_CONFIG if T == 1 else None)
@@ -114,6 +115,7 @@ class Qwen36GatedAttention:
                 paged_kv_cache_value=self.paged_kv_cache_value,
                 program_configs=self.decode_program_configs,
                 qkv_fused_weight=self.weights.qkv_fused,
+                qsa_sparse_hook=qsa_sparse_hook,
             )
         elif self.use_paged_attention and T > 1 and chunk_page_table is not None:
             # Branch A — paged prefill
@@ -174,6 +176,7 @@ class Qwen36GatedAttention:
         shadow_fill_page_table,
         shadow_source_page,
         shadow_same_page,
+        qsa_sparse_hook=None,
     ):
         """Run causal M=2 attention with the second KV position isolated in a shadow page."""
         from models.experimental.gated_attention_gated_deltanet.tt.ttnn_gated_attention import (
@@ -215,6 +218,7 @@ class Qwen36GatedAttention:
             shadow_fill_page_table=shadow_fill_page_table,
             shadow_source_page=shadow_source_page,
             shadow_same_page=shadow_same_page,
+            qsa_sparse_hook=qsa_sparse_hook,
         )
         return output, (key1, value1)
 

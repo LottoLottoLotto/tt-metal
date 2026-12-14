@@ -314,6 +314,7 @@ def gated_attention_forward_ttnn(
     shadow_same_page=True,
     verify_many=False,
     tree_fork_position=0,
+    qsa_sparse_hook=None,
 ):
     """
     TTNN forward pass for Gated Attention with KV cache support.
@@ -659,16 +660,20 @@ def gated_attention_forward_ttnn(
             # A reshape would interleave heads across the two tokens.
             q_decode = ttnn.permute(query_states, (0, 2, 1, 3))
             q_decode = ttnn.to_memory_config(q_decode, ttnn.DRAM_MEMORY_CONFIG)
+        if qsa_sparse_hook is not None:
+            sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = qsa_sparse_hook(paged_kv_cache_key, paged_kv_cache_value)
+        else:
+            sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = paged_kv_cache_key, paged_kv_cache_value, cur_pos_tensor, page_table
         attn_output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
             q_decode,
-            paged_kv_cache_key,
-            paged_kv_cache_value,
-            cur_pos_tensor=cur_pos_tensor,
-            page_table_tensor=page_table,
+            sdpa_k,
+            sdpa_v,
+            cur_pos_tensor=sdpa_pos,
+            page_table_tensor=sdpa_pt,
             is_causal=True,
             scale=scaling,
             program_config=_get_paged_sdpa_decode_program_config(
-                device, paged_kv_cache_key.shape[0] * paged_kv_cache_key.shape[2]
+                device, sdpa_k.shape[0] * sdpa_k.shape[2]
             ),
         )
         # [S=1, B=2, H, D]: token t's heads are row t's H tiles, contiguous in H*D order,
@@ -773,16 +778,20 @@ def gated_attention_forward_ttnn(
             q_decode = ttnn.reshape(query_states, [1, B, num_attention_heads, head_dim])
             # paged_scaled_dot_product_attention_decode requires Q in DRAM when not sharded.
             q_decode = ttnn.to_memory_config(q_decode, ttnn.DRAM_MEMORY_CONFIG)
+        if qsa_sparse_hook is not None:
+            sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = qsa_sparse_hook(paged_kv_cache_key, paged_kv_cache_value)
+        else:
+            sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = paged_kv_cache_key, paged_kv_cache_value, cur_pos_tensor, page_table
         attn_output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
             q_decode,
-            paged_kv_cache_key,
-            paged_kv_cache_value,
-            cur_pos_tensor=cur_pos_tensor,
-            page_table_tensor=page_table,
+            sdpa_k,
+            sdpa_v,
+            cur_pos_tensor=sdpa_pos,
+            page_table_tensor=sdpa_pt,
             is_causal=True,
             scale=scaling,
             program_config=_get_paged_sdpa_decode_program_config(
-                device, paged_kv_cache_key.shape[0] * paged_kv_cache_key.shape[2]
+                device, sdpa_k.shape[0] * sdpa_k.shape[2]
             ),
         )
         if not _attention_layout_fused:

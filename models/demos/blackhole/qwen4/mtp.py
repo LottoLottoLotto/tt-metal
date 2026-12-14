@@ -209,6 +209,8 @@ class Qwen4MTPDrafter:
         self.k_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.layer.attention.set_paged_kv_cache(self.k_cache, self.v_cache)
+        if getattr(self.layer, "qsa_indexer", None) is not None:
+            self.layer.qsa_indexer.allocate_cache(num_blocks)
         self._num_kv_blocks = num_blocks
         # Pre-allocated static zero block + page table for zero-allocation in-place MTP KV block zeroing (Option 1).
         self._zero_kv_block = ttnn.zeros(
@@ -263,6 +265,8 @@ class Qwen4MTPDrafter:
         chunk_start_idx=None,
         chunk_start_idx_tensor=None,
         return_hyper: bool = False,
+        qsa_prefill_ctx=None,
+        qsa_decode_ctx=None,
     ):
         """next_token_emb: [1, 1, rows, 2048], prev_hidden: [1, 4, rows, 2048] (or [1, 1, rows, 2048])."""
         mc = ttnn.L1_MEMORY_CONFIG if mode == "decode" else ttnn.DRAM_MEMORY_CONFIG
@@ -309,6 +313,8 @@ class Qwen4MTPDrafter:
             chunk_page_table=chunk_page_table,
             chunk_start_idx=chunk_start_idx,
             chunk_start_idx_tensor=chunk_start_idx_tensor,
+            qsa_prefill_ctx=qsa_prefill_ctx,
+            qsa_decode_ctx=qsa_decode_ctx,
         )
         draft_h, _ = self.final_mixer.mix(hyper_out)
         if return_hyper:
@@ -325,6 +331,7 @@ class Qwen4MTPDrafter:
         position_tensor: ttnn.Tensor,
         page_table: ttnn.Tensor,
         batch: int = 2,
+        qsa_decode_ctx=None,
     ) -> ttnn.Tensor:
         """Batched MTP draft pass for B=2 independent sequences (shares 1 weight read, bit-identical to B=1)."""
         mc = ttnn.L1_MEMORY_CONFIG
@@ -353,8 +360,18 @@ class Qwen4MTPDrafter:
         # Match solo forward_hidden (which uses layer.forward mode='decode': unfused attn_hc.combine + mlp_hc.mix)
         from models.demos.blackhole.qwen36.tt.attention.batched import batched_decode_forward as attn_batched_forward
         attn_in_4d, attn_inj = self.layer.attn_hc.mix(hyper_x)
+        qsa_hook = None
+        if getattr(self.layer, "qsa_indexer", None) is not None and qsa_decode_ctx is not None:
+            cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
+            self.layer.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+            if use_sparse:
+                def _qsa_hook(kc, vc, _idx=self.layer.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
+                    _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)
+                    return _sh.scratch_k, _sh.scratch_v, ttnn.reshape(_sh.scratch_pos[_m], [_m]), _sh.scratch_page_tables[_m]
+                qsa_hook = _qsa_hook
         attn_out_4d = attn_batched_forward(
             self.layer.attention, attn_in_4d, cos, sin, position_tensor, page_table,
+            qsa_sparse_hook=qsa_hook,
         )
         ttnn.deallocate(attn_in_4d)
         hyper_mid = self.layer.attn_hc.combine(hyper_x, attn_out_4d, attn_inj)

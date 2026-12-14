@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen36.tt.gdn.batched_decode import (
 from models.demos.blackhole.qwen36.tt.moe import Qwen36MoE
 from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection
 from models.demos.blackhole.qwen4.ple import Qwen4PLELayer
+from models.demos.blackhole.qwen4.qsa_indexer import Qwen4QSAIndexer
 from models.demos.blackhole.qwen4.weight_mapping import SubStateView
 
 
@@ -107,7 +108,13 @@ class Qwen4DecoderLayer:
                 attn_state,
                 layer_cache,
             )
+            self.qsa_indexer = (
+                Qwen4QSAIndexer(device, attn_state, max_slots=5)
+                if os.environ.get("QWEN4_QSA_DECODE") == "1"
+                else None
+            )
         else:
+            self.qsa_indexer = None
             gdn_state = _sub(state_dict, f"{prefix}.linear_attn")
             gdn_cache = layer_cache
             _gdn_sel = os.environ.get("QWEN4_GDN_GPTQ_LAYERS", "").strip()
@@ -163,6 +170,8 @@ class Qwen4DecoderLayer:
         chunk_start_idx=None,
         chunk_start_idx_tensor=None,
         skip_ple: bool = False,
+        qsa_prefill_ctx=None,
+        qsa_decode_ctx=None,
     ) -> ttnn.Tensor:
         """hyper_x: [1, 4, rows, 2048] BF16 TILE -> returns [1, 4, rows, 2048] BF16 TILE."""
         rows = int(hyper_x.shape[-2])
@@ -186,6 +195,17 @@ class Qwen4DecoderLayer:
 
         # 3. Attention (GDN or Full Attention)
         if self.is_full_attention:
+            qsa_hook = None
+            if self.qsa_indexer is not None and qsa_prefill_ctx is not None:
+                self.qsa_indexer.prefill_write(attn_in_4d, *qsa_prefill_ctx)
+            elif self.qsa_indexer is not None and qsa_decode_ctx is not None:
+                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                if use_sparse:
+                    def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g):
+                        _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg)
+                        return _sh.scratch_k, _sh.scratch_v, _sh.scratch_pos[_m], _sh.scratch_page_tables[_m]
+                    qsa_hook = _qsa_hook
             attn_out_3d = self.attention.forward(
                 attn_in_3d,
                 cos,
@@ -195,6 +215,7 @@ class Qwen4DecoderLayer:
                 chunk_page_table=chunk_page_table,
                 chunk_start_idx=chunk_start_idx,
                 chunk_start_idx_tensor=chunk_start_idx_tensor,
+                qsa_sparse_hook=qsa_hook,
             )
         else:
             deltanet_mode = "chunk" if mode == "prefill" else "recurrent"
@@ -236,6 +257,7 @@ class Qwen4DecoderLayer:
         page_table,
         hn_in: ttnn.Tensor | None = None,
         next_attn_hc=None,
+        qsa_decode_ctx=None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Fused M=1 decode pass using combine_and_rmsnorm + mix_from_hn (matches verify_two fusion)."""
         if hn_in is not None:
@@ -244,8 +266,18 @@ class Qwen4DecoderLayer:
             attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
         attn_in_3d = ttnn.reshape(attn_in_4d, [1, 1, self.args.dim])
         if self.is_full_attention:
+            qsa_hook = None
+            if self.qsa_indexer is not None and qsa_decode_ctx is not None:
+                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                if use_sparse:
+                    def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g):
+                        _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg)
+                        return _sh.scratch_k, _sh.scratch_v, _sh.scratch_pos[_m], _sh.scratch_page_tables[_m]
+                    qsa_hook = _qsa_hook
             attn_out_3d = self.attention.forward(
                 attn_in_3d, cos, sin, position_tensor=position_tensor, page_table=page_table,
+                qsa_sparse_hook=qsa_hook,
             )
         else:
             attn_out_3d = self.attention.forward(attn_in_3d, mode="recurrent", valid_len=1)
@@ -281,6 +313,7 @@ class Qwen4DecoderLayer:
         batch: int,
         hn_in: ttnn.Tensor | None = None,
         next_attn_hc=None,
+        qsa_decode_ctx=None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Fused batched decode pass for B in {1, 2, 4, 8} independent requests (bit-identical to decode_one_fused)."""
         if hn_in is not None:
@@ -288,8 +321,18 @@ class Qwen4DecoderLayer:
         else:
             attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
         if self.is_full_attention:
+            qsa_hook = None
+            if self.qsa_indexer is not None and qsa_decode_ctx is not None:
+                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                if use_sparse:
+                    def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
+                        _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)
+                        return _sh.scratch_k, _sh.scratch_v, ttnn.reshape(_sh.scratch_pos[_m], [_m]), _sh.scratch_page_tables[_m]
+                    qsa_hook = _qsa_hook
             attn_out_4d = attn_batched_forward(
                 self.attention, attn_in_4d, cos, sin, position_tensor, page_table,
+                qsa_sparse_hook=qsa_hook,
             )
         else:
             attn_out_4d = gdn_forward_batched(self.attention, attn_in_4d, position_tensor)
@@ -325,6 +368,7 @@ class Qwen4DecoderLayer:
         shadow_conv=None,
         hn_in: ttnn.Tensor | None = None,
         next_attn_hc=None,
+        qsa_decode_ctx=None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Fused B=2 x MTP-1 verify pass (4 rows: [seq0_cur, seq0_dft, seq1_cur, seq1_dft])."""
         if hn_in is not None:
@@ -332,8 +376,18 @@ class Qwen4DecoderLayer:
         else:
             attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
         if self.is_full_attention:
+            qsa_hook = None
+            if self.qsa_indexer is not None and qsa_decode_ctx is not None:
+                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                if use_sparse:
+                    def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
+                        _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)
+                        return _sh.scratch_k, _sh.scratch_v, ttnn.reshape(_sh.scratch_pos[_m], [_m]), _sh.scratch_page_tables[_m]
+                    qsa_hook = _qsa_hook
             attn_out_4d = attn_batched_forward(
                 self.attention, attn_in_4d, cos, sin, pos4, page_table, verify_b2=True,
+                qsa_sparse_hook=qsa_hook,
             )
         else:
             attn_out_4d = gdn_forward_batched_verify_b2(
@@ -369,6 +423,7 @@ class Qwen4DecoderLayer:
         page_table,
         hn_in: ttnn.Tensor | None = None,
         next_attn_hc=None,
+        qsa_decode_ctx=None,
     ):
         """Transactional M=2 speculative verification pass (rows=2, [1, 4, 2, 2048])."""
         if hn_in is not None:
@@ -377,6 +432,15 @@ class Qwen4DecoderLayer:
             attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
         attn_in_3d = ttnn.reshape(attn_in_4d, [1, 2, self.args.dim])
         if self.is_full_attention:
+            qsa_hook = None
+            if self.qsa_indexer is not None and qsa_decode_ctx is not None:
+                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                if use_sparse:
+                    def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g):
+                        _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg)
+                        return _sh.scratch_k, _sh.scratch_v, _sh.scratch_pos[_m], _sh.scratch_page_tables[_m]
+                    qsa_hook = _qsa_hook
             attn_out_3d, candidates = self.attention.verify_two(
                 attn_in_3d,
                 cos,
@@ -386,6 +450,7 @@ class Qwen4DecoderLayer:
                 shadow_fill_page_table=None,
                 shadow_source_page=0,
                 shadow_same_page=False,
+                qsa_sparse_hook=qsa_hook,
             )
         else:
             attn_out_3d, rec_cands, conv_cands = self.attention.verify_two(attn_in_3d)

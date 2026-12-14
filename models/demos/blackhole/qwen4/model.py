@@ -17,6 +17,7 @@ from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection
 from models.demos.blackhole.qwen4.layer import Qwen4DecoderLayer
 from models.demos.blackhole.qwen4.lm_head import Qwen4FastLMHead
 from models.demos.blackhole.qwen4.ple import HostNGramTable
+from models.demos.blackhole.qwen4.qsa_indexer import Qwen4QSASharedScratch
 from models.demos.blackhole.qwen4.weight_mapping import LazyQwen4MoeStateDict
 
 
@@ -142,6 +143,14 @@ class Qwen4Transformer:
         self.kv_dtype = kv_dtype
         self._paged_kv_caches = []
         self._page_table = None
+        self._qsa_enabled = (os.environ.get("QWEN4_QSA_DECODE") == "1")
+        self._qsa_threshold = int(os.environ.get("QWEN4_QSA_THRESHOLD", "2052"))
+        self._qsa_scratch = None
+        self._cos_dev = None
+        self._sin_dev = None
+        self._trace_qsa_key = None
+        self._v2_trace_qsa_key = None
+        self._v2s_trace_qsa_key = None
         if use_paged_attention and not defer_kv_alloc:
             self._allocate_paged_kv_caches()
 
@@ -177,6 +186,7 @@ class Qwen4Transformer:
 
         # Sampled MTP-1 (J2/J3) two-trace state (Trace S1: verify+logits, Trace S2: commit+draft)
         self._v2s_trace_captured = False
+        self._v2s_warmed = False
         self._v2s_trace_s1_id = None
         self._v2s_trace_s2_id = None
         self._v2s_s1_out = None
@@ -186,6 +196,19 @@ class Qwen4Transformer:
         self._v2s_mtp_pos_i32 = None
         self._v2s_draft_logits = None
         self._last_prefill_draft_logits = None
+
+        # On-device Gumbel-max MTP-1 (Stage 2) single mega-trace state
+        self._v2g_trace_captured = False
+        self._v2g_warmed = False
+        self._v2g_trace_qsa_key = None
+        self._v2g_trace_id = None
+        self._v2g_params_tgt = None
+        self._v2g_params_dft = None
+        self._v2g_pos_dummy = None
+        self._v2g_pen_table = None
+        self._v2g_out4 = None
+        self._v2g_pen_state = None
+        self._pen_upd = None
 
         # Concurrent batched decode state (Option B)
         self._batched_capacity = 0
@@ -206,7 +229,7 @@ class Qwen4Transformer:
     def _allocate_paged_kv_caches(self, num_blocks: int | None = None):
         """Allocate paged KV caches [num_blocks, n_kv_heads, block_size, head_dim] for all full-attention layers."""
         seq_blocks = (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size
-        pt_width = ((seq_blocks + 7) // 8) * 8
+        pt_width = ((seq_blocks + 15) // 16) * 16
         if num_blocks is None:
             num_blocks = pt_width + 1
         num_blocks = max(int(num_blocks), pt_width + 1)
@@ -217,7 +240,11 @@ class Qwen4Transformer:
                 k_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
                 v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
                 layer.attention.set_paged_kv_cache(k_cache, v_cache)
+                if self._qsa_enabled and getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.allocate_cache(num_blocks)
                 self._paged_kv_caches.append((k_cache, v_cache))
+        if self._qsa_enabled and self._qsa_scratch is None:
+            self._qsa_scratch = Qwen4QSASharedScratch(self.device, max_rows=4)
         pt = torch.arange(pt_width, dtype=torch.int32).reshape(1, pt_width).contiguous()
         self._num_kv_blocks = num_blocks
         self._page_table_width = pt_width
@@ -366,13 +393,36 @@ class Qwen4Transformer:
                 ttnn.release_trace(self.device, self._v3_trace_id)
                 self._v3_trace_id = None
             self._v3_trace_captured = False
-        if getattr(self, "_v2s_trace_captured", False):
+        if getattr(self, "_v2s_trace_captured", False) or getattr(self, "_v2s_s1_out", None) is not None:
             for attr in ("_v2s_trace_s1_id", "_v2s_trace_s2_id"):
                 tid = getattr(self, attr, None)
                 if tid is not None:
                     ttnn.release_trace(self.device, tid)
                     setattr(self, attr, None)
+            if getattr(self, "_v2s_s1_out", None) is not None:
+                hx_d, ple_x0_d, ple_x1_d, cands, logits2_d = self._v2s_s1_out
+                for _t in (hx_d, ple_x0_d, ple_x1_d, logits2_d):
+                    if _t is not None:
+                        try:
+                            ttnn.deallocate(_t)
+                        except Exception:
+                            pass
+                for layer, cand in cands:
+                    if not layer.is_full_attention:
+                        (s1, s2), _ = cand
+                        for _t in (s1, s2):
+                            try:
+                                ttnn.deallocate(_t)
+                            except Exception:
+                                pass
+                self._v2s_s1_out = None
             self._v2s_trace_captured = False
+        if getattr(self, "_v2g_trace_captured", False):
+            if getattr(self, "_v2g_trace_id", None) is not None:
+                ttnn.release_trace(self.device, self._v2g_trace_id)
+                self._v2g_trace_id = None
+            self._v2g_trace_captured = False
+        self._v2g_pen_state = None
         if getattr(self, "_batched_traces", None):
             for _b, tid in list(self._batched_traces.items()):
                 if tid is not None:
@@ -403,6 +453,7 @@ class Qwen4Transformer:
 
     def reset(self):
         self.seq_pos = 0
+        self._v2g_pen_state = None
         if self.ple_table is not None:
             self.ple_table.reset(slot=0)
         for layer in self.layers:
@@ -433,6 +484,11 @@ class Qwen4Transformer:
             for layer, rec, conv in self._native_gdn_states:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
+        if self._qsa_enabled:
+            z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.restore_ring(z_ring, slot=0)
 
     def capture_resume_state(self) -> tuple[dict, int]:
         """Capture all non-KV model state (30 GDN rec + conv, Layer-1 PLE ring + n-gram ctx) to CPU."""
@@ -460,17 +516,27 @@ class Qwen4Transformer:
         ple_ctx = self.ple_table.get_context(slot=0) if self.ple_table is not None else None
         if ple_ctx is not None:
             nbytes += int(ple_ctx.numel() * ple_ctx.element_size())
+        qsa_rings = None
+        if self._qsa_enabled:
+            qsa_rings = []
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    rc = layer.qsa_indexer.capture_ring(slot=0)
+                    nbytes += int(rc.numel() * rc.element_size())
+                    qsa_rings.append(rc)
         return {
             "gdn_rec": gdn_rec,
             "gdn_conv": conv_cpu,
             "ple_snap": ple_snap,
             "ple_ctx": ple_ctx,
             "rope_delta": int(getattr(self.rope, "rope_delta", 0)),
+            "qsa_rings": qsa_rings,
         }, nbytes
 
     def restore_resume_state(self, payload: dict, start_pos: int, skip_gdn_layer: int | None = None) -> None:
         """Restore non-KV model state in-place (preserving device addresses for Metal traces)."""
         self.seq_pos = int(start_pos)
+        self._v2g_pen_state = None
         self.rope._req_cos = None
         self.rope._req_sin = None
         self.rope.rope_delta = int(payload.get("rope_delta", 0))
@@ -509,6 +575,33 @@ class Qwen4Transformer:
                     )
                     ttnn.copy_host_to_device_tensor(r_host, rec)
                 layer.attention.set_external_state(rec, conv)
+        if self._qsa_enabled and payload.get("qsa_rings") is not None:
+            r_idx = 0
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.restore_ring(payload["qsa_rings"][r_idx], slot=0)
+                    r_idx += 1
+
+    def _ensure_cos_sin_dev(self):
+        if self._cos_dev is None:
+            DRAM = ttnn.DRAM_MEMORY_CONFIG
+            self._cos_dev = ttnn.from_torch(
+                self.rope.cos_cpu.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+            self._sin_dev = ttnn.from_torch(
+                self.rope.sin_cpu.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+            )
+
+    def _qsa_depth_bucket(self, pos: int) -> tuple[bool, int]:
+        if not self._qsa_enabled or pos < self._qsa_threshold:
+            return False, 0
+        vis_g = (pos + 1) // 4
+        for b in (2048, 8192, 16384, 32768, 65536, 131072):
+            if vis_g <= b:
+                return True, b
+        return True, 131072
 
     def _compute_logits_cpu(self, h_last: ttnn.Tensor) -> torch.Tensor:
         """h_last: [1, 1, 1, 2048] BF16 TILE -> [vocab_size] FP32 CPU tensor."""
@@ -527,6 +620,7 @@ class Qwen4Transformer:
         next_tok_for_mtp: int | None = None,
         vision_embeds_by_span: dict[tuple[int, int], torch.Tensor] | None = None,
         image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
         full_ids_for_rope: torch.Tensor | None = None,
         keep_staged_rope: bool = False,
     ) -> torch.Tensor:
@@ -537,6 +631,8 @@ class Qwen4Transformer:
         When `start_pos > 0`, assumes model state has been restored to `start_pos` (a multiple
         of `chunk_size`) and prefills only `input_ids[:, start_pos:T]` with identical chunking.
         """
+        if mtp is not None:
+            self._mtp_ref = mtp
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
         T = int(input_ids.shape[1])
@@ -556,11 +652,13 @@ class Qwen4Transformer:
         _bucket_key = 128 if _tail_rem <= 128 else (((_tail_rem + 255) // 256) * 256)
         _unseen_bucket = _bucket_key not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
+        self._v2g_pen_state = None
         if (tail_T > 256 or _unseen_bucket or bool(getattr(self, "_batched_traces", None)) or _has_b2_mtp) and (
             getattr(self, "_v2_trace_captured", False)
             or getattr(self, "_trace_captured", False)
             or getattr(self, "_v3_trace_captured", False)
             or getattr(self, "_v2s_trace_captured", False)
+            or getattr(self, "_v2g_trace_captured", False)
             or bool(getattr(self, "_batched_traces", None))
             or _has_b2_mtp
         ):
@@ -569,18 +667,48 @@ class Qwen4Transformer:
 
         # Stage per-request 3D M-RoPE table on sequence start (text-only clears table & rope_delta=0).
         if start_pos == 0 and not keep_staged_rope:
-            if image_grid_thw is not None:
+            if image_grid_thw is not None or video_grid_thw is not None:
                 rope_ids = full_ids_for_rope if full_ids_for_rope is not None else input_ids
-                self.rope.build_request_rope(rope_ids, image_grid_thw=image_grid_thw)
+                self.rope.build_request_rope(
+                    rope_ids, image_grid_thw=image_grid_thw, video_grid_thw=video_grid_thw
+                )
             else:
-                self.rope.build_request_rope(input_ids, image_grid_thw=None)
+                self.rope.build_request_rope(input_ids, image_grid_thw=None, video_grid_thw=None)
+
+        # Precompute exact pad positions for non-contiguous spans (videos interleave <t.x seconds>
+        # and <|vision_start|>/<|vision_end|> tokens with <|video_pad|>).
+        span_pad_positions: dict[tuple[int, int], torch.Tensor] | None = None
+        if vision_embeds_by_span:
+            ids_for_span = (
+                full_ids_for_rope[0] if full_ids_for_rope is not None else input_ids[0]
+            ).to(dtype=torch.long, device="cpu")
+            vid_tok_id = int(getattr(self.args, "video_token_id", 248057))
+            for (off, ilen), v_emb in vision_embeds_by_span.items():
+                if v_emb.shape[0] != ilen:
+                    if span_pad_positions is None:
+                        span_pad_positions = {}
+                    span_slice = ids_for_span[off : off + ilen]
+                    rel_pos = torch.nonzero(span_slice == vid_tok_id, as_tuple=False).reshape(-1)
+                    if rel_pos.numel() != v_emb.shape[0]:
+                        raise RuntimeError(
+                            f"Video pad count mismatch in span ({off}, {ilen}): "
+                            f"found {rel_pos.numel()} video_pad tokens (id={vid_tok_id}) vs "
+                            f"{v_emb.shape[0]} vision embeddings"
+                        )
+                    span_pad_positions[(off, ilen)] = rel_pos + off
 
         def _vision_embed_at(abs_pos: int) -> torch.Tensor | None:
             if not vision_embeds_by_span:
                 return None
             for (off, ilen), v_emb in vision_embeds_by_span.items():
                 if off <= abs_pos < off + ilen:
-                    return v_emb[abs_pos - off]
+                    if v_emb.shape[0] == ilen:
+                        return v_emb[abs_pos - off]
+                    pad_pos = span_pad_positions[(off, ilen)]
+                    idx = int(torch.searchsorted(pad_pos, abs_pos).item())
+                    if idx < pad_pos.numel() and int(pad_pos[idx].item()) == abs_pos:
+                        return v_emb[idx]
+                    return None
             return None
 
         if (start_pos == 0 and T <= chunk_size) or not self.use_paged_attention:
@@ -595,6 +723,7 @@ class Qwen4Transformer:
                 is_last=is_final,
                 next_tok_for_mtp=next_tok_for_mtp,
                 vision_embeds_by_span=vision_embeds_by_span,
+                span_pad_positions=span_pad_positions,
                 next_embed_for_mtp=next_emb,
             )
             return lg if lg is not None else torch.zeros(self.args.vocab_size, dtype=torch.float32)
@@ -622,6 +751,7 @@ class Qwen4Transformer:
                 is_last=is_last,
                 next_tok_for_mtp=next_tok,
                 vision_embeds_by_span=vision_embeds_by_span,
+                span_pad_positions=span_pad_positions,
                 next_embed_for_mtp=next_emb,
             )
             if not is_last and snapshot_cb is not None and (s1 % chunk_size == 0):
@@ -637,6 +767,7 @@ class Qwen4Transformer:
         is_last: bool = True,
         next_tok_for_mtp: int | None = None,
         vision_embeds_by_span: dict[tuple[int, int], torch.Tensor] | None = None,
+        span_pad_positions: dict[tuple[int, int], torch.Tensor] | None = None,
         next_embed_for_mtp: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         T = int(input_ids.shape[1])
@@ -651,7 +782,14 @@ class Qwen4Transformer:
                 ov_s = max(off, c_start)
                 ov_e = min(off + ilen, c_end)
                 if ov_s < ov_e:
-                    emb[ov_s - c_start : ov_e - c_start] = v_emb[ov_s - off : ov_e - off].to(dtype=emb.dtype)
+                    if v_emb.shape[0] == ilen:
+                        emb[ov_s - c_start : ov_e - c_start] = v_emb[ov_s - off : ov_e - off].to(dtype=emb.dtype)
+                    else:
+                        pad_pos = span_pad_positions[(off, ilen)]
+                        lo = int(torch.searchsorted(pad_pos, c_start, side="left").item())
+                        hi = int(torch.searchsorted(pad_pos, c_end, side="left").item())
+                        if lo < hi:
+                            emb[pad_pos[lo:hi] - c_start] = v_emb[lo:hi].to(dtype=emb.dtype)
         if self.use_paged_attention:
             # Fixed prefill buckets (multiples of kv_block_size=64; warmed up before Trace-AB
             # capture -> zero post-trace DRAM cache allocations and zero serving-time JIT).
@@ -710,11 +848,6 @@ class Qwen4Transformer:
             rem = min(n_valid_blocks, max(0, self._page_table_width - blk_off))
             if rem > 0:
                 shifted[:, :rem] = self._page_table_cpu[:, blk_off : blk_off + rem]
-            if os.environ.get("QWEN4_ASSERT_BLOCK_OWNERSHIP", "0") == "1":
-                assert int(shifted[:, n_valid_blocks:].abs().sum().item()) == 0, (
-                    f"QWEN4_ASSERT_BLOCK_OWNERSHIP failed: non-zero padding blocks in chunk_pt "
-                    f"(T={T}, pad_T={pad_T}, n_valid_blocks={n_valid_blocks})"
-                )
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(shifted.contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
                 self._chunk_page_table,
@@ -738,6 +871,11 @@ class Qwen4Transformer:
             chunk_start_arg = None
             chunk_start_tt = None
 
+        qsa_pctx = None
+        if self._qsa_enabled and self.use_paged_attention:
+            self._ensure_cos_sin_dev()
+            qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0)
+
         for layer in self.layers:
             hyper_x = layer.forward(
                 hyper_x,
@@ -750,6 +888,7 @@ class Qwen4Transformer:
                 chunk_page_table=chunk_pt,
                 chunk_start_idx=chunk_start_arg,
                 chunk_start_idx_tensor=chunk_start_tt,
+                qsa_prefill_ctx=qsa_pctx,
             )
             if diag_norms is not None:
                 last_v = ttnn.to_torch(hyper_x)[0, :, T - 1, :].float()
@@ -806,6 +945,7 @@ class Qwen4Transformer:
                 chunk_page_table=chunk_pt,
                 chunk_start_idx=chunk_start_arg,
                 chunk_start_idx_tensor=chunk_start_tt,
+                qsa_prefill_ctx=qsa_pctx,
             )
             ttnn.deallocate(mtp_emb_tt)
             if is_last:
@@ -929,12 +1069,17 @@ class Qwen4Transformer:
             hx = hx_ple
 
         # Layers 1..39 with fused combine_and_rmsnorm -> mix_from_hn across layer boundaries
+        qsa_dctx = None
+        if self._qsa_enabled:
+            use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
+            qsa_dctx = (self._cos_dev, self._sin_dev, self._page_table, self._dec_pos1, self._qsa_scratch, 1, use_sp, max_vg, None)
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
             next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
             hx, hn_next = self.layers[idx].decode_one_fused(
                 hx, cos1, sin1, pos_1d, self._page_table, hn_in=hn_next, next_attn_hc=next_hc,
+                qsa_decode_ctx=qsa_dctx,
             )
         ttnn.deallocate(cos1); ttnn.deallocate(sin1)
 
@@ -981,12 +1126,14 @@ class Qwen4Transformer:
                 warmed = set()
                 self._trace_warmed_modes = warmed
 
-            if return_token_only not in warmed:
+            qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+            warm_key = (return_token_only, qsa_key)
+            if warm_key not in warmed:
                 # First call for this mode: run unified body eagerly once to populate
                 # the program cache before trace capture (executes real token, no extra state mutation).
                 h_last_w, chunks_w = self._run_unified_m1_body(on_device_argmax=return_token_only)
                 ttnn.synchronize_device(self.device)
-                warmed.add(return_token_only)
+                warmed.add(warm_key)
                 if return_token_only:
                     tok_out = int(ttnn.to_torch(self._dec_tok_out).reshape(-1)[0].item())
                     self.seq_pos += 1
@@ -1005,7 +1152,7 @@ class Qwen4Transformer:
                 self.seq_pos += 1
                 return logits
 
-            if not self._trace_captured or self._trace_on_device_argmax != return_token_only:
+            if not self._trace_captured or self._trace_on_device_argmax != return_token_only or self._trace_qsa_key != qsa_key:
                 if getattr(self, "_batched_traces", None):
                     self.release_traces()
                 if self._trace_captured and self._trace_b_id is not None:
@@ -1013,6 +1160,7 @@ class Qwen4Transformer:
                     self._trace_b_id = None
                     self._trace_captured = False
                 self._trace_on_device_argmax = return_token_only
+                self._trace_qsa_key = qsa_key
                 self._trace_b_id = ttnn.begin_trace_capture(self.device, cq_id=0)
                 self._dec_h_last, self._dec_logit_chunks = self._run_unified_m1_body(on_device_argmax=return_token_only)
                 ttnn.end_trace_capture(self.device, self._trace_b_id, cq_id=0)
@@ -1098,14 +1246,7 @@ class Qwen4Transformer:
             self.embed_weight_cpu,
             dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
         )
-        self._cos_dev = ttnn.from_torch(
-            self.rope.cos_cpu.to(torch.bfloat16).contiguous(),
-            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
-        )
-        self._sin_dev = ttnn.from_torch(
-            self.rope.sin_cpu.to(torch.bfloat16).contiguous(),
-            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
-        )
+        self._ensure_cos_sin_dev()
         self._v2_tokens = ttnn.from_torch(
             torch.zeros((1, 2), dtype=torch.int32),
             dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
@@ -1134,7 +1275,7 @@ class Qwen4Transformer:
             torch.zeros(1, self.args.hc_count, 2, self.args.dim, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
         )
-        num_blocks = max(1, (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size)
+        num_blocks = int(getattr(self, "_page_table_width", max(1, (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size)))
         pt2 = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0).repeat(2, 1).contiguous()
         self._v2_page_table = ttnn.from_torch(
             pt2, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
@@ -1226,12 +1367,17 @@ class Qwen4Transformer:
                 ttnn.deallocate(hx)
                 hx = hx_ple
             cands = [(self.layers[0], c0)]
+            qsa_dctx_v2 = None
+            if self._qsa_enabled:
+                use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
+                qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
                 nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else None
                 hx, ci, hn_cur = self.layers[idx].verify_two(
-                    hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc
+                    hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc,
+                    qsa_decode_ctx=qsa_dctx_v2,
                 )
                 cands.append((self.layers[idx], ci))
             ttnn.deallocate(cos2); ttnn.deallocate(sin2)
@@ -1270,9 +1416,15 @@ class Qwen4Transformer:
             mtp_sin = ttnn.embedding(mtp_rpos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             ttnn.deallocate(mtp_rpos_u32)
 
+            qsa_dctx_mtp = None
+            if self._qsa_enabled:
+                use_sp_m, max_vg_m = self._qsa_depth_bucket(self.seq_pos)
+                mtp_pos_2d = ttnn.reshape(mtp_pos_1d, [1, 1])
+                qsa_dctx_mtp = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2d, self._qsa_scratch, 1, use_sp_m, max_vg_m, None)
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=mtp_pos_1d, page_table=self._page_table,
+                qsa_decode_ctx=qsa_dctx_mtp,
             )
             ttnn.deallocate(mtp_emb); ttnn.deallocate(sel_hyper); ttnn.deallocate(mtp_pos_1d)
             ttnn.deallocate(mtp_cos); ttnn.deallocate(mtp_sin)
@@ -1288,7 +1440,21 @@ class Qwen4Transformer:
             ttnn.deallocate(out4); ttnn.deallocate(targets_i32); ttnn.deallocate(accepted); ttnn.deallocate(draft_i32)
 
         _prof = os.environ.get("QWEN4_PROFILE_V2") == "1"
-        if use_trace and not self._v2_trace_captured:
+        v2_qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+        v2_warmed = getattr(self, "_v2_warmed_keys", None)
+        if v2_warmed is None:
+            v2_warmed = set()
+            self._v2_warmed_keys = v2_warmed
+        if use_trace and v2_qsa_key not in v2_warmed:
+            _run_mega_cycle()
+            ttnn.synchronize_device(self.device)
+            v2_warmed.add(v2_qsa_key)
+        elif use_trace and (not self._v2_trace_captured or self._v2_trace_qsa_key != v2_qsa_key):
+            if self._v2_trace_captured and self._v2_trace_ab_id is not None:
+                ttnn.release_trace(self.device, self._v2_trace_ab_id)
+                self._v2_trace_ab_id = None
+                self._v2_trace_captured = False
+            self._v2_trace_qsa_key = v2_qsa_key
             self._v2_trace_ab_id = ttnn.begin_trace_capture(self.device, cq_id=0)
             _run_mega_cycle()
             ttnn.end_trace_capture(self.device, self._v2_trace_ab_id, cq_id=0)
@@ -1355,6 +1521,241 @@ class Qwen4Transformer:
             self._fused_commit_all = FusedCommitAll()
         self._fused_commit_all(accepted_i32, entries)
 
+    def _init_v2g_buffers(self):
+        from .tile_gumbel import PEN_TABLE_COLS, PEN_TABLE_ROWS, PenTableUpdate
+
+        DRAM = ttnn.DRAM_MEMORY_CONFIG
+        self._v2g_params_tgt = ttnn.empty(
+            [1, 16], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM
+        )
+        self._v2g_params_dft = ttnn.empty(
+            [1, 16], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM
+        )
+        self._v2g_pos_dummy = ttnn.from_torch(
+            torch.zeros(1, dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self._v2g_pen_table = ttnn.from_torch(
+            torch.zeros((PEN_TABLE_ROWS, PEN_TABLE_COLS), dtype=torch.uint16),
+            dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self._v2g_out4 = ttnn.from_torch(
+            torch.zeros(1, 4, dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self._pen_upd = PenTableUpdate()
+        self._v2g_pen_state = None
+
+    def verify_two_step_gumbel_ondevice(
+        self,
+        cur_tok: int,
+        draft_tok: int,
+        mtp,
+        spec,
+        *,
+        prompt_set: set[int] | None = None,
+        output_counts: dict[int, int] | None = None,
+        req_id: str | None = None,
+        use_trace: bool = True,
+    ) -> tuple[list[int], int, int, torch.Tensor, torch.Tensor]:
+        """Stage 2 single mega-trace sampled MTP-1 using on-device BRISC exact integer Gumbel-max.
+
+        Bit-identical to Stage 1 host `verify_two_step_sampled` (`QWEN4_ONDEVICE_GUMBEL=0`),
+        with zero mid-cycle host sync and only a 16-byte `[t0, t1, accepted, next_draft]` readback.
+        """
+        from .tile_gumbel import build_pen_table_host, pack_gumbel_params
+
+        if self._v2g_params_tgt is None:
+            self._init_v2g_buffers()
+
+        pos = int(self.seq_pos)
+
+        # Sync on-device penalty table ONLY on request start / resume / fallback return
+        if spec.has_penalties:
+            pen_key = (req_id, pos) if req_id is not None else (id(prompt_set), id(output_counts), pos)
+            if self._v2g_pen_state != pen_key:
+                pen_h = build_pen_table_host(prompt_set, output_counts)
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(pen_h, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT),
+                    self._v2g_pen_table,
+                )
+
+        ple_emb2 = None
+        if self.ple_table is not None:
+            ple_emb2 = self.ple_table.lookup(
+                torch.tensor([[cur_tok, draft_tok]], dtype=torch.long), slot=0, update_cache=False
+            )
+        self._stage_v2_inputs(cur_tok, draft_tok, ple_emb2)
+
+        prm_tgt = pack_gumbel_params(spec, pos, use_pos_dev=False, draft_tok=int(draft_tok))
+        prm_dft = pack_gumbel_params(spec, 0, use_pos_dev=True)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(prm_tgt, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            self._v2g_params_tgt,
+        )
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(prm_dft, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            self._v2g_params_dft,
+        )
+
+        def _run_gumbel_mega_cycle():
+            L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+            emb2_3d = ttnn.embedding(self._v2_tokens, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
+            emb2 = ttnn.reshape(emb2_3d, [1, 1, 2, self.args.dim])
+            hx = ttnn.concat([emb2] * self.args.hc_count, dim=1, memory_config=L1)
+            ttnn.deallocate(emb2)
+            pos2_u32 = ttnn.typecast(self._v2_rope_pos2, ttnn.uint32)
+            cos2 = ttnn.embedding(pos2_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            sin2 = ttnn.embedding(pos2_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            ttnn.deallocate(pos2_u32)
+            pos2_1d = ttnn.reshape(self._v2_pos2, [2])
+
+            hx, c0 = self.layers[0].verify_two(hx, cos2, sin2, pos2_1d, self._v2_page_table)
+            ple_x0, ple_x1 = None, None
+            if self.layers[1].ple is not None and ple_emb2 is not None:
+                hx_ple, ple_x0, ple_x1 = self.layers[1].ple.forward_traced_v2_ondevice(hx, self._v2_ple_emb)
+                ttnn.deallocate(hx)
+                hx = hx_ple
+            cands = [(self.layers[0], c0)]
+            qsa_dctx_v2 = None
+            if self._qsa_enabled:
+                use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
+                qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
+            hn_cur = None
+            n_layers = len(self.layers)
+            for idx in range(1, n_layers):
+                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else None
+                hx, ci, hn_cur = self.layers[idx].verify_two(
+                    hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc,
+                    qsa_decode_ctx=qsa_dctx_v2,
+                )
+                cands.append((self.layers[idx], ci))
+            ttnn.deallocate(cos2)
+            ttnn.deallocate(sin2)
+
+            # Final mixer + 248K LM head + on-device exact integer Gumbel-max sampler
+            h_last, _ = self.final_mixer.mix(hx)
+            targets_u32 = self.lm_head.forward_gumbel_device(
+                h_last, self._v2g_params_tgt, self._v2g_pos_dummy, self._v2g_pen_table
+            )
+            ttnn.deallocate(h_last)
+            targets_i32 = ttnn.reshape(ttnn.typecast(targets_u32, ttnn.int32), [1, 2])
+            ttnn.deallocate(targets_u32)
+
+            t0_1 = ttnn.slice(targets_i32, [0, 0], [1, 1])
+            draft_u32_1 = ttnn.slice(self._v2_tokens, [0, 1], [1, 2])
+            draft_1 = ttnn.typecast(draft_u32_1, ttnn.int32)
+            ttnn.deallocate(draft_u32_1)
+            accepted = ttnn.eq(t0_1, draft_1)  # [1, 1] int32 0/1
+            ttnn.deallocate(draft_1)
+            ttnn.deallocate(t0_1)
+
+            self._commit_gdn_v2(accepted, cands, skip_dealloc_first=False)
+            if ple_x0 is not None:
+                self.layers[1].ple.commit_ring_v2_ondevice(accepted, ple_x0, ple_x1)
+                ttnn.deallocate(ple_x0)
+                ttnn.deallocate(ple_x1)
+
+            # Update on-device penalty table with committed t0 (and t1 if accepted) before MTP draft!
+            self._pen_upd(self._v2g_pen_table, targets_i32, accepted, self._v2g_params_tgt)
+
+            sel_hyper, next_tok_u32, mtp_pos_u32, mtp_pos_1d = v2_select_row(
+                hx, accepted, targets_i32, self._v2_pos2
+            )
+            _unused_hx, mtp_rpos_u32, _unused_p1, _unused_p2 = v2_select_row(
+                hx, accepted, self._v2_rope_pos2, self._v2_pos2
+            )
+            ttnn.deallocate(_unused_hx)
+            ttnn.deallocate(_unused_p1)
+            ttnn.deallocate(_unused_p2)
+            ttnn.deallocate(mtp_pos_u32)
+            ttnn.deallocate(hx)
+
+            mtp_emb_3d = ttnn.embedding(next_tok_u32, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
+            mtp_emb = ttnn.reshape(mtp_emb_3d, [1, 1, 1, self.args.dim])
+            ttnn.deallocate(next_tok_u32)
+            mtp_cos = ttnn.embedding(mtp_rpos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            mtp_sin = ttnn.embedding(mtp_rpos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            ttnn.deallocate(mtp_rpos_u32)
+
+            qsa_dctx_mtpg = None
+            if self._qsa_enabled:
+                use_sp_mg, max_vg_mg = self._qsa_depth_bucket(self.seq_pos)
+                mtp_pos_2dg = ttnn.reshape(mtp_pos_1d, [1, 1])
+                qsa_dctx_mtpg = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2dg, self._qsa_scratch, 1, use_sp_mg, max_vg_mg, None)
+            draft_h = mtp.forward_hidden(
+                mtp_emb, sel_hyper, mtp_cos, mtp_sin,
+                mode="decode", valid_len=1, position_tensor=mtp_pos_1d, page_table=self._page_table,
+                qsa_decode_ctx=qsa_dctx_mtpg,
+            )
+            ttnn.deallocate(mtp_emb)
+            ttnn.deallocate(sel_hyper)
+            ttnn.deallocate(mtp_cos)
+            ttnn.deallocate(mtp_sin)
+
+            # On-device MTP draft Gumbel-max (reads mtp_pos_1d + 1 and updated pen_table!)
+            draft_u32 = self.lm_head.forward_gumbel_draft_device(
+                draft_h, self._v2g_params_dft, mtp_pos_1d, self._v2g_pen_table, num_chunks=3
+            )
+            ttnn.deallocate(draft_h)
+            ttnn.deallocate(mtp_pos_1d)
+            draft_i32 = ttnn.reshape(ttnn.typecast(draft_u32, ttnn.int32), [1, 1])
+            ttnn.deallocate(draft_u32)
+
+            out4 = ttnn.concat([targets_i32, accepted, draft_i32], dim=1)  # [1, 4] int32
+            ttnn.copy(out4, self._v2g_out4)
+            ttnn.deallocate(out4)
+            ttnn.deallocate(targets_i32)
+            ttnn.deallocate(accepted)
+            ttnn.deallocate(draft_i32)
+
+        v2g_qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+        v2g_warmed = getattr(self, "_v2g_warmed_keys", None)
+        if v2g_warmed is None:
+            v2g_warmed = set()
+            self._v2g_warmed_keys = v2g_warmed
+        if use_trace and v2g_qsa_key not in v2g_warmed:
+            _run_gumbel_mega_cycle()
+            ttnn.synchronize_device(self.device)
+            v2g_warmed.add(v2g_qsa_key)
+            self._v2g_warmed = True
+        elif use_trace and (not self._v2g_trace_captured or self._v2g_trace_qsa_key != v2g_qsa_key):
+            if self._v2g_trace_captured and self._v2g_trace_id is not None:
+                ttnn.release_trace(self.device, self._v2g_trace_id)
+                self._v2g_trace_id = None
+                self._v2g_trace_captured = False
+            self._v2g_trace_qsa_key = v2g_qsa_key
+            self._v2g_trace_id = ttnn.begin_trace_capture(self.device, cq_id=0)
+            _run_gumbel_mega_cycle()
+            ttnn.end_trace_capture(self.device, self._v2g_trace_id, cq_id=0)
+            ttnn.execute_trace(self.device, self._v2g_trace_id, cq_id=0, blocking=False)
+            self._v2g_trace_captured = True
+        elif use_trace:
+            ttnn.execute_trace(self.device, self._v2g_trace_id, cq_id=0, blocking=False)
+        else:
+            _run_gumbel_mega_cycle()
+            v2g_warmed.add(v2g_qsa_key)
+            self._v2g_warmed = True
+
+        out4_list = ttnn.to_torch(self._v2g_out4).reshape(-1).tolist()
+        t0, t1, accepted, next_draft = int(out4_list[0]), int(out4_list[1]), int(out4_list[2]), int(out4_list[3])
+        emitted = [t0, t1] if accepted else [t0]
+
+        if self.ple_table is not None:
+            committed_in = [cur_tok, draft_tok] if accepted else [cur_tok]
+            self.ple_table.compute_ngram_ids(
+                torch.tensor([committed_in], dtype=torch.long), slot=0, update_cache=True
+            )
+
+        next_pos = pos + (2 if accepted else 1)
+        self.seq_pos = next_pos
+        if spec.has_penalties:
+            self._v2g_pen_state = (req_id, next_pos) if req_id is not None else (id(prompt_set), id(output_counts), next_pos)
+
+        next_q_ids = torch.tensor([next_draft], dtype=torch.int64)
+        next_q_probs = torch.ones(1, dtype=torch.float32)
+        return emitted, accepted, next_draft, next_q_ids, next_q_probs
+
     def verify_two_step_sampled(
         self,
         cur_tok: int,
@@ -1366,12 +1767,14 @@ class Qwen4Transformer:
         *,
         prompt_set: set[int] | None = None,
         output_counts: dict[int, int] | None = None,
+        req_id: str | None = None,
         use_trace: bool = True,
     ) -> tuple[list[int], int, int, torch.Tensor, torch.Tensor]:
         """Exact lossless sampled MTP-1 (J2/J3): Trace S1 (M=2 target + logits) -> Host Leviathan
         accept/reject/bonus -> Trace S2 (GDN/PLE commit + MTP-1 draft logits) -> Host draft sample.
 
-        Returns (emitted_tokens, accepted_0_or_1, next_draft, next_q_ids, next_q_probs).
+        When `QWEN4_GUMBEL_SAMPLING=1` and `QWEN4_ONDEVICE_GUMBEL=1` (and `top_k <= 60`),
+        dispatches to `verify_two_step_gumbel_ondevice` (single mega-trace, bit-identical to host).
         """
         from .sampled_mtp import (
             P_ACCEPT,
@@ -1379,10 +1782,20 @@ class Qwen4Transformer:
             P_RESIDUAL,
             P_SAMPLE,
             build_processed_dist_from_raw,
+            gumbel_enabled,
             philox_uniform,
             sample_from_dist,
+            sample_gumbel_exact_from_raw,
             speculative_accept_reject,
         )
+        from .tile_gumbel import can_run_ondevice_gumbel
+
+        if gumbel_enabled() and can_run_ondevice_gumbel(spec):
+            return self.verify_two_step_gumbel_ondevice(
+                cur_tok, draft_tok, mtp, spec,
+                prompt_set=prompt_set, output_counts=output_counts, req_id=req_id, use_trace=use_trace,
+            )
+        self._v2g_pen_state = None
 
         if self._v2s_acc_i32 is None:
             self._init_v2s_buffers()
@@ -1413,12 +1826,17 @@ class Qwen4Transformer:
                 ttnn.deallocate(hx)
                 hx = hx_ple
             cands = [(self.layers[0], c0)]
+            qsa_dctx_v2s = None
+            if self._qsa_enabled:
+                use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
+                qsa_dctx_v2s = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
                 nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else None
                 hx, ci, hn_cur = self.layers[idx].verify_two(
-                    hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc
+                    hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc,
+                    qsa_decode_ctx=qsa_dctx_v2s,
                 )
                 cands.append((self.layers[idx], ci))
             ttnn.deallocate(cos2)
@@ -1466,9 +1884,15 @@ class Qwen4Transformer:
             mtp_cos = ttnn.embedding(self._v2s_mtp_pos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             mtp_sin = ttnn.embedding(self._v2s_mtp_pos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
 
+            qsa_dctx_mtps = None
+            if self._qsa_enabled:
+                use_sp_ms, max_vg_ms = self._qsa_depth_bucket(self.seq_pos)
+                mtp_pos_2ds = ttnn.reshape(self._v2s_mtp_pos_i32, [1, 1])
+                qsa_dctx_mtps = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2ds, self._qsa_scratch, 1, use_sp_ms, max_vg_ms, None)
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=self._v2s_mtp_pos_i32, page_table=self._page_table,
+                qsa_decode_ctx=qsa_dctx_mtps,
             )
             ttnn.deallocate(mtp_emb)
             ttnn.deallocate(sel_hyper)
@@ -1482,13 +1906,29 @@ class Qwen4Transformer:
             ttnn.copy(draft_logits_rm, self._v2s_draft_logits)
             ttnn.deallocate(draft_logits_rm)
 
-        # Execute Trace S1 (or capture on first traced call)
-        if use_trace and not self._v2s_trace_captured:
+        # Execute Trace S1 (eager warmup on first unseen QSA depth bucket so JIT never runs inside trace capture)
+        v2s_qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+        v2s_warmed = getattr(self, "_v2s_warmed_keys", None)
+        if v2s_warmed is None:
+            v2s_warmed = set()
+            self._v2s_warmed_keys = v2s_warmed
+        v2s_eager_warm = bool(use_trace and v2s_qsa_key not in v2s_warmed)
+        if use_trace and self._v2s_trace_captured and self._v2s_trace_qsa_key != v2s_qsa_key:
+            if self._v2s_trace_s1_id is not None:
+                ttnn.release_trace(self.device, self._v2s_trace_s1_id)
+                self._v2s_trace_s1_id = None
+            if self._v2s_trace_s2_id is not None:
+                ttnn.release_trace(self.device, self._v2s_trace_s2_id)
+                self._v2s_trace_s2_id = None
+            self._v2s_trace_captured = False
+        _s2_use_trace = use_trace and not v2s_eager_warm
+        if _s2_use_trace and not self._v2s_trace_captured:
+            self._v2s_trace_qsa_key = v2s_qsa_key
             self._v2s_trace_s1_id = ttnn.begin_trace_capture(self.device, cq_id=0)
             self._v2s_s1_out = _run_s1()
             ttnn.end_trace_capture(self.device, self._v2s_trace_s1_id, cq_id=0)
             ttnn.execute_trace(self.device, self._v2s_trace_s1_id, cq_id=0, blocking=False)
-        elif use_trace:
+        elif _s2_use_trace:
             ttnn.execute_trace(self.device, self._v2s_trace_s1_id, cq_id=0, blocking=False)
         else:
             self._v2s_s1_out = _run_s1()
@@ -1496,27 +1936,39 @@ class Qwen4Transformer:
         hx_d, ple_x0_d, ple_x1_d, cands, logits2_d = self._v2s_s1_out
         logits2_cpu = ttnn.to_torch(logits2_d)[0, 0, :, : self.args.vocab_size]  # [2, V] BF16
 
-        # Host exact Leviathan speculative sampling
+        # Host exact speculative sampling (Gumbel-max coupling or legacy Leviathan)
         pos = int(self.seq_pos)
-        p0_ids, p0_probs, _ = build_processed_dist_from_raw(
-            logits2_cpu[0], spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
-        )
-        u_acc = philox_uniform(spec.seed, pos, P_ACCEPT)
-        u_res = philox_uniform(spec.seed, pos, P_RESIDUAL)
-        acc_bool, t0 = speculative_accept_reject(
-            int(draft_tok), p0_ids, p0_probs, q_ids, q_probs, u_acc, u_res
-        )
+        _use_gumbel = gumbel_enabled()
+        if _use_gumbel:
+            t0, _ = sample_gumbel_exact_from_raw(
+                logits2_cpu[0], spec, pos, prompt_set=prompt_set, output_counts=output_counts, k_cand=64
+            )
+            acc_bool = (int(draft_tok) == int(t0))
+        else:
+            p0_ids, p0_probs, _ = build_processed_dist_from_raw(
+                logits2_cpu[0], spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
+            )
+            u_acc = philox_uniform(spec.seed, pos, P_ACCEPT)
+            u_res = philox_uniform(spec.seed, pos, P_RESIDUAL)
+            acc_bool, t0 = speculative_accept_reject(
+                int(draft_tok), p0_ids, p0_probs, q_ids, q_probs, u_acc, u_res
+            )
 
         out_counts_next = dict(output_counts) if (output_counts and spec.has_penalties) else ({} if spec.has_penalties else None)
         if out_counts_next is not None:
             out_counts_next[t0] = out_counts_next.get(t0, 0) + 1
 
         if acc_bool:
-            p1_ids, p1_probs, _ = build_processed_dist_from_raw(
-                logits2_cpu[1], spec, prompt_set=prompt_set, output_counts=out_counts_next, k_cand=256
-            )
-            u_bonus = philox_uniform(spec.seed, pos + 1, P_SAMPLE)
-            t1 = sample_from_dist(p1_ids, p1_probs, u_bonus)
+            if _use_gumbel:
+                t1, _ = sample_gumbel_exact_from_raw(
+                    logits2_cpu[1], spec, pos + 1, prompt_set=prompt_set, output_counts=out_counts_next, k_cand=64
+                )
+            else:
+                p1_ids, p1_probs, _ = build_processed_dist_from_raw(
+                    logits2_cpu[1], spec, prompt_set=prompt_set, output_counts=out_counts_next, k_cand=256
+                )
+                u_bonus = philox_uniform(spec.seed, pos + 1, P_SAMPLE)
+                t1 = sample_from_dist(p1_ids, p1_probs, u_bonus)
             emitted = [t0, t1]
             accepted = 1
             next_tok = t1
@@ -1549,16 +2001,19 @@ class Qwen4Transformer:
         )
 
         # Execute Trace S2 (or capture on first traced call)
-        if use_trace and not self._v2s_trace_captured:
+        if _s2_use_trace and not self._v2s_trace_captured:
             self._v2s_trace_s2_id = ttnn.begin_trace_capture(self.device, cq_id=0)
             _run_s2(hx_d, ple_x0_d, ple_x1_d, cands)
             ttnn.end_trace_capture(self.device, self._v2s_trace_s2_id, cq_id=0)
             ttnn.execute_trace(self.device, self._v2s_trace_s2_id, cq_id=0, blocking=False)
             self._v2s_trace_captured = True
-        elif use_trace:
+        elif _s2_use_trace:
             ttnn.execute_trace(self.device, self._v2s_trace_s2_id, cq_id=0, blocking=False)
         else:
             _run_s2(hx_d, ple_x0_d, ple_x1_d, cands)
+            ttnn.synchronize_device(self.device)
+            v2s_warmed.add(v2s_qsa_key)
+            self._v2s_warmed = True
             # Clean up eager temporaries
             ttnn.deallocate(hx_d)
             if ple_x0_d is not None:
@@ -1573,12 +2028,19 @@ class Qwen4Transformer:
                     ttnn.deallocate(s2)
 
         draft_logits_cpu = ttnn.to_torch(self._v2s_draft_logits)[0, 0, 0, :].contiguous()
-        next_q_ids, next_q_probs, _ = build_processed_dist_from_raw(
-            draft_logits_cpu, spec, prompt_set=prompt_set, output_counts=out_counts_next, k_cand=256
-        )
         next_pos = pos + (2 if accepted else 1)
-        u_draft = philox_uniform(spec.seed, next_pos, P_DRAFT)
-        next_draft = sample_from_dist(next_q_ids, next_q_probs, u_draft)
+        if _use_gumbel:
+            next_draft, _ = sample_gumbel_exact_from_raw(
+                draft_logits_cpu, spec, next_pos, prompt_set=prompt_set, output_counts=out_counts_next, k_cand=64
+            )
+            next_q_ids = torch.tensor([next_draft], dtype=torch.int64)
+            next_q_probs = torch.ones(1, dtype=torch.float32)
+        else:
+            next_q_ids, next_q_probs, _ = build_processed_dist_from_raw(
+                draft_logits_cpu, spec, prompt_set=prompt_set, output_counts=out_counts_next, k_cand=256
+            )
+            u_draft = philox_uniform(spec.seed, next_pos, P_DRAFT)
+            next_draft = sample_from_dist(next_q_ids, next_q_probs, u_draft)
 
         if self.ple_table is not None:
             committed_in = [cur_tok, draft_tok] if accepted else [cur_tok]
@@ -1606,7 +2068,7 @@ class Qwen4Transformer:
         self._v3_ple_emb = ttnn.from_torch(torch.zeros(1, 1, 3, self.args.ple_embed_dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=L1)
         self._v3_ple_hist = ttnn.from_torch(torch.zeros(1, self.args.hc_count, 3, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=L1)
         self._v3_ple_conv_x = ttnn.from_torch(torch.zeros(1, self.args.hc_count, 3, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM)
-        num_blocks = max(1, (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size)
+        num_blocks = int(getattr(self, "_page_table_width", max(1, (self.args.max_seq_len + self.kv_block_size - 1) // self.kv_block_size)))
         pt3 = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0).repeat(3, 1).contiguous()
         self._v3_page_table = ttnn.from_torch(pt3, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM)
         self._v3_trace_captured = False
@@ -1843,6 +2305,14 @@ class Qwen4Transformer:
             self.layers[1].ple.reset_slot_ring(slot)
         if self.ple_table is not None:
             self.ple_table.reset(slot=slot + 1)
+        if self._qsa_enabled:
+            z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.restore_ring(z_ring, slot=slot + 1)
+            mtp_ref = getattr(self, "_mtp_ref", None)
+            if mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+                mtp_ref.layer.qsa_indexer.restore_ring(z_ring, slot=slot + 1)
 
     def save_active_to_slot(self, slot: int) -> None:
         """Copy active single-user L1 GDN + PLE state into batched DRAM slot `slot` (other slots untouched)."""
@@ -1858,6 +2328,13 @@ class Qwen4Transformer:
             self.layers[1].ple.save_slot_from_active(slot)
         if self.ple_table is not None:
             self.ple_table.set_context(self.ple_table.get_context(slot=0), slot=slot + 1)
+        if self._qsa_enabled:
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.copy_ring_slot(0, slot + 1)
+            mtp_ref = getattr(self, "_mtp_ref", None)
+            if mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+                mtp_ref.layer.qsa_indexer.copy_ring_slot(0, slot + 1)
 
     def load_slot_to_active(self, slot: int) -> None:
         """Copy batched DRAM slot `slot` into active single-user L1 GDN + PLE state (in-place)."""
@@ -1886,6 +2363,13 @@ class Qwen4Transformer:
             self.layers[1].ple.load_slot_to_active(slot)
         if self.ple_table is not None:
             self.ple_table.set_context(self.ple_table.get_context(slot=slot + 1), slot=0)
+        if self._qsa_enabled:
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.copy_ring_slot(slot + 1, 0)
+            mtp_ref = getattr(self, "_mtp_ref", None)
+            if mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+                mtp_ref.layer.qsa_indexer.copy_ring_slot(slot + 1, 0)
 
     def remap_batched_slots(self, remap) -> None:
         """Apply vLLM's destination-to-source slot permutation across GDN, PLE ring, and HostNGramTable."""
@@ -1924,6 +2408,13 @@ class Qwen4Transformer:
             old_ctxs = {s: self.ple_table.get_context(slot=s + 1) for s in range(cap)}
             for dst, src in enumerate(indices):
                 self.ple_table.set_context(old_ctxs[src], slot=dst + 1)
+        if self._qsa_enabled:
+            for layer in self.layers:
+                if getattr(layer, "qsa_indexer", None) is not None:
+                    layer.qsa_indexer.remap_batched_rings(indices)
+            mtp_ref = getattr(self, "_mtp_ref", None)
+            if mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+                mtp_ref.layer.qsa_indexer.remap_batched_rings(indices)
 
     def _bind_batched_gdn_states(self, use_batched: bool) -> None:
         """Switch GDN layers between batched DRAM slot bank and active single-user L1 states."""
@@ -1994,7 +2485,7 @@ class Qwen4Transformer:
         self._batched_bufs[bucket] = bufs
         return bufs
 
-    def _run_batched_body(self, bucket: int, bufs: dict):
+    def _run_batched_body(self, bucket: int, bufs: dict, qsa_key=(False, 0)):
         L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         emb_3d = ttnn.embedding(bufs["tok"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
         emb_4d = ttnn.reshape(emb_3d, [1, 1, bucket, self.args.dim])
@@ -2023,12 +2514,22 @@ class Qwen4Transformer:
             ttnn.deallocate(hx)
             hx = hx_ple
 
+        qsa_dctx = None
+        if self._qsa_enabled:
+            use_sp, max_vg = qsa_key
+            pt_groups = [(r, 1 << r) for r in range(bucket)]
+            qsa_dctx = (
+                self._cos_dev, self._sin_dev, pt_b, pos_i32,
+                self._qsa_scratch, bucket, use_sp, max_vg,
+                self._qsa_scratch.batched_slot_ids[bucket], pt_groups,
+            )
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
             next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
             hx, hn_next = self.layers[idx].decode_batched(
                 hx, cos_b, sin_b, pos_i32, pt_b, batch=bucket, hn_in=hn_next, next_attn_hc=next_hc,
+                qsa_decode_ctx=qsa_dctx,
             )
         ttnn.deallocate(cos_b); ttnn.deallocate(sin_b)
 
@@ -2066,21 +2567,26 @@ class Qwen4Transformer:
             self.init_batched_slots(max(bucket, 4))
         bufs = self._ensure_batched_bucket_bufs(bucket)
         self._bind_batched_gdn_states(True)
+        max_pos_b = max((int(p) for p in positions if int(p) >= 0), default=0)
+        qsa_key = self._qsa_depth_bucket(max_pos_b) if self._qsa_enabled else (False, 0)
+        trace_key = (bucket, qsa_key) if self._qsa_enabled else bucket
         try:
             # Capture trace on a no-op all-(-1) pass so capture never mutates any live slot state!
-            if use_trace and bucket not in self._batched_traces:
+            if use_trace and trace_key not in self._batched_traces:
                 if (
                     getattr(self, "_trace_captured", False)
                     or getattr(self, "_v2_trace_captured", False)
                     or getattr(self, "_v2s_trace_captured", False)
+                    or getattr(self, "_v2g_trace_captured", False)
                     or getattr(self, "_v3_trace_captured", False)
+                    or bool(self._batched_traces)
                     or (getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None)
                 ):
                     self.release_traces()
                 noop_pos = ttnn.from_torch(torch.full((bucket,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.copy_host_to_device_tensor(noop_pos, bufs["pos_i32"])
                 # Eager warmup (builds program descriptors outside trace)
-                warm_chunks = self._run_batched_body(bucket, bufs)
+                warm_chunks = self._run_batched_body(bucket, bufs, qsa_key)
                 ttnn.synchronize_device(self.device)
                 for c in warm_chunks:
                     ttnn.deallocate(c)
@@ -2090,10 +2596,10 @@ class Qwen4Transformer:
                     bufs["logits_rm"] = None
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
-                    bufs["logits_rm"] = self._run_batched_body(bucket, bufs)
+                    bufs["logits_rm"] = self._run_batched_body(bucket, bufs, qsa_key)
                 finally:
                     ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                self._batched_traces[bucket] = tid
+                self._batched_traces[trace_key] = tid
 
             active_mask = [int(p) >= 0 for p in positions]
             slots = list(range(bucket))
@@ -2138,10 +2644,10 @@ class Qwen4Transformer:
                 _t1 = time.perf_counter()
 
             if use_trace:
-                ttnn.execute_trace(self.device, self._batched_traces[bucket], cq_id=0, blocking=False)
+                ttnn.execute_trace(self.device, self._batched_traces[trace_key], cq_id=0, blocking=False)
                 out_chunks = bufs["logits_rm"]
             else:
-                out_chunks = self._run_batched_body(bucket, bufs)
+                out_chunks = self._run_batched_body(bucket, bufs, qsa_key)
 
             if _prof:
                 ttnn.synchronize_device(self.device)
@@ -2248,7 +2754,7 @@ class Qwen4Transformer:
         }
         return self._b2_mtp_bufs
 
-    def _run_b2_mtp_verify_body(self, bufs: dict):
+    def _run_b2_mtp_verify_body(self, bufs: dict, qsa_key=(False, 0)):
         L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         emb4 = ttnn.reshape(ttnn.embedding(bufs["tok4"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1), [1, 1, 4, self.args.dim])
         hx = ttnn.concat([emb4] * self.args.hc_count, dim=1, memory_config=L1)
@@ -2267,6 +2773,14 @@ class Qwen4Transformer:
             )
             ttnn.deallocate(hx)
             hx = hx_ple
+        qsa_dctx = None
+        if self._qsa_enabled:
+            use_sp, max_vg = qsa_key
+            qsa_dctx = (
+                self._cos_dev, self._sin_dev, bufs["pt4"], bufs["pos4"],
+                self._qsa_scratch, 4, use_sp, max_vg,
+                self._qsa_scratch.b2_mtp_slot_ids, [(0, 0b0011), (2, 0b1100)],
+            )
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
@@ -2278,6 +2792,7 @@ class Qwen4Transformer:
             hx, hn_next = self.layers[idx].decode_batched_verify_b2(
                 hx, cos4, sin4, bufs["pos4"], bufs["pt4"],
                 shadow_rec=sr, shadow_conv=sc, hn_in=hn_next, next_attn_hc=next_hc,
+                qsa_decode_ctx=qsa_dctx,
             )
         ttnn.deallocate(cos4); ttnn.deallocate(sin4)
         ttnn.copy(hx, bufs["hx4_out"])
@@ -2292,12 +2807,20 @@ class Qwen4Transformer:
             rm_chunks.append(rm_ch)
         return rm_chunks
 
-    def _run_b2_mtp_draft_body(self, bufs: dict, mtp):
+    def _run_b2_mtp_draft_body(self, bufs: dict, mtp, qsa_key=(False, 0)):
         L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         emb2 = ttnn.reshape(ttnn.embedding(bufs["d_tok2"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1), [1, 1, 2, self.args.dim])
         cos2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
         sin2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
-        draft_h = mtp.forward_hidden_batched(emb2, bufs["d_hx2"], cos2, sin2, bufs["d_pos2"], bufs["d_pt2"], batch=2)
+        qsa_dctx_m = None
+        if self._qsa_enabled and getattr(mtp.layer, "qsa_indexer", None) is not None:
+            use_sp, max_vg = qsa_key
+            qsa_dctx_m = (
+                self._cos_dev, self._sin_dev, bufs["d_pt2"], bufs["d_pos2"],
+                self._qsa_scratch, 2, use_sp, max_vg,
+                self._qsa_scratch.batched_slot_ids[2], [(0, 0b0001), (1, 0b0010)],
+            )
+        draft_h = mtp.forward_hidden_batched(emb2, bufs["d_hx2"], cos2, sin2, bufs["d_pos2"], bufs["d_pt2"], batch=2, qsa_decode_ctx=qsa_dctx_m)
         ttnn.deallocate(emb2); ttnn.deallocate(cos2); ttnn.deallocate(sin2)
         draft_logits = self.lm_head.forward_draft_logits_device(draft_h, num_chunks=3)
         ttnn.deallocate(draft_h)
@@ -2333,36 +2856,41 @@ class Qwen4Transformer:
             self.init_batched_slots(max(4, self._batched_capacity))
         bufs = self._ensure_b2_mtp_bufs()
         self._bind_batched_gdn_states(True)
+        max_pos_b2 = max(int(positions[0]) + 1, int(positions[1]) + 1)
+        qsa_key = self._qsa_depth_bucket(max_pos_b2) if self._qsa_enabled else (False, 0)
         try:
-            if use_trace and bufs["v_trace_id"] is None:
+            if use_trace and (bufs["v_trace_id"] is None or (self._qsa_enabled and bufs.get("qsa_key") != qsa_key)):
                 if (
                     getattr(self, "_trace_captured", False)
                     or getattr(self, "_v2_trace_captured", False)
                     or getattr(self, "_v2s_trace_captured", False)
+                    or getattr(self, "_v2g_trace_captured", False)
                     or getattr(self, "_v3_trace_captured", False)
                     or bool(getattr(self, "_batched_traces", None))
+                    or bufs["v_trace_id"] is not None
                 ):
                     self.release_traces()
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((4,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4"])
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((2,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2"])
-                wc = self._run_b2_mtp_verify_body(bufs)
-                wd = self._run_b2_mtp_draft_body(bufs, mtp)
+                wc = self._run_b2_mtp_verify_body(bufs, qsa_key)
+                wd = self._run_b2_mtp_draft_body(bufs, mtp, qsa_key)
                 ttnn.synchronize_device(self.device)
                 for c in wc:
                     ttnn.deallocate(c)
                 ttnn.deallocate(wd)
                 vid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
-                    bufs["v_chunks"] = self._run_b2_mtp_verify_body(bufs)
+                    bufs["v_chunks"] = self._run_b2_mtp_verify_body(bufs, qsa_key)
                 finally:
                     ttnn.end_trace_capture(self.device, vid, cq_id=0)
                 bufs["v_trace_id"] = vid
                 did = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
-                    bufs["d_logits_rm"] = self._run_b2_mtp_draft_body(bufs, mtp)
+                    bufs["d_logits_rm"] = self._run_b2_mtp_draft_body(bufs, mtp, qsa_key)
                 finally:
                     ttnn.end_trace_capture(self.device, did, cq_id=0)
                 bufs["d_trace_id"] = did
+                bufs["qsa_key"] = qsa_key
                 bufs["rb_traces"] = {}
                 # Copy live slot [0,1] into shadows first so rb_traces warmup is a 100% identity no-op!
                 for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
@@ -2426,7 +2954,7 @@ class Qwen4Transformer:
                 ttnn.execute_trace(self.device, bufs["v_trace_id"], cq_id=0, blocking=False)
                 out_chunks = bufs["v_chunks"]
             else:
-                out_chunks = self._run_b2_mtp_verify_body(bufs)
+                out_chunks = self._run_b2_mtp_verify_body(bufs, qsa_key)
 
             if _prof:
                 ttnn.synchronize_device(self.device)
@@ -2448,19 +2976,25 @@ class Qwen4Transformer:
                 lg_cur = logits4_bf16[2 * s]
                 lg_dft = logits4_bf16[2 * s + 1]
                 if final_only_gens is not None and final_only_gens[s] is not None and specs is not None and specs[s] is not None:
-                    # Slot s has remaining == 1 (final token): sample 1 token with the exact same
-                    # top-256 + vLLM generator draw as solo try_fast_sample_topk so neither slot diverges.
-                    from models.demos.blackhole.qwen4.sampled_mtp import build_processed_dist_from_raw, sample_from_dist
+                    # Slot s has remaining == 1 (final token)
+                    from models.demos.blackhole.qwen4.sampled_mtp import (
+                        build_processed_dist_from_raw, gumbel_enabled, sample_from_dist, sample_gumbel_exact_from_raw,
+                    )
                     spec_s = specs[s]
                     p_set = prompt_sets[s] if prompt_sets is not None else None
                     o_cnt = output_counts_list[s] if output_counts_list is not None else None
-                    p0_ids, p0_probs, _ = build_processed_dist_from_raw(
-                        lg_cur, spec_s, prompt_set=p_set, output_counts=o_cnt, k_cand=256
-                    )
-                    gen_s = final_only_gens[s]
-                    gen_s = gen_s if isinstance(gen_s, torch.Generator) else None
-                    u_f = float(torch.rand(1, generator=gen_s).item())
-                    t0 = int(sample_from_dist(p0_ids, p0_probs, u_f))
+                    if gumbel_enabled():
+                        t0, _ = sample_gumbel_exact_from_raw(
+                            lg_cur, spec_s, pos_s, prompt_set=p_set, output_counts=o_cnt, k_cand=64
+                        )
+                    else:
+                        p0_ids, p0_probs, _ = build_processed_dist_from_raw(
+                            lg_cur, spec_s, prompt_set=p_set, output_counts=o_cnt, k_cand=256
+                        )
+                        gen_s = final_only_gens[s]
+                        gen_s = gen_s if isinstance(gen_s, torch.Generator) else None
+                        u_f = float(torch.rand(1, generator=gen_s).item())
+                        t0 = int(sample_from_dist(p0_ids, p0_probs, u_f))
                     em = [t0]
                     acc = 0
                     emitted_list.append(em)
@@ -2472,29 +3006,42 @@ class Qwen4Transformer:
                 elif specs is not None and specs[s] is not None:
                     from models.demos.blackhole.qwen4.sampled_mtp import (
                         P_ACCEPT, P_RESIDUAL, P_SAMPLE,
-                        build_processed_dist_from_raw, philox_uniform, sample_from_dist, speculative_accept_reject,
+                        build_processed_dist_from_raw, gumbel_enabled, philox_uniform,
+                        sample_from_dist, sample_gumbel_exact_from_raw, speculative_accept_reject,
                     )
                     spec_s = specs[s]
-                    q_ids, q_probs = q_dists[s]
                     p_set = prompt_sets[s] if prompt_sets is not None else None
                     o_cnt = output_counts_list[s] if output_counts_list is not None else None
-                    p0_ids, p0_probs, _ = build_processed_dist_from_raw(
-                        lg_cur, spec_s, prompt_set=p_set, output_counts=o_cnt, k_cand=256
-                    )
-                    u_acc = philox_uniform(spec_s.seed, pos_s, P_ACCEPT)
-                    u_res = philox_uniform(spec_s.seed, pos_s, P_RESIDUAL)
-                    acc_bool, t0 = speculative_accept_reject(
-                        int(d_tok), p0_ids, p0_probs, q_ids, q_probs, u_acc, u_res
-                    )
+                    _use_gumbel_s = gumbel_enabled()
+                    if _use_gumbel_s:
+                        t0, _ = sample_gumbel_exact_from_raw(
+                            lg_cur, spec_s, pos_s, prompt_set=p_set, output_counts=o_cnt, k_cand=64
+                        )
+                        acc_bool = (int(d_tok) == int(t0))
+                    else:
+                        q_ids, q_probs = q_dists[s]
+                        p0_ids, p0_probs, _ = build_processed_dist_from_raw(
+                            lg_cur, spec_s, prompt_set=p_set, output_counts=o_cnt, k_cand=256
+                        )
+                        u_acc = philox_uniform(spec_s.seed, pos_s, P_ACCEPT)
+                        u_res = philox_uniform(spec_s.seed, pos_s, P_RESIDUAL)
+                        acc_bool, t0 = speculative_accept_reject(
+                            int(d_tok), p0_ids, p0_probs, q_ids, q_probs, u_acc, u_res
+                        )
                     oc_next = dict(o_cnt) if (o_cnt and spec_s.has_penalties) else ({} if spec_s.has_penalties else None)
                     if oc_next is not None:
                         oc_next[t0] = oc_next.get(t0, 0) + 1
                     if acc_bool:
-                        p1_ids, p1_probs, _ = build_processed_dist_from_raw(
-                            lg_dft, spec_s, prompt_set=p_set, output_counts=oc_next, k_cand=256
-                        )
-                        u_bonus = philox_uniform(spec_s.seed, pos_s + 1, P_SAMPLE)
-                        t1 = sample_from_dist(p1_ids, p1_probs, u_bonus)
+                        if _use_gumbel_s:
+                            t1, _ = sample_gumbel_exact_from_raw(
+                                lg_dft, spec_s, pos_s + 1, prompt_set=p_set, output_counts=oc_next, k_cand=64
+                            )
+                        else:
+                            p1_ids, p1_probs, _ = build_processed_dist_from_raw(
+                                lg_dft, spec_s, prompt_set=p_set, output_counts=oc_next, k_cand=256
+                            )
+                            u_bonus = philox_uniform(spec_s.seed, pos_s + 1, P_SAMPLE)
+                            t1 = sample_from_dist(p1_ids, p1_probs, u_bonus)
                         em = [t0, t1]
                         acc = 1
                         if oc_next is not None:
@@ -2575,7 +3122,7 @@ class Qwen4Transformer:
                 ttnn.execute_trace(self.device, bufs["d_trace_id"], cq_id=0, blocking=False)
                 d_rm = bufs["d_logits_rm"]
             else:
-                d_rm = self._run_b2_mtp_draft_body(bufs, mtp)
+                d_rm = self._run_b2_mtp_draft_body(bufs, mtp, qsa_key)
             d_logits2 = ttnn.to_torch(d_rm).reshape(2, -1).contiguous()
             if not use_trace:
                 ttnn.deallocate(d_rm)
@@ -2586,14 +3133,25 @@ class Qwen4Transformer:
             next_drafts, next_q_dists = [], []
             for s in (0, 1):
                 if specs is not None and specs[s] is not None:
-                    from models.demos.blackhole.qwen4.sampled_mtp import P_DRAFT, build_processed_dist_from_raw, philox_uniform, sample_from_dist
-                    p_set = prompt_sets[s] if prompt_sets is not None else None
-                    q_ids, q_probs, _ = build_processed_dist_from_raw(
-                        d_logits2[s], specs[s], prompt_set=p_set, output_counts=out_counts_next_list[s], k_cand=256
+                    from models.demos.blackhole.qwen4.sampled_mtp import (
+                        P_DRAFT, build_processed_dist_from_raw, gumbel_enabled,
+                        philox_uniform, sample_from_dist, sample_gumbel_exact_from_raw,
                     )
-                    u_d = philox_uniform(specs[s].seed, next_pos_list[s], P_DRAFT)
-                    next_drafts.append(int(sample_from_dist(q_ids, q_probs, u_d)))
-                    next_q_dists.append((q_ids, q_probs))
+                    p_set = prompt_sets[s] if prompt_sets is not None else None
+                    if gumbel_enabled():
+                        nd, _ = sample_gumbel_exact_from_raw(
+                            d_logits2[s], specs[s], next_pos_list[s],
+                            prompt_set=p_set, output_counts=out_counts_next_list[s], k_cand=64,
+                        )
+                        next_drafts.append(int(nd))
+                        next_q_dists.append((torch.tensor([nd], dtype=torch.int64), torch.ones(1, dtype=torch.float32)))
+                    else:
+                        q_ids, q_probs, _ = build_processed_dist_from_raw(
+                            d_logits2[s], specs[s], prompt_set=p_set, output_counts=out_counts_next_list[s], k_cand=256
+                        )
+                        u_d = philox_uniform(specs[s].seed, next_pos_list[s], P_DRAFT)
+                        next_drafts.append(int(sample_from_dist(q_ids, q_probs, u_d)))
+                        next_q_dists.append((q_ids, q_probs))
                 else:
                     next_drafts.append(int(d_logits2[s].argmax().item()))
                     next_q_dists.append(None)

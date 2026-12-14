@@ -144,7 +144,7 @@ def _apply_partial_rope_exact(x, cos, sin, n_heads, batch, rope_dim=64):
     return result
 
 
-def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, verify_b2: bool = False):
+def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, verify_b2: bool = False, qsa_sparse_hook=None):
     """Return BF16 DRAM [1,1,B,2048]; inactive rows are exactly zero.
 
     No input ownership is transferred. The external paged K/V buffers alone
@@ -220,10 +220,14 @@ def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, 
         compute_with_storage_grid_size=ttnn.CoreCoord(8, 8),
         q_chunk_size=32, k_chunk_size=64, exp_approx_mode=False,
     )
+    if qsa_sparse_hook is not None:
+        sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = qsa_sparse_hook(attention.paged_kv_cache_key, attention.paged_kv_cache_value)
+    else:
+        sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = attention.paged_kv_cache_key, attention.paged_kv_cache_value, position_tensor, page_table
     if batch <= 2:
         output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-            q, attention.paged_kv_cache_key, attention.paged_kv_cache_value,
-            cur_pos_tensor=position_tensor, page_table_tensor=page_table,
+            q, sdpa_k, sdpa_v,
+            cur_pos_tensor=sdpa_pos, page_table_tensor=sdpa_pt,
             is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
             program_config=sdpa_cfg,
         )
@@ -234,10 +238,10 @@ def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, 
         for start in range(0, batch, 2):
             end = min(start + 2, batch)
             q_sub = ttnn.slice(q, (0, start, 0, 0), (1, end, heads, 256), memory_config=_DRAM)
-            pos_sub = ttnn.slice(position_tensor, (start,), (end,), memory_config=_DRAM)
-            pt_sub = ttnn.slice(page_table, (start, 0), (end, int(page_table.shape[1])), memory_config=_DRAM)
+            pos_sub = ttnn.slice(sdpa_pos, (start,), (end,), memory_config=_DRAM)
+            pt_sub = ttnn.slice(sdpa_pt, (start, 0), (end, int(sdpa_pt.shape[1])), memory_config=_DRAM)
             out_sub = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-                q_sub, attention.paged_kv_cache_key, attention.paged_kv_cache_value,
+                q_sub, sdpa_k, sdpa_v,
                 cur_pos_tensor=pos_sub, page_table_tensor=pt_sub,
                 is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
                 program_config=sdpa_cfg,

@@ -30,9 +30,29 @@ from models.demos.blackhole.qwen4.config import Qwen4ModelArgs
 from models.demos.blackhole.qwen4.model import Qwen4Transformer
 from models.demos.blackhole.qwen4.mtp import Qwen4MTPDrafter, load_qwen4_mtp_state_dict
 from models.demos.blackhole.qwen4.ple import HostNGramTable
+from models.demos.blackhole.qwen4.video_io import (
+    DECODE_CACHE,
+    get_video_limits,
+    install_video_safety_hooks,
+    max_video_pixels_for_context,
+    validate_video_pixel_budget,
+)
 from models.demos.blackhole.qwen4.vision import Qwen4VisionEncoder
 
 _BLOCK_SIZE = 64
+
+
+def _resolve_video_budget(kwargs: Mapping[str, object], max_model_len: int) -> tuple[int, int]:
+    """Extract (min_pixels, max_pixels) for video without letting image min_pixels/max_pixels bleed in."""
+    size = kwargs.get("size")
+    v_lo = kwargs.get("video_min_pixels")
+    v_hi = kwargs.get("video_max_pixels")
+    if isinstance(size, Mapping):
+        if v_lo is None and "shortest_edge" in size:
+            v_lo = size["shortest_edge"]
+        if v_hi is None and "longest_edge" in size:
+            v_hi = size["longest_edge"]
+    return validate_video_pixel_budget(v_lo, v_hi, max_model_len=max_model_len)
 
 
 class TT_Qwen4ProcessingInfo(Qwen3_5ProcessingInfo):
@@ -40,12 +60,16 @@ class TT_Qwen4ProcessingInfo(Qwen3_5ProcessingInfo):
         return self.ctx.get_hf_config()
 
     def get_supported_mm_limits(self) -> Mapping[str, Optional[int]]:
-        if os.environ.get("QWEN4_VISION", "0") != "1":
+        vis_on = os.environ.get("QWEN4_VISION", "0") == "1"
+        vid_on = os.environ.get("QWEN4_VIDEO", "0") == "1"
+        if not vis_on and not vid_on:
             return {"image": 0, "video": 0}
-        max_imgs = int(os.environ.get("QWEN4_VISION_MAX_IMAGES", "8"))
-        return {"image": max_imgs, "video": 0}
+        max_imgs = int(os.environ.get("QWEN4_VISION_MAX_IMAGES", "8")) if (vis_on or vid_on) else 0
+        max_vids = int(os.environ.get("QWEN4_VIDEO_MAX_VIDEOS", "4")) if vid_on else 0
+        return {"image": max_imgs, "video": max_vids}
 
     def get_image_processor(self, **kwargs):
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("video_min_pixels", "video_max_pixels")}
         if "min_pixels" not in kwargs and "size" not in kwargs:
             min_p = int(os.environ.get("QWEN4_VISION_MIN_PIXELS", "65536"))
             max_p = int(os.environ.get("QWEN4_VISION_MAX_PIXELS", "1048576"))
@@ -53,9 +77,184 @@ class TT_Qwen4ProcessingInfo(Qwen3_5ProcessingInfo):
             kwargs["max_pixels"] = max_p
         return super().get_image_processor(**kwargs)
 
+    def get_max_video_tokens(self, seq_len: int, mm_counts: Mapping[str, int]) -> int:
+        # Allow per-request / profile video_max_pixels up to the context-linked cap without
+        # tripping vLLM's 12,288-token default encoder cache ceiling (0 extra device DRAM).
+        if os.environ.get("QWEN4_VIDEO", "0") != "1":
+            return super().get_max_video_tokens(seq_len, mm_counts)
+        max_len = int(self.ctx.model_config.max_model_len)
+        return max(12288, min(seq_len, max_video_pixels_for_context(max_len) // 2048))
+
+
+class TT_Qwen4MultiModalProcessor(Qwen3VLMultiModalProcessor):
+    """Qwen4 multimodal processor matching upstream processing_qwen4.py token-for-token.
+
+    Key differences from stock vLLM Qwen3VLMultiModalProcessor:
+      1. Video PromptReplacement targets ``<|video_pad|>`` (NOT ``<|vision_start|><|video_pad|><|vision_end|>``),
+         preserving the outer ``<|vision_start|>``/``<|vision_end|>`` emitted by ``encoding_qwen4.py``
+         so expanded ``input_ids`` are 100% token-identical to upstream ``Qwen4VLProcessor``.
+      2. Cleanly isolates video pixel budget (``video_min_pixels`` / ``video_max_pixels`` /
+         ``QWEN4_VIDEO_*``, defaulting to upstream 4,096 / 25,165,824) from image ``min_pixels`` /
+         ``max_pixels`` and enforces the context-linked hard pixel cap (HTTP 400 on overflow).
+      3. Computes per-pair midpoint timestamps with exact upstream odd-frame padding and missing-fps=24.
+    """
+
+    def _call_hf_processor(
+        self,
+        prompt: str,
+        mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
+        tok_kwargs: Mapping[str, object],
+    ):
+        from transformers.feature_extraction_utils import BatchFeature
+        from transformers.video_utils import VideoMetadata
+
+        mm_data = dict(mm_data)
+        max_model_len = int(self.info.ctx.model_config.max_model_len)
+        base_mm_kwargs = {
+            k: v for k, v in mm_kwargs.items() if k not in ("video_min_pixels", "video_max_pixels")
+        }
+        processor = self.info.get_hf_processor(**base_mm_kwargs)
+
+        if videos := mm_data.pop("videos", []):
+            vid_lo, vid_hi = _resolve_video_budget(mm_kwargs, max_model_len=max_model_len)
+            video_grid_thw_lst = []
+            pixel_values_videos_lst = []
+
+            for item in videos:
+                video_array, metadata = item
+                video_mm_kwargs = {
+                    k: v
+                    for k, v in base_mm_kwargs.items()
+                    if k not in ("min_pixels", "max_pixels", "size")
+                }
+                video_mm_kwargs["size"] = {"shortest_edge": vid_lo, "longest_edge": vid_hi}
+                if "do_sample_frames" not in video_mm_kwargs:
+                    video_mm_kwargs["do_sample_frames"] = metadata.get("do_sample_frames", False)
+
+                meta_clean = {
+                    k: metadata[k]
+                    for k in metadata
+                    if k not in ("do_sample_frames", "video_sha256")
+                }
+                if meta_clean.get("fps") is None:
+                    meta_clean["fps"] = 24.0
+                vmeta = VideoMetadata(**meta_clean)
+
+                video_mm_data = {
+                    "videos": [[video_array]],
+                    "video_metadata": [[vmeta]],
+                }
+                video_outputs = super(Qwen3VLMultiModalProcessor, self)._call_hf_processor(
+                    prompt="<|vision_start|><|video_pad|><|vision_end|>",
+                    mm_data=video_mm_data,
+                    mm_kwargs=video_mm_kwargs,
+                    tok_kwargs=tok_kwargs,
+                )
+                input_ids = video_outputs.pop("input_ids")
+                video_placeholder = processor.tokenizer.batch_decode(input_ids)[0]
+                prompt = prompt.replace(
+                    "<|vision_start|><|video_pad|><|vision_end|>",
+                    video_placeholder,
+                    1,
+                )
+                video_grid_thw_lst.append(video_outputs["video_grid_thw"])
+                pixel_values_videos_lst.append(video_outputs["pixel_values_videos"])
+
+            video_outputs = dict(
+                pixel_values_videos=torch.cat(pixel_values_videos_lst),
+                video_grid_thw=torch.cat(video_grid_thw_lst),
+            )
+        else:
+            video_outputs = dict()
+
+        processed_outputs = super(Qwen3VLMultiModalProcessor, self)._call_hf_processor(
+            prompt=prompt,
+            mm_data=mm_data,
+            mm_kwargs=base_mm_kwargs,
+            tok_kwargs=tok_kwargs,
+        )
+        return BatchFeature(dict(processed_outputs, **video_outputs))
+
+    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
+
+        base_kwargs = {
+            k: v
+            for k, v in hf_processor_mm_kwargs.items()
+            if k not in ("video_min_pixels", "video_max_pixels")
+        }
+        hf_processor = self.info.get_hf_processor(**base_kwargs)
+        image_processor = self.info.get_image_processor(**base_kwargs)
+        tokenizer = self.info.get_tokenizer()
+        hf_config = self.info.get_hf_config()
+
+        video_token_id = int(hf_config.video_token_id)
+        vision_start_token_id = int(hf_config.vision_start_token_id)
+        vision_end_token_id = int(hf_config.vision_end_token_id)
+        merge_length = int(image_processor.merge_size) ** 2
+        temporal_patch_size = int(getattr(hf_processor.video_processor, "temporal_patch_size", 2))
+
+        def get_image_replacement_qwen4(item_idx: int):
+            out_item = out_mm_kwargs["image"][item_idx]
+            grid_thw = out_item["image_grid_thw"].data
+            num_tokens = int(grid_thw.prod()) // merge_length
+            return [hf_processor.image_token_id] * num_tokens
+
+        def get_video_replacement_qwen4(item_idx: int):
+            out_item = out_mm_kwargs["video"][item_idx]
+            grid_thw = out_item["video_grid_thw"].data
+            _, metadata = mm_items["video"][item_idx]
+
+            num_pairs = int(grid_thw[0])
+            frame_seqlen = int(grid_thw[1:].prod()) // merge_length
+
+            raw_indices = metadata.get("frames_indices") if isinstance(metadata, Mapping) else None
+            if raw_indices is None:
+                indices = list(range(num_pairs * temporal_patch_size))
+            else:
+                indices = list(raw_indices.tolist() if hasattr(raw_indices, "tolist") else raw_indices)
+            if len(indices) % temporal_patch_size != 0:
+                indices.extend(
+                    indices[-1] for _ in range(temporal_patch_size - len(indices) % temporal_patch_size)
+                )
+            v_fps = metadata.get("fps") if isinstance(metadata, Mapping) else None
+            if v_fps is None or float(v_fps) <= 0.0:
+                v_fps = 24.0
+            ts = [float(idx) / float(v_fps) for idx in indices]
+            timestamps = [
+                (ts[i] + ts[i + temporal_patch_size - 1]) / 2.0
+                for i in range(0, len(ts), temporal_patch_size)
+            ]
+            assert len(timestamps) == num_pairs, (
+                f"timestamps length ({len(timestamps)}) != grid_thw[0] ({num_pairs})"
+            )
+
+            placeholder: list[int] = []
+            for curr_time in timestamps:
+                ts_toks = tokenizer.encode(f"<{curr_time:.1f} seconds>", add_special_tokens=False)
+                placeholder.extend(ts_toks)
+                placeholder.append(vision_start_token_id)
+                placeholder.extend([video_token_id] * frame_seqlen)
+                placeholder.append(vision_end_token_id)
+            return PromptUpdateDetails.select_token_id(placeholder, video_token_id)
+
+        return [
+            PromptReplacement(
+                modality="image",
+                target=hf_processor.image_token,
+                replacement=get_image_replacement_qwen4,
+            ),
+            PromptReplacement(
+                modality="video",
+                target=hf_processor.video_token,
+                replacement=get_video_replacement_qwen4,
+            ),
+        ]
+
 
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor, info=TT_Qwen4ProcessingInfo, dummy_inputs=Qwen3VLDummyInputsBuilder
+    TT_Qwen4MultiModalProcessor, info=TT_Qwen4ProcessingInfo, dummy_inputs=Qwen3VLDummyInputsBuilder
 )
 class Qwen4ForCausalLM(SupportsMultiModal):
     """vLLM TT-plugin model wrapper for Qwen/Qwen4-35B-A3B on Blackhole P150."""
@@ -79,10 +278,15 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         max_model_len: int,
         max_num_seqs: int,
     ) -> int:
-        # Enlarged BFP8 paged-KV pool for multi-session prefix reuse (default 8,192 blocks = 524,288 tokens = 4x 131K).
-        default_blocks = 8192 if int(max_model_len) >= 131072 else max(4 * ((int(max_model_len) + _BLOCK_SIZE - 1) // _BLOCK_SIZE), 2048)
-        kv_blocks = int(os.environ.get("QWEN4_KV_NUM_BLOCKS", str(min(default_blocks, 8192))))
-        min_blocks = (int(max_model_len) + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+        # Enlarged BFP8 paged-KV pool for multi-session prefix reuse (default 8,192 blocks = 524,288 tokens;
+        # for max_model_len > 131072, reserve +1 for vLLM's null block 0 and round up to a 64-block multiple).
+        min_blocks = ((int(max_model_len) + _BLOCK_SIZE - 1) // _BLOCK_SIZE) + 1
+        if int(max_model_len) > 131072:
+            default_blocks = max(8192, ((min_blocks + 63) // 64) * 64)
+            kv_blocks = int(os.environ.get("QWEN4_KV_NUM_BLOCKS", str(default_blocks)))
+        else:
+            default_blocks = 8192 if int(max_model_len) >= 131072 else max(4 * ((int(max_model_len) + _BLOCK_SIZE - 1) // _BLOCK_SIZE), 2048)
+            kv_blocks = int(os.environ.get("QWEN4_KV_NUM_BLOCKS", str(min(default_blocks, 8192))))
         kv_blocks = max(kv_blocks, min_blocks)
         return kv_blocks * _BLOCK_SIZE
 
@@ -245,23 +449,37 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         vision_encoder = None
         tower_mode = ""
         mm_min_p = int(os.environ.get("QWEN4_VISION_MIN_PIXELS", "65536"))
-        if os.environ.get("QWEN4_VISION", "0") == "1":
+        vid_on = os.environ.get("QWEN4_VIDEO", "0") == "1"
+        vis_on = os.environ.get("QWEN4_VISION", "0") == "1" or vid_on
+        vlim = get_video_limits()
+        vid_min_p = vlim.default_min_pixels
+        vid_max_p = vlim.default_max_pixels
+        if vid_on:
+            install_video_safety_hooks()
+            vid_min_p, vid_max_p = validate_video_pixel_budget(
+                vid_min_p, vid_max_p, max_model_len=int(max_seq_len)
+            )
+        if vis_on:
             tower_mode = os.environ.get("QWEN4_VISION_MODE", "cpu_bf16")
             default_max_p = "4194304" if tower_mode.startswith("tt_") else "1048576"
             mm_max_p = int(os.environ.get("QWEN4_VISION_MAX_PIXELS", default_max_p))
             max_cache = int(os.environ.get("QWEN4_VISION_CACHE_ENTRIES", "32"))
+            max_cache_bytes = int(os.environ.get("QWEN4_VISION_CACHE_BYTES", str(384 * 1024 * 1024)))
             vision_encoder = Qwen4VisionEncoder(
                 ckpt_dir,
                 tower_mode=tower_mode,
                 max_cache_entries=max_cache,
+                max_cache_bytes=max_cache_bytes,
                 min_pixels=mm_min_p,
                 max_pixels=mm_max_p,
+                video_min_pixels=vid_min_p,
+                video_max_pixels=vid_max_p,
                 device=mesh_device,
             )
             logger.info(
-                f"[Qwen4 vLLM] Vision encoder enabled (mode={tower_mode}, "
+                f"[Qwen4 vLLM] Vision encoder enabled (mode={tower_mode}, video={vid_on}, "
                 f"load={vision_encoder.load_time_s:.2f}s, cache={max_cache}, "
-                f"pixels=[{mm_min_p}, {mm_max_p}])"
+                f"img_pixels=[{mm_min_p}, {mm_max_p}], vid_pixels=[{vid_min_p}, {vid_max_p}])"
             )
         else:
             mm_max_p = int(os.environ.get("QWEN4_VISION_MAX_PIXELS", "1048576"))
@@ -278,6 +496,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             tower_mode=tower_mode,
             mm_min_pixels=mm_min_p if vision_encoder is not None else 0,
             mm_max_pixels=mm_max_p if vision_encoder is not None else 0,
+            video_min_pixels=vid_min_p if vid_on else 0,
+            video_max_pixels=vid_max_p if vid_on else 0,
         )
         return cls(
             model, args, mesh_device, mtp=mtp, vision_encoder=vision_encoder,
@@ -470,17 +690,21 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 self.mtp.reset()
 
         vision_embeds_by_span = None
-        all_grid_thw = None
+        all_img_grid = None
+        all_vid_grid = None
         pv_list = kwargs.get("pixel_values")
         grid_list = kwargs.get("image_grid_thw")
+        mod_list = kwargs.get("mm_modalities")
         if self.vision_encoder is not None and pv_list and pv_list[0] is not None and grid_list and grid_list[0] is not None:
-            mm_meta0 = [(int(m[0]), int(m[1]), str(m[2])) for m in mm0] if mm0 else None
-            vision_embeds_by_span, all_grid_thw = self.vision_encoder.encode_request_images(
-                pv_list[0], grid_list[0], mm_items_meta=mm_meta0, skip_before=start_pos,
+            mm_meta0 = [tuple(m) for m in mm0] if mm0 else None
+            mods0 = mod_list[0] if (mod_list and mod_list[0] is not None) else None
+            vision_embeds_by_span, all_img_grid, all_vid_grid = self.vision_encoder.encode_request_mm(
+                pv_list[0], grid_list[0], modalities_list=mods0, mm_items_meta=mm_meta0, skip_before=start_pos,
             )
             logger.info(
                 f"[QWEN4_VISION] prefill seq_len={seq_len} start={start_pos} "
-                f"encoded_spans={len(vision_embeds_by_span)} stats={self.vision_encoder.stats}"
+                f"encoded_spans={len(vision_embeds_by_span)} stats={self.vision_encoder.stats} "
+                f"decode_stats={DECODE_CACHE.stats}"
             )
 
         snapshot_cb = None
@@ -497,13 +721,17 @@ class Qwen4ForCausalLM(SupportsMultiModal):
 
             snapshot_cb = _snapshot_cb
 
-        if start_pos > 0 and all_grid_thw is not None and vision_embeds_by_span:
-            model.rope.build_request_rope(input_ids, image_grid_thw=all_grid_thw)
+        has_any_grid = (all_img_grid is not None) or (all_vid_grid is not None)
+        if start_pos > 0 and has_any_grid and vision_embeds_by_span:
+            model.rope.build_request_rope(
+                input_ids, image_grid_thw=all_img_grid, video_grid_thw=all_vid_grid
+            )
         logits = model.prefill(
             input_ids, mtp=self.mtp, start_pos=start_pos, snapshot_cb=snapshot_cb,
             vision_embeds_by_span=vision_embeds_by_span,
-            image_grid_thw=(all_grid_thw if start_pos == 0 else None),
-            keep_staged_rope=(start_pos > 0 and all_grid_thw is not None and bool(vision_embeds_by_span)),
+            image_grid_thw=(all_img_grid if start_pos == 0 else None),
+            video_grid_thw=(all_vid_grid if start_pos == 0 else None),
+            keep_staged_rope=(start_pos > 0 and has_any_grid and bool(vision_embeds_by_span)),
         )  # [vocab_size] FP32
         out = logits.reshape(1, 1, -1)
         rope_deltas = torch.zeros(1, dtype=torch.long)
@@ -531,6 +759,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         mm_keys_list = kwargs.get("mm_keys")
         pv_list = kwargs.get("pixel_values")
         grid_list = kwargs.get("image_grid_thw")
+        mod_list = kwargs.get("mm_modalities")
 
         pt_cpu = page_table if isinstance(page_table, torch.Tensor) else ttnn.to_torch(page_table)
         if self.mtp is not None and REGISTRY.enabled:
@@ -589,16 +818,18 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 self._slot_prefill_pos.pop(slot, None)
 
             vision_embeds_u = None
-            all_grid_u = None
+            all_img_grid_u = None
+            all_vid_grid_u = None
             full_ids_rope_u = None
             if (
                 self.vision_encoder is not None
                 and pv_list and u < len(pv_list) and pv_list[u] is not None
                 and grid_list and u < len(grid_list) and grid_list[u] is not None
             ):
-                mm_meta_u = [(int(m[0]), int(m[1]), str(m[2])) for m in mm_u] if mm_u else None
-                vision_embeds_u, all_grid_u = self.vision_encoder.encode_request_images(
-                    pv_list[u], grid_list[u], mm_items_meta=mm_meta_u, skip_before=spos,
+                mm_meta_u = [tuple(m) for m in mm_u] if mm_u else None
+                mods_u = mod_list[u] if (mod_list and u < len(mod_list) and mod_list[u] is not None) else None
+                vision_embeds_u, all_img_grid_u, all_vid_grid_u = self.vision_encoder.encode_request_mm(
+                    pv_list[u], grid_list[u], modalities_list=mods_u, mm_items_meta=mm_meta_u, skip_before=spos,
                 )
                 if full_toks_mm and u < len(full_toks_mm) and full_toks_mm[u] is not None:
                     full_ids_rope_u = torch.tensor([full_toks_mm[u]], dtype=torch.long)
@@ -627,17 +858,21 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     payload, nbytes = model.capture_resume_state()
                     REGISTRY.put(full_ids_1d, spos, pt_list, payload, nbytes, mm=mm_u)
 
-            if spos > 0 and not is_chunk_cont and all_grid_u is not None and vision_embeds_u:
+            has_any_grid_u = (all_img_grid_u is not None) or (all_vid_grid_u is not None)
+            if spos > 0 and not is_chunk_cont and has_any_grid_u and vision_embeds_u:
                 rope_ids_u = full_ids_rope_u if full_ids_rope_u is not None else input_ids
-                model.rope.build_request_rope(rope_ids_u, image_grid_thw=all_grid_u)
+                model.rope.build_request_rope(
+                    rope_ids_u, image_grid_thw=all_img_grid_u, video_grid_thw=all_vid_grid_u
+                )
             next_tok_u = next_tokens[u] if (next_tokens is not None and u < len(next_tokens)) else None
             lg_u = model.prefill(
                 input_ids, mtp=self.mtp, start_pos=spos, snapshot_cb=snapshot_cb,
                 is_final=is_final, next_tok_for_mtp=next_tok_u,
                 vision_embeds_by_span=vision_embeds_u,
-                image_grid_thw=(all_grid_u if spos == 0 else None),
+                image_grid_thw=(all_img_grid_u if spos == 0 else None),
+                video_grid_thw=(all_vid_grid_u if spos == 0 else None),
                 full_ids_for_rope=full_ids_rope_u,
-                keep_staged_rope=(is_chunk_cont or (spos > 0 and all_grid_u is not None and bool(vision_embeds_u))),
+                keep_staged_rope=(is_chunk_cont or (spos > 0 and has_any_grid_u and bool(vision_embeds_u))),
             )
             model._slot_rope_deltas[slot] = int(getattr(model.rope, "rope_delta", 0))
             if is_final:
@@ -738,19 +973,28 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             from models.demos.blackhole.qwen4.sampled_mtp import (
                 P_DRAFT,
                 build_processed_dist_from_raw,
+                gumbel_enabled,
                 philox_uniform,
                 sample_from_dist,
+                sample_gumbel_exact_from_raw,
             )
 
             spec = self._request_to_spec(request)
             prompt_set = set(request.prompt) if (request.prompt is not None and spec.repetition_penalty != 1.0) else None
             output_counts = Counter(request.outputs) if (request.outputs and spec.has_penalties) else None
-            q_ids, q_probs, _ = build_processed_dist_from_raw(
-                prefill_draft_logits, spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
-            )
-            u_d = philox_uniform(spec.seed, int(first_position), P_DRAFT)
-            d0 = sample_from_dist(q_ids, q_probs, u_d)
-            qd = (q_ids, q_probs)
+            if gumbel_enabled():
+                d0, _ = sample_gumbel_exact_from_raw(
+                    prefill_draft_logits, spec, int(first_position),
+                    prompt_set=prompt_set, output_counts=output_counts, k_cand=64,
+                )
+                qd = (torch.tensor([d0], dtype=torch.int64), torch.ones(1, dtype=torch.float32))
+            else:
+                q_ids, q_probs, _ = build_processed_dist_from_raw(
+                    prefill_draft_logits, spec, prompt_set=prompt_set, output_counts=output_counts, k_cand=256
+                )
+                u_d = philox_uniform(spec.seed, int(first_position), P_DRAFT)
+                d0 = sample_from_dist(q_ids, q_probs, u_d)
+                qd = (q_ids, q_probs)
             if req_id is not None:
                 self._per_req_draft_dist[req_id] = qd
             if self.max_batch_size == 1 or slot in (None, 0):
@@ -821,8 +1065,16 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     f"(lm_head_mode={lm_mode}, T={spec.temperature}, top_k={spec.top_k}, "
                     f"top_p={spec.top_p}, rep={spec.repetition_penalty}, pres={spec.presence_penalty}, freq={spec.frequency_penalty})"
                 )
-            prompt_set = set(request.prompt) if (request.prompt is not None and spec.repetition_penalty != 1.0) else None
-            output_counts = Counter(request.outputs) if (request.outputs and spec.has_penalties) else None
+            from models.demos.blackhole.qwen4.sampled_mtp import gumbel_enabled
+            from models.demos.blackhole.qwen4.tile_gumbel import can_run_ondevice_gumbel
+            _pen_already_ondev = (
+                req_id is not None
+                and gumbel_enabled()
+                and can_run_ondevice_gumbel(spec)
+                and getattr(model, "_v2g_pen_state", None) == (req_id, int(model.seq_pos))
+            )
+            prompt_set = None if _pen_already_ondev else (set(request.prompt) if (request.prompt is not None and spec.repetition_penalty != 1.0) else None)
+            output_counts = None if _pen_already_ondev else (Counter(request.outputs) if (request.outputs and spec.has_penalties) else None)
             qd = self._per_req_draft_dist.get(req_id) if req_id is not None else self._last_draft_dist
             if qd is None:
                 qd = self._last_draft_dist
@@ -840,6 +1092,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 q_probs,
                 prompt_set=prompt_set,
                 output_counts=output_counts,
+                req_id=req_id,
                 use_trace=True,
             )
             next_qd = (next_q_ids, next_q_probs)
@@ -1125,6 +1378,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         repetition_penalty: torch.Tensor | None = None,
         prompt_tokens: torch.Tensor | None = None,
         output_tokens: torch.Tensor | None = None,
+        seeds: list[int] | None = None,
+        positions: list[int] | None = None,
     ) -> torch.Tensor | None:
         """Fast exact host sampler over top-K candidates (~0.05 ms vs ~13.5 ms full 248K).
 
@@ -1143,6 +1398,54 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             or self._has_active_logitsprocs(logitsprocs)
         ):
             return None
+
+        from models.demos.blackhole.qwen4.sampled_mtp import (
+            SamplingSpec,
+            gumbel_enabled,
+            sample_gumbel_exact_from_topk,
+        )
+        if gumbel_enabled() and seeds is not None and positions is not None:
+            from collections import Counter
+
+            is_bat = bool(payload.get("batched", False))
+            sz = int(temperature.shape[0])
+            V = int(payload["vocab_size"])
+            out_toks = []
+            for r in range(sz):
+                top_ids = payload["top_ids"][r] if is_bat else payload["top_ids"]
+                top_vals = payload["top_vals"][r] if is_bat else payload["top_vals"]
+                tail_upper = float(payload["tail_uppers"][r]) if is_bat else float(payload["tail_upper"])
+                rep = float(repetition_penalty[r].item()) if (not no_penalties and repetition_penalty is not None) else 1.0
+                pres = float(presence_penalty[r].item()) if (not no_penalties and presence_penalty is not None) else 0.0
+                freq = float(frequency_penalty[r].item()) if (not no_penalties and frequency_penalty is not None) else 0.0
+                temp = float(temperature[r].item())
+                tk = int(top_k[r].item())
+                tp = float(top_p[r].item())
+                row_spec = SamplingSpec(
+                    temperature=temp,
+                    top_k=tk,
+                    top_p=tp,
+                    min_p=0.0,
+                    repetition_penalty=rep,
+                    presence_penalty=pres,
+                    frequency_penalty=freq,
+                    seed=int(seeds[r]),
+                )
+                p_set = None
+                if row_spec.repetition_penalty != 1.0 and prompt_tokens is not None:
+                    p_set = {int(t) for t in prompt_tokens[r].tolist() if 0 <= int(t) < V}
+                o_cnts = None
+                if row_spec.has_penalties and output_tokens is not None:
+                    o_cnts = Counter(int(t) for t in output_tokens[r].tolist() if 0 <= int(t) < V)
+                tok = sample_gumbel_exact_from_topk(
+                    top_ids, top_vals, tail_upper, V, row_spec, int(positions[r]),
+                    prompt_set=p_set, output_counts=o_cnts,
+                )
+                if tok is None:
+                    return None
+                out_toks.append(int(tok))
+            self._last_topk_payload = None
+            return torch.tensor(out_toks, dtype=torch.int64)
 
         if payload.get("batched", False):
             sz = int(temperature.shape[0])

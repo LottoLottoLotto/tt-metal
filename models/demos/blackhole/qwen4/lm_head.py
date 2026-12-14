@@ -169,8 +169,10 @@ class Qwen4FastLMHead:
             packer_l1_acc=True,
         )
         from models.demos.blackhole.qwen36.tt.tile_argmax import TileArgmax
+        from .tile_gumbel import TileGumbelSampler
 
         self._tile_argmax = TileArgmax()
+        self._tile_gumbel = TileGumbelSampler(k_keep=64)
 
     def _argmax_logits(self, full_logits: ttnn.Tensor) -> ttnn.Tensor:
         rows = int(full_logits.shape[-2])
@@ -229,6 +231,72 @@ class Qwen4FastLMHead:
         for c in chunks:
             ttnn.deallocate(c)
         tok_id = self._tile_argmax(partial_logits)
+        ttnn.deallocate(partial_logits)
+        return tok_id
+
+    def forward_gumbel_device(
+        self,
+        h_last: ttnn.Tensor,
+        params: ttnn.Tensor,
+        pos_dev: ttnn.Tensor,
+        pen_table: ttnn.Tensor,
+    ) -> ttnn.Tensor:
+        """Run 1-call bank-packed dual-NoC LM head + on-device integer Gumbel-max sampler (Metal-traceable)."""
+        if self._packed_runner is not None:
+            full_logits = self._packed_runner(h_last)
+            tok_id = self._tile_gumbel(full_logits, params, pos_dev, pen_table, vocab_limit=self.vocab_size)
+            ttnn.deallocate(full_logits)
+            return tok_id
+        chunks = [
+            ttnn.matmul(
+                h_last,
+                w_chunk,
+                program_config=pc,
+                compute_kernel_config=self.compute_decode,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for w_chunk, pc in zip(self.chunks, self.chunk_pcs)
+        ]
+        full_logits = ttnn.concat(chunks, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for c in chunks:
+            ttnn.deallocate(c)
+        tok_id = self._tile_gumbel(full_logits, params, pos_dev, pen_table, vocab_limit=self.vocab_size)
+        ttnn.deallocate(full_logits)
+        return tok_id
+
+    def forward_gumbel_draft_device(
+        self,
+        h_last: ttnn.Tensor,
+        params: ttnn.Tensor,
+        pos_dev: ttnn.Tensor,
+        pen_table: ttnn.Tensor,
+        num_chunks: int = 3,
+    ) -> ttnn.Tensor:
+        """MTP draft on-device integer Gumbel-max sampler (1-call 98,304-vocab packed runner when available)."""
+        if getattr(self, "_packed_draft_runner", None) is not None:
+            logits = self._packed_draft_runner(h_last)
+            vlim = min(int(logits.shape[-1]), int(self.vocab_size))
+            tok_id = self._tile_gumbel(logits, params, pos_dev, pen_table, vocab_limit=vlim)
+            ttnn.deallocate(logits)
+            return tok_id
+        if self._packed_runner is not None:
+            return self.forward_gumbel_device(h_last, params, pos_dev, pen_table)
+        k = min(num_chunks, len(self.chunks))
+        chunks = [
+            ttnn.matmul(
+                h_last,
+                w_chunk,
+                program_config=pc,
+                compute_kernel_config=self.compute_decode,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for w_chunk, pc in zip(self.chunks[:k], self.chunk_pcs[:k])
+        ]
+        partial_logits = ttnn.concat(chunks, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for c in chunks:
+            ttnn.deallocate(c)
+        vlim = min(int(partial_logits.shape[-1]), int(self.vocab_size))
+        tok_id = self._tile_gumbel(partial_logits, params, pos_dev, pen_table, vocab_limit=vlim)
         ttnn.deallocate(partial_logits)
         return tok_id
 

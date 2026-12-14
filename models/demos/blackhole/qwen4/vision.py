@@ -364,14 +364,21 @@ class Qwen4VisionEncoder:
         *,
         tower_mode: str = "cpu_bf16",
         max_cache_entries: int = 32,
+        max_cache_bytes: int = 384 * 1024 * 1024,
         min_pixels: int = 65536,
         max_pixels: int = 1048576,
+        video_min_pixels: int = 4096,
+        video_max_pixels: int = 25165824,
         device=None,
     ):
         self.tower_mode = tower_mode
         self.min_pixels = int(min_pixels)
         self.max_pixels = int(max_pixels)
+        self.video_min_pixels = int(video_min_pixels)
+        self.video_max_pixels = int(video_max_pixels)
         self.max_cache_entries = max(0, int(max_cache_entries))
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
+        self._cur_cache_bytes = 0
         t0 = time.time()
         self.tower = Qwen4VisionTower.from_checkpoint(checkpoint_dir, dtype=torch.bfloat16)
         self.spatial_merge_size = self.tower.spatial_merge_size
@@ -486,3 +493,101 @@ class Qwen4VisionEncoder:
 
         all_grid = torch.cat(grids_all, dim=0) if grids_all else None
         return embeds_by_span, all_grid
+
+    def encode_request_mm(
+        self,
+        pixel_values_list: list[torch.Tensor | None],
+        grid_thw_list: list[torch.Tensor | None],
+        modalities_list: list[str] | None = None,
+        mm_items_meta: list[tuple] | None = None,
+        *,
+        skip_before: int = 0,
+    ) -> tuple[dict[tuple[int, int], torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
+        """Encode all image and video items of one request NOT covered by ``skip_before``.
+
+        Returns ``(embeds_by_span, all_image_grid_thw, all_video_grid_thw)``.
+        Each entry in ``embeds_by_span`` maps ``(offset, length) -> BF16 [N_pad_toks, 2048]``.
+        For images ``N_pad_toks == length``; for videos ``N_pad_toks < length`` because
+        per-frame-pair ``<t.x seconds><|vision_start|>...<|vision_end|>`` tokens are interleaved.
+        """
+        img_grids: list[torch.Tensor] = []
+        vid_grids: list[torch.Tensor] = []
+        embeds_by_span: dict[tuple[int, int], torch.Tensor] = {}
+        merge_sq = self.spatial_merge_size**2
+
+        for idx, (pv, g) in enumerate(zip(pixel_values_list, grid_thw_list)):
+            mod = modalities_list[idx] if (modalities_list is not None and idx < len(modalities_list)) else "image"
+            if g is None:
+                continue
+            g_1 = g.reshape(-1, 3).to(dtype=torch.long, device="cpu")
+            if mod == "video":
+                vid_grids.append(g_1)
+            else:
+                img_grids.append(g_1)
+            gt, gh, gw = int(g_1[0, 0].item()), int(g_1[0, 1].item()), int(g_1[0, 2].item())
+            n_toks = (gt * gh * gw) // merge_sq
+            if mm_items_meta is not None and idx < len(mm_items_meta):
+                m_entry = mm_items_meta[idx]
+                off, length, ident = int(m_entry[0]), int(m_entry[1]), str(m_entry[2])
+                extra_key = tuple(m_entry[3:]) if len(m_entry) > 3 else ()
+            else:
+                off, length, ident, extra_key = -1, n_toks, "", ()
+
+            # 1. Prefix-hit skip: item lies strictly inside the resumed prefix [0, skip_before).
+            if off >= 0 and (off + length) <= skip_before:
+                self.stats["prefix_skips"] += 1
+                continue
+
+            if mod == "video":
+                eff_lo, eff_hi = self.video_min_pixels, self.video_max_pixels
+            else:
+                eff_lo, eff_hi = self.min_pixels, self.max_pixels
+            cache_key = (
+                (mod, ident, gt, gh, gw, eff_lo, eff_hi, extra_key, self.tower_mode)
+                if ident
+                else None
+            )
+            emb = None
+            if cache_key is not None and self.max_cache_entries > 0:
+                with self._lock:
+                    hit = self._lru.get(cache_key)
+                    if hit is not None:
+                        self._lru.move_to_end(cache_key)
+                        emb = hit
+                        self.stats["cache_hits"] += 1
+
+            if emb is None:
+                if pv is None:
+                    raise RuntimeError(
+                        f"Missing pixel_values for uncached {mod} idx={idx} (off={off}, skip_before={skip_before})"
+                    )
+                ts = time.perf_counter()
+                if self._tt_tower is not None:
+                    emb = self._tt_tower.encode(pv.to(dtype=torch.bfloat16, device="cpu"), g_1).contiguous()
+                else:
+                    emb = self.tower(pv.to(dtype=torch.bfloat16, device="cpu"), g_1).contiguous()
+                dt_ms = (time.perf_counter() - ts) * 1000.0
+                self.stats["encodes"] += 1
+                self.stats["total_encode_ms"] += dt_ms
+                if cache_key is not None and self.max_cache_entries > 0:
+                    eb = int(emb.numel() * emb.element_size())
+                    if self.max_cache_bytes <= 0 or eb <= self.max_cache_bytes:
+                        with self._lock:
+                            old = self._lru.pop(cache_key, None)
+                            if old is not None:
+                                self._cur_cache_bytes -= int(old.numel() * old.element_size())
+                            self._lru[cache_key] = emb
+                            self._cur_cache_bytes += eb
+                            self._lru.move_to_end(cache_key)
+                            while (
+                                len(self._lru) > self.max_cache_entries
+                                or (self.max_cache_bytes > 0 and self._cur_cache_bytes > self.max_cache_bytes)
+                            ) and self._lru:
+                                _, ev = self._lru.popitem(last=False)
+                                self._cur_cache_bytes -= int(ev.numel() * ev.element_size())
+
+            embeds_by_span[(off, length)] = emb
+
+        all_img_grid = torch.cat(img_grids, dim=0) if img_grids else None
+        all_vid_grid = torch.cat(vid_grids, dim=0) if vid_grids else None
+        return embeds_by_span, all_img_grid, all_vid_grid
