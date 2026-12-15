@@ -18,7 +18,15 @@ from models.demos.blackhole.qwen36.tt.weight_mapping import prepare_qwen35_moe_l
 class Qwen36MoE:
     """Single-P150 MoE with explicit concurrent decode and grouped prefill paths."""
 
-    def __init__(self, mesh_device, state_dict, args, tensor_cache_path=None):
+    def __init__(
+        self,
+        mesh_device,
+        state_dict,
+        args,
+        tensor_cache_path=None,
+        native_shared_layer_dir=None,
+        stream_cache_tag: str = "",
+    ):
         if getattr(args, "num_devices", 1) != 1:
             raise ValueError("Qwen36MoE requires one P150")
         self.max_batch_size = getattr(args, "max_batch_size", 1)
@@ -47,6 +55,14 @@ class Qwen36MoE:
         else:
             weights = prepare_qwen35_moe_layer(state_dict)
         cache_dir = Path(tensor_cache_path) / "moe" if tensor_cache_path is not None else None
+        native_sh_gu = None
+        native_sh_dn = None
+        if native_shared_layer_dir is not None:
+            _sh_dir = Path(native_shared_layer_dir)
+            native_sh_gu = _sh_dir / "shared_gate_up_slot_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+            native_sh_dn = _sh_dir / "shared_down_slot_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+            if not stream_cache_tag:
+                stream_cache_tag = "shgptq131k"
         self.experts = TTLocalMoEDecode(
             mesh_device,
             weights["gate_up"],
@@ -55,6 +71,9 @@ class Qwen36MoE:
             weights["shared_down"],
             top_k=args.num_experts_per_tok,
             cache_dir=cache_dir,
+            native_shared_gate_up_file=native_sh_gu,
+            native_shared_down_file=native_sh_dn,
+            stream_cache_tag=stream_cache_tag,
         )
         self.gate = TTLocalMoEGate(
             mesh_device,

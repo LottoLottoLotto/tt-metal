@@ -31,6 +31,7 @@ class Qwen4Transformer:
         state_dict=None,
         ple_table: HostNGramTable | None = None,
         native_experts_dir: str | Path | None = None,
+        native_shared_dir: str | Path | None = None,
         tensor_cache_path: str | Path | None = None,
         lm_head_mode: str = "bfp4:ram",
         lm_head_chunks: int = 8,
@@ -71,11 +72,31 @@ class Qwen4Transformer:
         self.rope = Qwen36RoPESetup(device, args)
 
         hc_tt_dtype = ttnn.bfloat4_b if hc_dtype == "bfp4" else ttnn.bfloat8_b
+        # Resolve calibrated GPTQ-BFP4 shared experts (if explicitly passed or present alongside checkpoint)
+        if native_shared_dir is None:
+            _env_sh = os.environ.get("QWEN4_NATIVE_SHARED")
+            if _env_sh:
+                native_shared_dir = _env_sh
+            elif (Path(args.checkpoint_dir).parent / "shared_bfp4_gptq_131k").is_dir():
+                native_shared_dir = Path(args.checkpoint_dir).parent / "shared_bfp4_gptq_131k"
+        self.native_shared_dir = Path(native_shared_dir) if native_shared_dir is not None else None
+        if self.native_shared_dir is not None:
+            print(
+                f"[WeightMapping] Native GPTQ-BFP4 shared experts enabled: {self.native_shared_dir} "
+                f"({args.n_layers * 2} entries, stream_cache_tag='shgptq131k')",
+                flush=True,
+            )
         # Decoder layers
         self.layers: list[Qwen4DecoderLayer] = []
         for idx in range(args.n_layers):
             layer = Qwen4DecoderLayer(
-                device, args, state_dict, idx, tensor_cache_path=self.cache_path, hc_weight_dtype=hc_tt_dtype
+                device,
+                args,
+                state_dict,
+                idx,
+                tensor_cache_path=self.cache_path,
+                hc_weight_dtype=hc_tt_dtype,
+                native_shared_dir=self.native_shared_dir,
             )
             self.layers.append(layer)
             if (idx + 1) % 8 == 0 or idx + 1 == args.n_layers:

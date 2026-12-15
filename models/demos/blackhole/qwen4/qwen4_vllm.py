@@ -422,7 +422,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         # Opt-in QWEN4_PLE_MMAP=1 for NVMe-mmap loading.
         os.environ.setdefault("QWEN4_PLE_MMAP", "0")
 
-        logger.info("[Qwen4 vLLM] Precision profile='default' (all-non-MoE BFP8 + 131K GPTQ BFP4 routed experts + BFP4 shared/MTP experts)")
+        logger.info("[Qwen4 vLLM] Precision profile='default' (all-non-MoE BFP8 + 131K GPTQ BFP4 routed & shared experts + BFP4 MTP experts)")
 
         raw_ckpt = (
             os.environ.get("MODEL_WEIGHTS_DIR")
@@ -447,6 +447,36 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 f"{ckpt_dir.parent}/experts_bfp4_gptq_131k). "
                 "Set QWEN4_ALLOW_EXPERT_FALLBACK=1 only for development/reference runs."
             )
+        native_shared = os.environ.get("QWEN4_NATIVE_SHARED")
+        if native_shared is None:
+            _cand_shared = ckpt_dir.parent / "shared_bfp4_gptq_131k"
+            if _cand_shared.is_dir():
+                native_shared = str(_cand_shared)
+        if os.environ.get("QWEN4_ALLOW_RTN_SHARED", "0") != "1":
+            if native_shared is None or not Path(native_shared).is_dir():
+                raise FileNotFoundError(
+                    f"Pre-quantized GPTQ BFP4 shared experts directory not found "
+                    f"(checked QWEN4_NATIVE_SHARED={os.environ.get('QWEN4_NATIVE_SHARED')!r} and "
+                    f"{ckpt_dir.parent}/shared_bfp4_gptq_131k). "
+                    "Set QWEN4_ALLOW_RTN_SHARED=1 only for development/reference runs."
+                )
+            _missing_shared = []
+            for _li in range(40):
+                for _fn in (
+                    "shared_gate_up_slot_dtype_BFLOAT4_B_layout_TILE.tensorbin",
+                    "shared_down_slot_dtype_BFLOAT4_B_layout_TILE.tensorbin",
+                ):
+                    if not (Path(native_shared) / f"layers.{_li}" / _fn).is_file():
+                        _missing_shared.append(f"layers.{_li}/{_fn}")
+            if _missing_shared:
+                raise FileNotFoundError(
+                    f"Pre-quantized GPTQ BFP4 shared experts incomplete in {native_shared}: "
+                    f"{len(_missing_shared)} missing files (first: {_missing_shared[0]}). "
+                    "Set QWEN4_ALLOW_RTN_SHARED=1 only for development/reference runs."
+                )
+        else:
+            if native_shared is not None and not Path(native_shared).is_dir():
+                native_shared = None
         tensor_cache = os.environ.get("QWEN4_TENSOR_CACHE")
         if tensor_cache is None and (ckpt_dir.parent / "tensor_cache").is_dir():
             tensor_cache = str(ckpt_dir.parent / "tensor_cache")
@@ -462,6 +492,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             args,
             ple_table=ple_table,
             native_experts_dir=native_experts,
+            native_shared_dir=native_shared,
             tensor_cache_path=tensor_cache,
             lm_head_mode=lm_head_mode,
             hc_dtype=hc_dtype,

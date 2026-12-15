@@ -48,6 +48,7 @@ class Qwen4DecoderLayer:
         layer_idx: int,
         tensor_cache_path=None,
         hc_weight_dtype: ttnn.DataType = ttnn.bfloat8_b,
+        native_shared_dir=None,
     ):
         self.device = device
         self.args = args
@@ -141,7 +142,15 @@ class Qwen4DecoderLayer:
 
         # MoE (256 experts top-8 + shared expert)
         mlp_state = _sub(state_dict, f"{prefix}.mlp")
-        self.feed_forward = Qwen36MoE(device, mlp_state, args, layer_cache)
+        _sh_layer_dir = (Path(native_shared_dir) / prefix) if native_shared_dir is not None else None
+        self.feed_forward = Qwen36MoE(
+            device,
+            mlp_state,
+            args,
+            layer_cache,
+            native_shared_layer_dir=_sh_layer_dir,
+            stream_cache_tag="shgptq131k" if _sh_layer_dir is not None else "",
+        )
 
     def reset_state(self):
         if self.ple is not None:

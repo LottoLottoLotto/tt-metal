@@ -148,6 +148,9 @@ class TTLocalMoEDecode:
         *,
         top_k: int = 8,
         cache_dir: str | Path | None = None,
+        native_shared_gate_up_file: str | Path | None = None,
+        native_shared_down_file: str | Path | None = None,
+        stream_cache_tag: str = "",
     ) -> None:
         self.mesh_device = mesh_device
         self.top_k = top_k
@@ -217,18 +220,37 @@ class TTLocalMoEDecode:
         # tile so the mask row stays tile aligned. The routed prefix is bit-identical.
         self.num_slots = self.num_experts + ttnn.TILE_SIZE
         self.shared_slot = self.num_experts
-        self.gate_up = self._append_slot(
-            self.gate_up, upload("shared_gate_up_slot", shared_gate_up[None, None], ttnn.bfloat4_b)
-        )
-        self.down = self._append_slot(self.down, upload("shared_down_slot", shared_down[None, None], ttnn.bfloat4_b))
+        if native_shared_gate_up_file is not None and native_shared_down_file is not None:
+            def _load_native_slot(path: str | Path, expected_shape: tuple[int, int, int, int]) -> ttnn.Tensor:
+                p = Path(path)
+                if not p.is_file():
+                    raise FileNotFoundError(f"Missing pre-quantized shared expert tensorbin: {p}")
+                t = ttnn.load_tensor(str(p), device=mesh_device)
+                if tuple(t.shape) != expected_shape:
+                    ttnn.deallocate(t)
+                    raise ValueError(f"Native shared expert {p} shape {tuple(t.shape)} != expected {expected_shape}")
+                if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
+                    t_dram = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(t)
+                    t = t_dram
+                return t
+            shared_gu_slot = _load_native_slot(native_shared_gate_up_file, (1, 1, self.hidden_size, packed_intermediate))
+            shared_dn_slot = _load_native_slot(native_shared_down_file, (1, 1, self.intermediate_size, self.hidden_size))
+        else:
+            shared_gu_slot = upload("shared_gate_up_slot", shared_gate_up[None, None], ttnn.bfloat4_b)
+            shared_dn_slot = upload("shared_down_slot", shared_down[None, None], ttnn.bfloat4_b)
+        self.gate_up = self._append_slot(self.gate_up, shared_gu_slot)
+        self.down = self._append_slot(self.down, shared_dn_slot)
         # Both expert projections stream from DRAM on the eight bank cores (device
         # profile, one layer: gate/up 36 us vs 52 us for sparse_matmul): the stacked slots
         # [0, experts] (the zero pad slots are never selected) are converted to the
         # per-bank column-major layout once and cached. Gate/up columns are interleaved
         # per bank so the SwiGLU fuses into the gate/up stream.
         stored = self.num_experts + 1
-        self.gate_up = self._bank_layout(self.gate_up, "gate_up_swiglu", stored, cache_root, interleave=True)
-        self.down = self._bank_layout(self.down, "down", stored, cache_root)
+        self.gate_up = self._bank_layout(
+            self.gate_up, "gate_up_swiglu", stored, cache_root, interleave=True, cache_tag=stream_cache_tag
+        )
+        self.down = self._bank_layout(self.down, "down", stored, cache_root, cache_tag=stream_cache_tag)
         self._gate_up_stream = GateUpSwiGLUStream(
             mesh_device,
             self.gate_up,
@@ -268,16 +290,23 @@ class TTLocalMoEDecode:
         )
 
     def _bank_layout(
-        self, stack: ttnn.Tensor, name: str, stored: int, cache_root: Path | None, interleave: bool = False
+        self,
+        stack: ttnn.Tensor,
+        name: str,
+        stored: int,
+        cache_root: Path | None,
+        interleave: bool = False,
+        cache_tag: str = "",
     ) -> ttnn.Tensor:
         """``[1, slots, K, N]`` -> streamed ``[stored*K, N]`` bank layout, freeing ``stack``.
 
         The conversion is a host round trip of ~0.5-1 GB per tensor, so the result is
-        cached; the cache key names the layout and the source shape."""
+        cached; the cache key names the layout, source shape, and optional provenance tag."""
         _, _, k, n = stack.shape
         banks = self.mesh_device.dram_grid_size().x
         memory_config = stream_weight_memory_config(self.mesh_device, stored * k, n)
-        cache = cache_root / f"{name}_stream_b{banks}_e{stored}_k{k}_n{n}.tensorbin" if cache_root else None
+        tag_sfx = f"_{cache_tag}" if cache_tag else ""
+        cache = cache_root / f"{name}_stream_b{banks}_e{stored}_k{k}_n{n}{tag_sfx}.tensorbin" if cache_root else None
         if cache is not None and cache.exists():
             ttnn.deallocate(stack)
             streamed = ttnn.load_tensor(str(cache), device=self.mesh_device)
