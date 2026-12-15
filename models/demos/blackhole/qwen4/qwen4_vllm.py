@@ -68,6 +68,39 @@ class TT_Qwen4ProcessingInfo(Qwen3_5ProcessingInfo):
         max_vids = int(os.environ.get("QWEN4_VIDEO_MAX_VIDEOS", "4")) if vid_on else 0
         return {"image": max_imgs, "video": max_vids}
 
+    def get_hf_processor(self, **kwargs: object):
+        # Under `tt-model serve`, vLLM receives the weights snapshot root as `model_config.model`
+        # while `preprocessor_config.json` and `video_preprocessor_config.json` live under
+        # `--hf-config-path` (`.../hf`). Prefer `hf_config_path` when set so `get_hf_processor`,
+        # `get_image_processor`, and `get_video_processor` all resolve from `.../hf`.
+        hf_cfg_path = getattr(self.ctx.model_config, "hf_config_path", None)
+        if hf_cfg_path and hf_cfg_path != self.ctx.model_config.model:
+            from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+            from vllm.tokenizers.mistral import MistralTokenizer
+            from vllm.transformers_utils.processor import (
+                _merge_mm_kwargs,
+                cached_get_processor_without_dynamic_kwargs,
+            )
+
+            tokenizer = self.ctx.tokenizer
+            if isinstance(tokenizer, MistralTokenizer):
+                tokenizer = tokenizer.transformers_tokenizer
+            use_fast = kwargs.pop("use_fast", True)
+            return cached_get_processor_without_dynamic_kwargs(
+                hf_cfg_path,
+                revision=self.ctx.model_config.revision,
+                trust_remote_code=self.ctx.model_config.trust_remote_code,
+                processor_cls=Qwen3VLProcessor,
+                tokenizer=tokenizer,
+                **_merge_mm_kwargs(
+                    self.ctx.model_config,
+                    Qwen3VLProcessor,
+                    use_fast=use_fast,
+                    **kwargs,
+                ),
+            )
+        return super().get_hf_processor(**kwargs)
+
     def get_image_processor(self, **kwargs):
         kwargs = {k: v for k, v in kwargs.items() if k not in ("video_min_pixels", "video_max_pixels")}
         if "min_pixels" not in kwargs and "size" not in kwargs:
