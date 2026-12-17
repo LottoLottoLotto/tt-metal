@@ -6,6 +6,8 @@
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
@@ -71,6 +73,66 @@ void mm(uint32_t a, uint32_t b, uint32_t out, uint32_t Mt, uint32_t Kt, uint32_t
         }
     }
     cb_push_back(out, Mt * Nt);
+}
+
+void compute_decay_f32(uint32_t g_cb, uint32_t bias_cb, uint32_t scale_cb, uint32_t out_f32, uint32_t out_bf16) {
+    // Broadcast BF16 scalars [0,0] across all 1024 elements first (lossless for BF16),
+    // then run full-tile FP32 SFPU softplus + mul + exp so out_f32 holds exact 23-bit FP32
+    // decay at every element (unpacked via UnpackToDestFp32).
+    cb_reserve_back(out_f32, 1);
+    cb_reserve_back(out_bf16, 1);
+    tile_regs_acquire();
+    reconfig_data_format_srca(g_cb);
+    unary_bcast_init<BroadcastType::SCALAR>(g_cb, out_f32);
+    unary_bcast<BroadcastType::SCALAR>(g_cb, 0, 0);
+    unary_bcast<BroadcastType::SCALAR>(bias_cb, 0, 1);
+    unary_bcast<BroadcastType::SCALAR>(scale_cb, 0, 2);
+    unary_bcast_uninit<BroadcastType::SCALAR>(g_cb);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    softplus_tile_init();
+    softplus_tile(0, 0x3F800000u, 0x3F800000u, 0x41A00000u);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 0);
+    exp_tile_init<false, false>();
+    exp_tile<false, false>(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(out_f32);
+    pack_tile(0, out_f32, 0);
+    pack_reconfig_data_format(out_bf16);
+    pack_tile(0, out_bf16, 0);
+    tile_regs_release();
+    cb_push_back(out_f32, 1);
+    cb_push_back(out_bf16, 1);
+}
+
+void ew_decay_add_sfpu(uint32_t state_cb, uint32_t decay_f32_cb, uint32_t outer_cb, uint32_t out_cb, uint32_t count) {
+    // Compute decay_f32 * S + outer in full 32-bit IEEE FP32 SFPU and round-to-nearest-even to BF16 once.
+    // Avoids Blackhole FPU ELWADD round-away-from-zero bias and BF16 decay truncation to 1.0.
+    cb_reserve_back(out_cb, count);
+    pack_reconfig_data_format(out_cb);
+    for (uint32_t i = 0; i < count; ++i) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(decay_f32_cb);
+        copy_tile_to_dst_init_short(decay_f32_cb);
+        copy_tile(decay_f32_cb, 0, 2);
+        reconfig_data_format_srca(state_cb);
+        copy_tile_to_dst_init_short(state_cb);
+        copy_tile(state_cb, i, 0);
+        copy_tile(outer_cb, i, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out_cb, i);
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, count);
 }
 
 void ew(uint32_t a, uint32_t b, uint32_t out, uint32_t count, bool subtract) {
@@ -313,20 +375,13 @@ void kernel_main() {
         sigmoid_one(cb_beta, cb_sum);
         wait(cb_sum, 1);
 
-        ew(cb_g, cb_decay_bias, cb_sq, 1, false);
-        wait(cb_sq, 1);
-        softplus_one(cb_sq, cb_inv);
-        wait(cb_inv, 1);
-        pop(cb_sq, 1);
-        scalar_mul(cb_inv, cb_decay_scale, cb_sq, 1);
-        wait(cb_sq, 1);
-        pop(cb_inv, 1);
-        exp_one(cb_sq, cb_decay);
+        compute_decay_f32(cb_g, cb_decay_bias, cb_decay_scale, cb_decay, cb_sq);
         wait(cb_decay, 1);
-        pop(cb_sq, 1);
+        wait(cb_sq, 1);
 
-        scalar_mul(current_state, cb_decay, cb_decayed, kv);
+        scalar_mul(current_state, cb_sq, cb_decayed, kv);
         wait(cb_decayed, kv);
+        pop(cb_sq, 1);
         // The decayed copy is now the only remaining consumer of this state.
         // On t=1 this releases cb_newstate before it is reused as the destination.
         pop(current_state, kv);
@@ -355,7 +410,7 @@ void kernel_main() {
 
         mm(cb_kcol, cb_delta_beta, cb_outer, Kt, 1, Vt);
         wait(cb_outer, kv);
-        ew(cb_decayed, cb_outer, cb_newstate, kv, false);
+        ew_decay_add_sfpu(current_state, cb_decay, cb_outer, cb_newstate, kv);
         wait(cb_newstate, kv);
         mm(cb_qnorm, cb_newstate, cb_out, 1, Kt, Vt);
         copy_tiles(cb_newstate, cb_final, kv);
@@ -435,17 +490,9 @@ void kernel_main() {
         wait(cb_sum, 1);
         Beta = cb_sum;
 
-        ew(cb_g, cb_decay_bias, cb_sq, 1, false);
-        wait(cb_sq, 1);
-        softplus_one(cb_sq, cb_inv);
-        wait(cb_inv, 1);
-        pop(cb_sq, 1);
-        scalar_mul(cb_inv, cb_decay_scale, cb_sq, 1);
-        wait(cb_sq, 1);
-        pop(cb_inv, 1);
-        exp_one(cb_sq, cb_decay);
+        compute_decay_f32(cb_g, cb_decay_bias, cb_decay_scale, cb_decay, cb_sq);
         wait(cb_decay, 1);
-        pop(cb_sq, 1);
+        wait(cb_sq, 1);
         pop(cb_decay_bias, 1);
         pop(cb_decay_scale, 1);
     } else {
@@ -453,8 +500,14 @@ void kernel_main() {
         wait(cb_decay, 1);
     }
 
-    scalar_mul(cb_state, cb_decay, cb_decayed, kv);
-    wait(cb_decayed, kv);
+    if constexpr (FUSED_FRONTEND) {
+        scalar_mul(cb_state, cb_sq, cb_decayed, kv);
+        wait(cb_decayed, kv);
+        pop(cb_sq, 1);
+    } else {
+        scalar_mul(cb_state, cb_decay, cb_decayed, kv);
+        wait(cb_decayed, kv);
+    }
 
     mm(K, cb_decayed, cb_vread, 1, Kt, Vt);
     wait(cb_vread, Vt);
@@ -480,7 +533,11 @@ void kernel_main() {
 
     mm(cb_kcol, cb_delta_beta, cb_outer, Kt, 1, Vt);
     wait(cb_outer, kv);
-    ew(cb_decayed, cb_outer, cb_newstate, kv, false);
+    if constexpr (FUSED_FRONTEND) {
+        ew_decay_add_sfpu(cb_state, cb_decay, cb_outer, cb_newstate, kv);
+    } else {
+        ew(cb_decayed, cb_outer, cb_newstate, kv, false);
+    }
     wait(cb_newstate, kv);
     mm(Q, cb_newstate, cb_out, 1, Kt, Vt);
     // Untilize the final state into row-major sticks, one tile row at a time, for the

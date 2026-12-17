@@ -125,22 +125,26 @@ class FusedVerifyOutput:
             ],
             config=ttnn.WriterConfigDescriptor(),
         )
+        rec_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        rec_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default for i in range(64)
+        ]
         compute = ttnn.KernelDescriptor(
             kernel_source=_RECURRENT + "compute/recurrent_gated_delta_rule.cpp",
             core_ranges=rec_set,
             compile_time_args=ct,
             defines=verify_defines,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
-            ),
+            config=rec_cfg,
         )
         tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
 
-        def cb(indices, tiles):
+        def cb(indices, tiles, fmt=ttnn.bfloat16, page=2048):
             return ttnn.CBDescriptor(
-                total_size=tiles * 2048,
+                total_size=tiles * page,
                 core_ranges=rec_set,
-                format_descriptors=[ttnn.CBFormatDescriptor(i, ttnn.bfloat16, 2048, tile) for i in indices],
+                format_descriptors=[ttnn.CBFormatDescriptor(i, fmt, page, tile) for i in indices],
             )
 
         recurrence_cbs = [cb((i,), n) for i, n in ((0, 4), (1, 4), (2, 4), (3, 1), (4, 1))]
@@ -157,7 +161,6 @@ class FusedVerifyOutput:
                 (22, 4),
                 (23, 16),
                 (24, 16),
-                (25, 1),
                 (6, 1),
                 (7, 1),
                 (26, 1),
@@ -168,6 +171,7 @@ class FusedVerifyOutput:
                 (31, 4),
             )
         )
+        recurrence_cbs.append(cb((25,), 1, ttnn.float32, 4096))
         cb_args = [
             ("cb_scaler", 3),
             ("cb_eps", 4),
