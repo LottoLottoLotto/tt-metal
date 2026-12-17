@@ -158,21 +158,27 @@ class FusedM1Output:
             ],
             config=ttnn.WriterConfigDescriptor(),
         )
+        compute_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        compute_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
         compute = ttnn.KernelDescriptor(
             kernel_source=str(_ROOT / "recurrent_overlap.cpp"),
             core_ranges=rec_set,
             compile_time_args=ct,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
-            ),
+            config=compute_cfg,
         )
         tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
 
-        def cb(indices, tiles):
+        def cb(indices, tiles, dtype=ttnn.bfloat16):
+            tb = 4096 if dtype == ttnn.float32 else 2048
             return ttnn.CBDescriptor(
-                total_size=tiles * 2048,
+                total_size=tiles * tb,
                 core_ranges=rec_set,
-                format_descriptors=[ttnn.CBFormatDescriptor(i, ttnn.bfloat16, 2048, tile) for i in indices],
+                format_descriptors=[ttnn.CBFormatDescriptor(i, dtype, tb, tile) for i in indices],
             )
 
         recurrence_cbs = [cb((i,), n) for i, n in ((0, 4), (1, 4), (2, 4), (3, 1), (4, 1))]
@@ -188,7 +194,6 @@ class FusedM1Output:
                 (22, 4),
                 (23, 16),
                 (24, 16),
-                (25, 1),
                 (6, 1),
                 (7, 1),
                 (26, 1),
@@ -199,6 +204,8 @@ class FusedM1Output:
                 (31, 4),
             )
         )
+        # Full IEEE FP32 broadcast decay tile (CB 25), unpacked via UnpackToDestFp32.
+        recurrence_cbs.append(cb((25,), 1, ttnn.float32))
         cb_args = [
             ("cb_scaler", 3),
             ("cb_eps", 4),

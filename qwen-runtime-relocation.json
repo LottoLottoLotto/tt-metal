@@ -1,46 +1,76 @@
 {
- "description": "Maps the Qwen3.8-27B P150 release image's install paths to a source install of the same runtime (set QWEN36_RUNTIME_RELOCATION to this file).  Every proof-bound file not listed under files must match the release digest byte for byte.",
- "runtime_root": "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/",
- "prefixes": {
-  "/home/container_app_user/tt-metal/": "metal:",
-  "/home/container_app_user/vllm/plugins/vllm-tt-plugin/src/vllm_tt_plugin/": "module:vllm_tt_plugin",
-  "/home/container_app_user/vllm/vllm/": "module:vllm"
- },
- "files": {
-  "/home/container_app_user/tt-metal/native_checkpoint.py": {
-   "release_sha256": "14138c43afd112ddc64ef943e361747d66cf6d43c29cf29b16dc2ef294f38719",
-   "sha256": "fc97b508a7aac784ecee6eed8844b2730e1b36ea63c00250bf0606805d49697e",
-   "reason": "SPDX header; relocatable runtime-support check; Hugging Face cache symlinks accepted by local_file; reload-proof directory (QWEN36_NATIVE_PROOFS) (this file)"
+  "description": "Maps the Qwen3.8-27B P150 release image's install paths to a source install of the same runtime (set QWEN36_RUNTIME_RELOCATION to this file).  Every proof-bound file not listed under files must match the release digest byte for byte.",
+  "runtime_root": "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/",
+  "prefixes": {
+    "/home/container_app_user/tt-metal/": "metal:",
+    "/home/container_app_user/vllm/plugins/vllm-tt-plugin/src/vllm_tt_plugin/": "module:vllm_tt_plugin",
+    "/home/container_app_user/vllm/vllm/": "module:vllm"
   },
-  "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/shared_serving.py": {
-   "release_sha256": "f8cd050e45cc8195680a194e4125a330754556bcaddc3944bbf963718dc49d35",
-   "sha256": "b6f685f34627a4d50dfcc661d26f9e21f85223685177e3ac0a561be10a41ef6c",
-   "reason": "comment only: an internal path removed"
-  },
-  "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/README.md": {
-   "release_sha256": "8ef5523ebcc274ccb9f5e84517ac9f5fbf52e83153167c9041ee5fa202fc2ac6",
-   "sha256": "768d0c19449accc1515cbdb21ca6bbddbcd81e8d153f05f567b12a8b9c44e5ef",
-   "reason": "documentation only: an internal path removed"
-  },
-  "/home/container_app_user/tt-metal/build/lib/_ttnn.so": {
-   "release_sha256": "72446dcea0b262582d070e63561247ada40f25dd850cf66e249769b669991333",
-   "sha256": null,
-   "reason": "compiled from this tree"
-  },
-  "/home/container_app_user/tt-metal/build/lib/_ttnncpp.so": {
-   "release_sha256": "12c7957c1301e88a62b17611c2cf7bfbcc3fd9d4d8a9da9add5ae1374c01133d",
-   "sha256": null,
-   "reason": "compiled from this tree"
-  },
-  "/home/container_app_user/tt-metal/build/lib/libtt_metal.so": {
-   "release_sha256": "850ba3d3343e19a6dd93bf159eabcb6d69267fae535aeaef7d2922a97907970c",
-   "sha256": null,
-   "reason": "compiled from this tree"
-  },
-  "/home/container_app_user/tt-metal/ttnn/ttnn/_ttnn.so": {
-   "release_sha256": "72446dcea0b262582d070e63561247ada40f25dd850cf66e249769b669991333",
-   "sha256": null,
-   "reason": "compiled from this tree"
+  "files": {
+    "/home/container_app_user/tt-metal/native_checkpoint.py": {
+      "release_sha256": "14138c43afd112ddc64ef943e361747d66cf6d43c29cf29b16dc2ef294f38719",
+      "sha256": "fc97b508a7aac784ecee6eed8844b2730e1b36ea63c00250bf0606805d49697e",
+      "reason": "SPDX header; relocatable runtime-support check; Hugging Face cache symlinks accepted by local_file; reload-proof directory (QWEN36_NATIVE_PROOFS) (this file)"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/shared_serving.py": {
+      "release_sha256": "f8cd050e45cc8195680a194e4125a330754556bcaddc3944bbf963718dc49d35",
+      "sha256": "b6f685f34627a4d50dfcc661d26f9e21f85223685177e3ac0a561be10a41ef6c",
+      "reason": "comment only: an internal path removed"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/README.md": {
+      "release_sha256": "8ef5523ebcc274ccb9f5e84517ac9f5fbf52e83153167c9041ee5fa202fc2ac6",
+      "sha256": "768d0c19449accc1515cbdb21ca6bbddbcd81e8d153f05f567b12a8b9c44e5ef",
+      "reason": "documentation only: an internal path removed"
+    },
+    "/home/container_app_user/tt-metal/build/lib/_ttnn.so": {
+      "release_sha256": "72446dcea0b262582d070e63561247ada40f25dd850cf66e249769b669991333",
+      "sha256": null,
+      "reason": "compiled from this tree"
+    },
+    "/home/container_app_user/tt-metal/build/lib/_ttnncpp.so": {
+      "release_sha256": "12c7957c1301e88a62b17611c2cf7bfbcc3fd9d4d8a9da9add5ae1374c01133d",
+      "sha256": null,
+      "reason": "compiled from this tree"
+    },
+    "/home/container_app_user/tt-metal/build/lib/libtt_metal.so": {
+      "release_sha256": "850ba3d3343e19a6dd93bf159eabcb6d69267fae535aeaef7d2922a97907970c",
+      "sha256": null,
+      "reason": "compiled from this tree"
+    },
+    "/home/container_app_user/tt-metal/ttnn/ttnn/_ttnn.so": {
+      "release_sha256": "72446dcea0b262582d070e63561247ada40f25dd850cf66e249769b669991333",
+      "sha256": null,
+      "reason": "compiled from this tree"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/gdn/m1/recurrent_overlap.cpp": {
+      "release_sha256": "e4045c477a76dc131f72384f7f98941dfcd57ca95102341e321c667d3b4ac2a5",
+      "sha256": "5d0e260e74a1711cfa50f420d1d65a2704f301770dd9967eacd0fb6ebdbe6774",
+      "reason": "long-decode fix: FP32 decay + SFPU FP32 state-update accumulation with IEEE RNE typecast to BF16"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/gdn/fused_verify_output.py": {
+      "release_sha256": "be0f7183968547c8d0426bcfede71b61c4cb3f855ad239d8288d63c07583568b",
+      "sha256": "ab04c70908558a29bfa703096dc7d5b454da6f8061a80d080f61128e6848df31",
+      "reason": "long-decode fix: FP32 decay + SFPU FP32 state-update accumulation with IEEE RNE typecast to BF16"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/gdn/verify_recurrence_reader.cpp": {
+      "release_sha256": "000e7c0f53293499267e0bba98c976ea1ca4fe74aa9eb54a9a8efc055915ed28",
+      "sha256": "87dbeb8e6e211977337244c658a81c48cfee0dca77d90f9683dd42ba83282f60",
+      "reason": "long-decode fix: FP32 decay + SFPU FP32 state-update accumulation with IEEE RNE typecast to BF16"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/gdn/verify_recurrence_compute.cpp": {
+      "release_sha256": "e04362ca4ee83a0d8305df4ede233aa36a73af09ac1fe535013c5716a6459521",
+      "sha256": "95f456b38e730d219ceafdda969fe665d658f322864dd5d8624cfbd3774e60e5",
+      "reason": "long-decode fix: FP32 decay + SFPU FP32 state-update accumulation with IEEE RNE typecast to BF16"
+    },
+    "/home/container_app_user/tt-metal/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/compute/recurrent_gated_delta_rule.cpp": {
+      "release_sha256": "cda9d248e1946ff5c341acbcdfbe2fa5a549c276009b20821b05f8d98de12067",
+      "sha256": "2be1d56afd3f0a8df52712db76642d4d4e30f0a63a82aabe6be181f984120f1c",
+      "reason": "long-decode fix: FP32 decay + SFPU FP32 state-update accumulation with IEEE RNE typecast to BF16"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/gdn/m1/fused_output.py": {
+      "release_sha256": "bc197a97a1843575439c62a58e19b5be872f1a81ca01ead37ec919951e230e4c",
+      "sha256": "d46321423f5a6812058f8cff3597e7d8a54fe66d8dfdde6e381ce5984e487286",
+      "reason": "long-decode fix: FP32 decay CB + UnpackToDestFp32 unified with verify path for bit-exact M1==verify"
+    }
   }
- }
 }

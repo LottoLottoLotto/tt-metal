@@ -17,7 +17,7 @@
 #include "api/tensor/noc_traits.h"
 
 constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4, cb_state = 5;
-constexpr uint32_t cb_decay_bias = 6, cb_decay_scale = 7, cb_ones = 26;
+constexpr uint32_t cb_decay_bias = 6, cb_decay_scale = 7, cb_decay = 25, cb_ones = 26;
 constexpr uint32_t cb_qall = 8, cb_kall = 9, cb_qnall = 10, cb_knall = 11, cb_stage = 12;
 constexpr uint32_t cb_gall = 13, cb_ball = 14, cb_biasall = 15, cb_dall = 30, cb_sall = 31;
 
@@ -212,7 +212,7 @@ void kernel_main() {
     const uint32_t head_tiles = (BH + 31) / 32;
     const uint32_t head_tile = h / 32;
     const uint32_t head_row = h % 32;
-    CircularBuffer q_cb(cb_q), k_cb(cb_k), v_cb(cb_v), g_cb(cb_g), beta_cb(cb_beta);
+    CircularBuffer q_cb(cb_q), k_cb(cb_k), v_cb(cb_v), g_cb(cb_g), beta_cb(cb_beta), decay_cb(cb_decay);
     // Every row's q/k is gathered once into multi-row tiles (row t = token t) that compute
     // normalizes in one pass (row-independent arithmetic). Row t of the normalized tiles
     // is then copied into row 0 of zeroed per-token operands, exactly the one-row layout
@@ -295,6 +295,18 @@ void kernel_main() {
         auto* dst = reinterpret_cast<volatile uint16_t*>(one.get_write_ptr());
         dst[0] = src[row_offset(token, 0) / sizeof(uint16_t)];
     };
+    // Full IEEE FP32 decay at (token, 0) of cb_dall -> BF16 (0, 0) of cb_g + filled FP32 tile cb_decay.
+    auto hand_decay_f32 = [&](CircularBuffer& all_f32, CircularBuffer& g_bf16, CircularBuffer& dec_f32, uint32_t token) {
+        const auto* src = reinterpret_cast<volatile uint32_t*>(all_f32.get_read_ptr());
+        const uint32_t bits = src[row_offset(token, 0) / sizeof(uint16_t)];
+        const uint32_t rne = bits + 0x7FFFu + ((bits >> 16) & 1u);
+        reinterpret_cast<volatile uint16_t*>(g_bf16.get_write_ptr())[0] = static_cast<uint16_t>(rne >> 16);
+        const uint64_t pair = (static_cast<uint64_t>(bits) << 32) | static_cast<uint64_t>(bits);
+        auto* dst64 = reinterpret_cast<uint64_t*>(dec_f32.get_write_ptr());
+        for (uint32_t i = 0; i < 512; ++i) {
+            dst64[i] = pair;
+        }
+    };
     auto hand_row = [&](CircularBuffer& all, CircularBuffer& one, uint32_t token) {
         auto* src = reinterpret_cast<volatile uint64_t*>(all.get_read_ptr());
         auto* dst = reinterpret_cast<volatile uint64_t*>(one.get_write_ptr());
@@ -345,6 +357,7 @@ void kernel_main() {
         k_cb.reserve_back(Kt);
         v_cb.reserve_back(Vt);
         g_cb.reserve_back(1);
+        decay_cb.reserve_back(1);
         beta_cb.reserve_back(1);
         noc.async_write_zeros(q_cb, Kt * tile_bytes);
         noc.async_write_zeros(k_cb, Kt * tile_bytes);
@@ -364,7 +377,7 @@ void kernel_main() {
         }
         hand_row(qn_cb, q_cb, token);
         hand_row(kn_cb, k_cb, token);
-        hand_scalar(dn_cb, g_cb, token);
+        hand_decay_f32(dn_cb, g_cb, decay_cb, token);
         hand_scalar(sn_cb, beta_cb, token);
         #ifdef GROUP_ROWS
         reinterpret_cast<volatile uint32_t*>(g_cb.get_write_ptr())[8] = (fresh ? 1u : 0u) | (carry ? 2u : 0u);
@@ -377,6 +390,7 @@ void kernel_main() {
         k_cb.push_back(Kt);
         v_cb.push_back(Vt);
         g_cb.push_back(1);
+        decay_cb.push_back(1);
         beta_cb.push_back(1);
 #ifdef VERIFY_BULK_STATE
         if (token == 0) {

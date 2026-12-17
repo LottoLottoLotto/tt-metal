@@ -6,6 +6,8 @@
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
@@ -46,6 +48,67 @@ void mm(uint32_t a, uint32_t b, uint32_t out, uint32_t Mt, uint32_t Kt, uint32_t
         }
     }
     cb_push_back(out, Mt * Nt);
+}
+
+void ew_decay_add_sfpu(
+    uint32_t state_cb, uint32_t g_cb, uint32_t bias_cb, uint32_t scale_cb,
+    uint32_t outer_cb, uint32_t out_cb, uint32_t count) {
+    // Keep decay in full 23-bit IEEE FP32 inside DST and round-to-nearest-even to BF16 once.
+    cb_reserve_back(out_cb, count);
+    pack_reconfig_data_format(out_cb);
+    for (uint32_t i = 0; i < count; ++i) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(g_cb);
+        unary_bcast_init<BroadcastType::SCALAR>(g_cb, out_cb);
+        unary_bcast<BroadcastType::SCALAR>(g_cb, 0, 2);
+        unary_bcast<BroadcastType::SCALAR>(bias_cb, 0, 3);
+        unary_bcast<BroadcastType::SCALAR>(scale_cb, 0, 1);
+        unary_bcast_uninit<BroadcastType::SCALAR>(g_cb);
+        add_binary_tile_init();
+        add_binary_tile(2, 3, 2);
+        softplus_tile_init();
+        softplus_tile(2, 0x3F800000u, 0x3F800000u, 0x41A00000u);
+        mul_binary_tile_init();
+        mul_binary_tile(2, 1, 2);
+        exp_tile_init<false, false>();
+        exp_tile<false, false>(2);
+        reconfig_data_format_srca(state_cb);
+        copy_tile_to_dst_init_short(state_cb);
+        copy_tile(state_cb, i, 0);
+        copy_tile(outer_cb, i, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out_cb, i);
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, count);
+}
+
+void ew_add_sfpu(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t count) {
+    cb_reserve_back(out_cb, count);
+    pack_reconfig_data_format(out_cb);
+    reconfig_data_format_srca(a_cb);
+    copy_tile_to_dst_init_short(a_cb);
+    for (uint32_t i = 0; i < count; ++i) {
+        tile_regs_acquire();
+        copy_tile(a_cb, i, 0);
+        copy_tile(b_cb, i, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out_cb, i);
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, count);
 }
 
 void ew(uint32_t a, uint32_t b, uint32_t out, uint32_t count, bool subtract) {
@@ -308,7 +371,7 @@ void kernel_main() {
 
         mm(cb_kcol, cb_delta_beta, cb_outer, Kt, 1, Vt);
         wait(cb_outer, kv);
-        ew(cb_decayed, cb_outer, cb_newstate, kv, false);
+        ew_add_sfpu(cb_decayed, cb_outer, cb_newstate, kv);
         wait(cb_newstate, kv);
         mm(cb_qnorm, cb_newstate, cb_out, 1, Kt, Vt);
         copy_tiles(cb_newstate, cb_final, kv);
@@ -388,8 +451,7 @@ void kernel_main() {
         exp_one(cb_sq, cb_decay);
         wait(cb_decay, 1);
         pop(cb_sq, 1);
-        pop(cb_decay_bias, 1);
-        pop(cb_decay_scale, 1);
+        // cb_decay_bias & cb_decay_scale popped after ew_decay_add_sfpu
     } else {
         exp_one(cb_g, cb_decay);
         wait(cb_decay, 1);
@@ -422,7 +484,13 @@ void kernel_main() {
 
     mm(cb_kcol, cb_delta_beta, cb_outer, Kt, 1, Vt);
     wait(cb_outer, kv);
-    ew(cb_decayed, cb_outer, cb_newstate, kv, false);
+    if constexpr (FUSED_FRONTEND) {
+        ew_decay_add_sfpu(cb_state, cb_g, cb_decay_bias, cb_decay_scale, cb_outer, cb_newstate, kv);
+        pop(cb_decay_bias, 1);
+        pop(cb_decay_scale, 1);
+    } else {
+        ew_add_sfpu(cb_decayed, cb_outer, cb_newstate, kv);
+    }
     wait(cb_newstate, kv);
     mm(Q, cb_newstate, cb_out, 1, Kt, Vt);
     copy_tiles(cb_newstate, cb_final, kv);

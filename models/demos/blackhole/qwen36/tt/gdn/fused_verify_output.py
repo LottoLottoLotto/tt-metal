@@ -151,22 +151,28 @@ class FusedVerifyOutput:
             runtime_args=writer_args,
             config=ttnn.WriterConfigDescriptor(),
         )
+        compute_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        compute_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
         compute = ttnn.KernelDescriptor(
             kernel_source=_ROOT + "verify_recurrence_compute.cpp",
             core_ranges=rec_set,
             compile_time_args=ct,
             defines=verify_defines,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
-            ),
+            config=compute_cfg,
         )
         tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
 
-        def cb(indices, tiles):
+        def cb(indices, tiles, dtype=ttnn.bfloat16):
+            tb = 4096 if dtype == ttnn.float32 else 2048
             return ttnn.CBDescriptor(
-                total_size=tiles * 2048,
+                total_size=tiles * tb,
                 core_ranges=rec_set,
-                format_descriptors=[ttnn.CBFormatDescriptor(i, ttnn.bfloat16, 2048, tile) for i in indices],
+                format_descriptors=[ttnn.CBFormatDescriptor(i, dtype, tb, tile) for i in indices],
             )
 
         # Double-buffered row operands: the reader gathers row t+1 while compute runs row t.
@@ -185,8 +191,7 @@ class FusedVerifyOutput:
                 (21, 4),
                 (22, 4),
                 (23, 16),
-                (24, 16),
-                (25, 1),
+                (24, 32),
                 (6, 1),
                 (7, 1),
                 (26, 1),
@@ -199,14 +204,16 @@ class FusedVerifyOutput:
                 (10, 4),
                 (11, 4),
                 (12, 10),
-                # All-row g (13), beta (14), replicated decay bias (15); decay (30), sigmoid(beta) (31).
+                # All-row g (13), beta (14), replicated decay bias (15); sigmoid(beta) (31).
                 (13, 1),
                 (14, 1),
                 (15, 1),
-                (30, 1),
                 (31, 1),
             )
         )
+        # Full IEEE FP32 per-row decay (30) and per-token broadcast decay (25, double-buffered).
+        recurrence_cbs.append(cb((25,), 2, ttnn.float32))
+        recurrence_cbs.append(cb((30,), 1, ttnn.float32))
         cb_args = [
             ("cb_scaler", 3),
             ("cb_eps", 4),

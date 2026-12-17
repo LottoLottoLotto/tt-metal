@@ -6,6 +6,8 @@
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
@@ -51,6 +53,39 @@ void mm(uint32_t a, uint32_t b, uint32_t out, uint32_t Mt, uint32_t Kt, uint32_t
         }
     }
     cb_push_back(out, Mt * Nt);
+}
+
+void ew_decay_add_sfpu_dual(
+    uint32_t state_cb, uint32_t decay_f32_cb, uint32_t outer_cb,
+    uint32_t out_a, uint32_t out_b, uint32_t count) {
+    // Compute decay_f32 * S + outer in full 32-bit IEEE FP32 SFPU and round-to-nearest-even to BF16 once,
+    // packing the exact same rounded tile to both out_a (cb_newstate) and out_b (cb_final).
+    cb_reserve_back(out_a, count);
+    cb_reserve_back(out_b, count);
+    pack_reconfig_data_format(out_a);
+    for (uint32_t i = 0; i < count; ++i) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(decay_f32_cb);
+        copy_tile_to_dst_init_short(decay_f32_cb);
+        copy_tile(decay_f32_cb, 0, 2);
+        reconfig_data_format_srca(state_cb);
+        copy_tile_to_dst_init_short(state_cb);
+        copy_tile(state_cb, i, 0);
+        copy_tile(outer_cb, i, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out_a, i);
+        pack_tile(0, out_b, i);
+        tile_regs_release();
+    }
+    cb_push_back(out_a, count);
+    cb_push_back(out_b, count);
 }
 
 void ew(uint32_t a, uint32_t b, uint32_t out, uint32_t count, bool subtract) {
@@ -275,18 +310,33 @@ void kernel_main() {
     wait(cb_decay_scale, 1);
     wait(cb_gall, 1);
     wait(cb_biasall, 1);
-    ew(cb_gall, cb_biasall, cb_sq, 1, false);
-    wait(cb_sq, 1);
+    // Compute exp(softplus(g + bias) * scale) in a single FP32 DST pass into Float32 cb_dall.
+    cb_reserve_back(cb_dall, 1);
+    tile_regs_acquire();
+    reconfig_data_format_srca(cb_gall);
+    copy_tile_to_dst_init_short(cb_gall);
+    copy_tile(cb_gall, 0, 0);
+    copy_tile(cb_biasall, 0, 1);
+    reconfig_data_format_srca(cb_decay_scale);
+    unary_bcast_init<BroadcastType::SCALAR>(cb_decay_scale, cb_dall);
+    unary_bcast<BroadcastType::SCALAR>(cb_decay_scale, 0, 2);
+    unary_bcast_uninit<BroadcastType::SCALAR>(cb_decay_scale);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    softplus_tile_init();
+    softplus_tile(0, 0x3F800000u, 0x3F800000u, 0x41A00000u);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 0);
+    exp_tile_init<false, false>();
+    exp_tile<false, false>(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_dall);
+    pack_tile(0, cb_dall, 0);
+    tile_regs_release();
+    cb_push_back(cb_dall, 1);
     pop(cb_gall, 1);
     pop(cb_biasall, 1);
-    softplus_one(cb_sq, cb_inv);
-    wait(cb_inv, 1);
-    pop(cb_sq, 1);
-    scalar_mul(cb_inv, cb_decay_scale, cb_sq, 1);
-    wait(cb_sq, 1);
-    pop(cb_inv, 1);
-    exp_one(cb_sq, cb_dall);
-    pop(cb_sq, 1);
     wait(cb_ball, 1);
     sigmoid_one(cb_ball, cb_sall);
     pop(cb_ball, 1);
@@ -312,6 +362,7 @@ void kernel_main() {
         wait(cb_k, Kt);
         wait(cb_v, Vt);
         wait(cb_g, 1);
+        wait(cb_decay, 1);
         wait(cb_beta, 1);
         #ifdef GROUP_ROWS
         // Reader flags (word 8 of this row's cb_g tile): bit 0 the row starts a group from the
@@ -322,12 +373,10 @@ void kernel_main() {
             current_state = cb_state;
         }
         #endif
-        // cb_g carries this row's decay, cb_beta its sigmoid(beta), both at (0, 0).
+        // cb_g carries this row's BF16 decay (for v_read), cb_decay its FP32 decay tile.
         scalar_mul(current_state, cb_g, cb_decayed, kv);
         wait(cb_decayed, kv);
-        // The decayed copy is now the only remaining consumer of this state.
-        // On t=1 this releases cb_newstate before it is reused as the destination.
-        pop(current_state, kv);
+        // current_state is kept alive until ew_decay_add_sfpu_dual (cb_newstate is double-buffered).
 
         mm(cb_k, cb_decayed, cb_vread, 1, Kt, Vt);
         wait(cb_vread, Vt);
@@ -358,30 +407,10 @@ void kernel_main() {
 
         mm(cb_kcol, cb_delta_beta, cb_outer, Kt, 1, Vt);
         wait(cb_outer, kv);
-        // newstate = decayed + outer, packed twice from the same FP32 dest: the
-        // persistent next-row input and the candidate the writer streams out.
-        // Identical BF16 rounding to the former unpack/copy/repack of newstate.
-        cb_reserve_back(cb_newstate, kv);
-        cb_reserve_back(cb_final, kv);
-        pack_reconfig_data_format(cb_newstate);
-        reconfig_data_format(cb_decayed, cb_outer);
-        add_tiles_init(cb_decayed, cb_outer);
-        for (uint32_t i0 = 0; i0 < kv; i0 += 4) {
-            const uint32_t chunk = (kv - i0 < 4) ? (kv - i0) : 4;
-            tile_regs_acquire();
-            for (uint32_t j = 0; j < chunk; ++j) {
-                add_tiles(cb_decayed, cb_outer, i0 + j, i0 + j, j);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < chunk; ++j) {
-                pack_tile(j, cb_newstate, i0 + j);
-                pack_tile(j, cb_final, i0 + j);
-            }
-            tile_regs_release();
-        }
-        cb_push_back(cb_newstate, kv);
-        cb_push_back(cb_final, kv);
+        // newstate = decay_f32 * current_state + outer in FP32 SFPU, rounded once to BF16 and
+        // packed twice: the double-buffered next-row input and the candidate for the writer.
+        ew_decay_add_sfpu_dual(current_state, cb_decay, cb_outer, cb_newstate, cb_final, kv);
+        pop(current_state, kv);
         wait(cb_newstate, kv);
         mm(cb_q, cb_newstate, cb_out, 1, Kt, Vt);
 
@@ -389,6 +418,7 @@ void kernel_main() {
         pop(cb_k, Kt);
         pop(cb_v, Vt);
         pop(cb_g, 1);
+        pop(cb_decay, 1);
         pop(cb_beta, 1);
         pop(cb_decayed, kv);
         pop(cb_vread, Vt);
