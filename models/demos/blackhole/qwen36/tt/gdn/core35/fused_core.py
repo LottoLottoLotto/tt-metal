@@ -176,10 +176,14 @@ class FusedGdnCore:
             ],
             config=ttnn.WriterConfigDescriptor(),
         )
+        rec_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False)
+        rec_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default for i in range(64)
+        ]
         compute = ttnn.KernelDescriptor(
             kernel_source=_RECURRENT, core_ranges=rec_set, compile_time_args=ct, defines=verify,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False),
+            config=rec_cfg,
         )
         tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
 
@@ -197,8 +201,8 @@ class FusedGdnCore:
                    # Row-major state staging sized for every tile row: the reader never waits on compute.
                    rcb((8,), kv)]
         rec_cbs += [rcb((i,), n) for i, n in (
-            (16, vt), (18, kv), (19, vt), (20, vt), (21, vt), (22, kt), (23, kv), (24, kv), (25, 1),
-            (6, 1), (7, 1), (26, 1), (27, kt), (28, 1), (29, 1), (30, kt), (31, kt))]
+            (16, vt), (18, kv), (19, vt), (20, vt), (21, vt), (22, kt), (23, kv), (24, kv),
+            (6, 1), (7, 1), (26, 1), (27, kt), (28, 1), (29, 1), (30, kt), (31, kt))] + [ttnn.CBDescriptor(total_size=4096, core_ranges=rec_set, format_descriptors=[ttnn.CBFormatDescriptor(25, ttnn.float32, 4096, tile)])]
 
         # ---- output / frontend workers
 

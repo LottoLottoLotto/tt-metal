@@ -62,6 +62,29 @@ def _is_dram(tensor):
     return int(tensor.memory_config().buffer_type == ttnn.BufferType.DRAM)
 
 
+def _rec_compute_cfg():
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    cfg.unpack_to_dest_mode = [
+        ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default for i in range(64)
+    ]
+    return cfg
+
+
+def _cbs_rec(cores, sizes):
+    tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+    out = []
+    for idx, n in sizes:
+        if idx == 25:
+            out.append(ttnn.CBDescriptor(total_size=n * 4096, core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.float32, 4096, tile)]))
+        else:
+            out.append(ttnn.CBDescriptor(total_size=n * 2048, core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.bfloat16, 2048, tile)]))
+    return out
+
+
 def _cbs(cores, sizes):
     tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
     return [ttnn.CBDescriptor(total_size=count * 2048, core_ranges=cores,
@@ -165,8 +188,7 @@ class BatchedDecode:
                 ttnn.KernelDescriptor(kernel_source=_ROOT + "batched_recurrent_compute.cpp",
                     core_ranges=cores, compile_time_args=[4, 4, 1, _bits(1.0 / sqrt_k), _bits(1e-6)],
                     runtime_args=[(c, [args[2]]) for c, args in jobs],
-                    config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2,
-                                                       fp32_dest_acc_en=True, math_approx_mode=False)),
+                    config=_rec_compute_cfg()),
             ]
             # Fixed workspace per worker; no persistent state lives in these CBs. Operands
             # (0-4, 6-7) and the output row (16) are double-buffered; state rows in (8)
@@ -174,7 +196,7 @@ class BatchedDecode:
             sizes = ((0, 8), (1, 8), (2, 8), (3, 2), (4, 2), (5, 16), (6, 2), (7, 2), (8, 32), (9, 1),
                      (10, 3), (16, 8), (17, 16), (18, 16), (19, 4), (20, 4), (21, 4), (22, 4), (23, 16),
                      (24, 16), (25, 1), (26, 1), (27, 4), (28, 1), (29, 1), (30, 4), (31, 4))
-            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs(cores, sizes), semaphores=[])
+            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs_rec(cores, sizes), semaphores=[])
             self.recurrent_signature = signature
         ttnn.generic_op(tensors, self.recurrent_program)
 
@@ -340,11 +362,7 @@ class BatchedVerify2:
                     core_ranges=cores,
                     compile_time_args=[4, 4, 1, _bits(1.0 / sqrt_k), _bits(1e-6)],
                     runtime_args=[(c, [2 * args[2]]) for c, args in jobs],  # 2 steps (cur + dft) per pair
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.HiFi2,
-                        fp32_dest_acc_en=True,
-                        math_approx_mode=False,
-                    ),
+                    config=_rec_compute_cfg(),
                 ),
             ]
             # CB 11 (16 tiles = 32 KB) passes s1 from writer -> reader in L1 (unused by compute)
@@ -353,7 +371,7 @@ class BatchedVerify2:
                 (10, 3), (11, 16), (16, 8), (17, 16), (18, 16), (19, 4), (20, 4), (21, 4), (22, 4), (23, 16),
                 (24, 16), (25, 1), (26, 1), (27, 4), (28, 1), (29, 1), (30, 4), (31, 4),
             )
-            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs(cores, sizes), semaphores=[])
+            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs_rec(cores, sizes), semaphores=[])
             self.recurrent_signature = signature
         ttnn.generic_op(tensors, self.recurrent_program)
 
