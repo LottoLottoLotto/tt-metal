@@ -154,6 +154,10 @@ class BatchedDecode:
                                                                 positions)]
             writers = [(c, [*args, *writer_inputs]) for c, args in jobs]
             sqrt_k = struct.unpack("<f", struct.pack("<f", math.sqrt(128.0)))[0]
+            rec_cfg = ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False)
+            rec_cfg.unpack_to_dest_mode = [
+                ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default for i in range(64)]
             kernels = [
                 ttnn.KernelDescriptor(kernel_source=_ROOT + "batched_recurrent_reader.cpp",
                     core_ranges=cores, compile_time_args=[], runtime_args=readers,
@@ -165,16 +169,18 @@ class BatchedDecode:
                 ttnn.KernelDescriptor(kernel_source=_ROOT + "batched_recurrent_compute.cpp",
                     core_ranges=cores, compile_time_args=[4, 4, 1, _bits(1.0 / sqrt_k), _bits(1e-6)],
                     runtime_args=[(c, [args[2]]) for c, args in jobs],
-                    config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2,
-                                                       fp32_dest_acc_en=True, math_approx_mode=False)),
+                    config=rec_cfg),
             ]
             # Fixed workspace per worker; no persistent state lives in these CBs. Operands
             # (0-4, 6-7) and the output row (16) are double-buffered; state rows in (8)
             # hold two heads and out (17) one, so DRAM traffic overlaps neighbouring jobs.
             sizes = ((0, 8), (1, 8), (2, 8), (3, 2), (4, 2), (5, 16), (6, 2), (7, 2), (8, 32), (9, 1),
                      (10, 3), (16, 8), (17, 16), (18, 16), (19, 4), (20, 4), (21, 4), (22, 4), (23, 16),
-                     (24, 16), (25, 1), (26, 1), (27, 4), (28, 1), (29, 1), (30, 4), (31, 4))
-            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=_cbs(cores, sizes), semaphores=[])
+                     (24, 16), (26, 1), (27, 4), (28, 1), (29, 1), (30, 4), (31, 4))
+            cbs_rec = _cbs(cores, sizes) + [ttnn.CBDescriptor(
+                total_size=4096, core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(25, ttnn.float32, 4096, ttnn.TileDescriptor(ttnn.Tile((32, 32))))])]
+            self.recurrent_program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs_rec, semaphores=[])
             self.recurrent_signature = signature
         ttnn.generic_op(tensors, self.recurrent_program)
 
