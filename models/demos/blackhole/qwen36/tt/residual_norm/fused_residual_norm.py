@@ -132,6 +132,7 @@ class FusedResidualNorm:
                 elif cb.has_buffer():
                     raise ValueError(f"Unexpected pinned native norm CB: {indices}")
             native.cbs = cbs
+            del cbs, cb
             return native
         finally:
             ttnn.deallocate(metadata)
@@ -176,6 +177,7 @@ class FusedResidualNorm:
                 raise ValueError(f"Unexpected native RMSNorm kernel: {basename}")
             kernel.named_compile_time_args = list(kernel.named_compile_time_args) + extra
         native.kernels = kernels
+        del kernels, kernel
         if residual is None:
             return native
 

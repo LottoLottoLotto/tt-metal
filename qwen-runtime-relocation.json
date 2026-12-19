@@ -71,6 +71,11 @@
       "release_sha256": "bc197a97a1843575439c62a58e19b5be872f1a81ca01ead37ec919951e230e4c",
       "sha256": "d46321423f5a6812058f8cff3597e7d8a54fe66d8dfdde6e381ce5984e487286",
       "reason": "long-decode fix: FP32 decay CB + UnpackToDestFp32 unified with verify path for bit-exact M1==verify"
+    },
+    "/home/container_app_user/tt-metal/models/demos/blackhole/qwen36/tt/residual_norm/fused_residual_norm.py": {
+      "release_sha256": "2a36b30c84ddb6405ff6e669bdfdf0a715c70a8ab4404f46e7ea7e94a23014b4",
+      "sha256": "7b07279cb2e7da67d5642b15f92a50b20b494bd5ed14ce1cefed820c47e2d3d4",
+      "reason": "start-up stability fix: release stale nanobind reference_internal wrappers before KernelDescriptor allocation; no numerical change"
     }
   }
 }
