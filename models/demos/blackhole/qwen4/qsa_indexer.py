@@ -88,6 +88,27 @@ class Qwen4QSASharedScratch:
             torch.tensor([[1, 1, 2, 2]], dtype=torch.int32),
             dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
         )
+        # Constant tiles for 64-core TRISC-FPU prefill_write (~80 KB total in DRAM)
+        wavg = torch.zeros((1, 1, 32, 32), dtype=torch.bfloat16)
+        for g in range(8):
+            wavg[0, 0, g, g * 4 : g * 4 + 4] = 0.25
+        self.pf_wavg_tt = ttnn.from_torch(wavg, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM)
+        self.pf_scaler_tt = ttnn.from_torch(
+            torch.full((1, 1, 32, 32), 1.0 / 128.0, dtype=torch.float32),
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM,
+        )
+        self.pf_eps_tt = ttnn.from_torch(
+            torch.full((1, 1, 32, 32), 1e-6, dtype=torch.float32),
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM,
+        )
+        u16 = torch.arange(32768, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16)
+        e4 = u16.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).to(torch.bfloat16)
+        e4_u16 = e4.view(torch.uint16).to(torch.int32)
+        e4_u16[0x7F81:] = 0
+        self.pf_lut32k_tt = ttnn.from_torch(
+            e4_u16.to(torch.uint16).view(torch.bfloat16).reshape(32, 1024).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
+        )
 
 
 class Qwen4QSAIndexer:
@@ -96,34 +117,7 @@ class Qwen4QSAIndexer:
     def __init__(self, device, attn_state_dict, max_slots: int = 5):
         self.device = device
         self.max_slots = max_slots
-        DRAM = ttnn.DRAM_MEMORY_CONFIG
-
-        w_qk = attn_state_dict["indexer.index_qk_proj.weight"]  # [640, 2048] BF16
-        w_qn = attn_state_dict["indexer.q_layernorm.weight"]    # [128] BF16
-        w_kn = attn_state_dict["indexer.k_layernorm.weight"]    # [128] BF16
-
-        self.w_qk_tt = ttnn.from_torch(
-            w_qk.T.contiguous().unsqueeze(0).unsqueeze(0).to(torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM,
-        )
-        # Prefill only needs the K slice (cols 512..639 -> [2048, 128], 5x fewer FLOPs & no slice op!)
-        self.w_k_tt = ttnn.from_torch(
-            w_qk[512:, :].T.contiguous().unsqueeze(0).unsqueeze(0).to(torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM,
-        )
-        self.q_norm_w = ttnn.from_torch(
-            (1.0 + w_qn.float()).to(torch.bfloat16).reshape(1, 128).contiguous(),
-            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
-        )
-        self.k_norm_w = ttnn.from_torch(
-            (1.0 + w_kn.float()).to(torch.bfloat16).reshape(1, 128).contiguous(),
-            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
-        )
-        # Per-slot 4-token raw key ring [max_slots * 4, 128] BF16 RM in DRAM (4 KB/layer)
-        self.raw_k_ring = ttnn.from_torch(
-            torch.zeros((max_slots * 4, 128), dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
-        )
+        self._pf_fpu_cache = {}
         self.ckc_hifi4 = ttnn.WormholeComputeKernelConfig(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
@@ -131,6 +125,64 @@ class Qwen4QSAIndexer:
         )
         self.paged_idx_k_cache = None
         self.num_blocks = 0
+        self._device_materialized = False
+
+        # Keep CPU copies so lazy-QSA profiles can defer ALL device DRAM allocations
+        # until model.allocate_qsa_buffers() (after KV/MTP/warmup, preserving exact r8.0.1 DRAM layout).
+        self._w_qk_cpu = attn_state_dict["indexer.index_qk_proj.weight"].detach().cpu().contiguous()
+        self._w_qn_cpu = attn_state_dict["indexer.q_layernorm.weight"].detach().cpu().contiguous()
+        self._w_kn_cpu = attn_state_dict["indexer.k_layernorm.weight"].detach().cpu().contiguous()
+
+        self.w_qk_tt = None
+        self.w_k_tt = None
+        self.q_norm_w = None
+        self.k_norm_w = None
+        self.k_norm_w_tile = None
+        self.raw_k_ring = None
+
+        _defer = (
+            os.environ.get("QWEN4_QSA_DECODE") == "1"
+            and int(os.environ.get("QWEN4_QSA_THRESHOLD", "2052")) > 2052
+            and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"
+        )
+        if not _defer:
+            self.materialize_device_tensors()
+
+    def materialize_device_tensors(self):
+        if self._device_materialized:
+            return
+        DRAM = ttnn.DRAM_MEMORY_CONFIG
+        w_qk = self._w_qk_cpu
+        w_qn = self._w_qn_cpu
+        w_kn = self._w_kn_cpu
+        self.w_qk_tt = ttnn.from_torch(
+            w_qk.T.contiguous().unsqueeze(0).unsqueeze(0).to(torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self.w_k_tt = ttnn.from_torch(
+            w_qk[512:, :].T.contiguous().unsqueeze(0).unsqueeze(0).to(torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self.q_norm_w = ttnn.from_torch(
+            (1.0 + w_qn.float()).to(torch.bfloat16).reshape(1, 128).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self.k_norm_w = ttnn.from_torch(
+            (1.0 + w_kn.float()).to(torch.bfloat16).reshape(1, 128).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self.k_norm_w_tile = ttnn.from_torch(
+            (1.0 + w_kn.float()).to(torch.bfloat16).reshape(1, 1, 1, 128).expand(1, 1, 32, 128).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self.raw_k_ring = ttnn.from_torch(
+            torch.zeros((self.max_slots * 4, 128), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
+        )
+        self._w_qk_cpu = None
+        self._w_qn_cpu = None
+        self._w_kn_cpu = None
+        self._device_materialized = True
 
     def allocate_cache(self, num_blocks: int):
         if self.paged_idx_k_cache is not None and self.num_blocks == num_blocks:
@@ -150,6 +202,8 @@ class Qwen4QSAIndexer:
         return full[slot * 4 : slot * 4 + 4].clone().contiguous()
 
     def restore_ring(self, ring_cpu: torch.Tensor, slot: int = 0):
+        if not self._device_materialized or self.raw_k_ring is None:
+            return
         full = ttnn.to_torch(self.raw_k_ring)
         full[slot * 4 : slot * 4 + 4] = ring_cpu.to(torch.bfloat16)
         ttnn.copy_host_to_device_tensor(
@@ -184,6 +238,7 @@ class Qwen4QSAIndexer:
         chunk_start_pos: int,
         T_actual: int,
         slot_id: int = 0,
+        shared: Qwen4QSASharedScratch | None = None,
     ):
         """Project indexer K for a prefill chunk and write exact FP8-E4M3fn-quantized groups to paged_idx_k_cache."""
         assert self.paged_idx_k_cache is not None, "paged_idx_k_cache not allocated"
@@ -196,45 +251,145 @@ class Qwen4QSAIndexer:
         )
 
         n_groups = T_actual // 4
-        n_blocks = (n_groups + 15) // 16
         max_pages = int(page_table.shape[-1])
-
         grid = self.device.compute_with_storage_grid_size()
-        coords = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-        used = max(1, min(len(coords), max(1, n_blocks)))
-        cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords[:used]])
 
-        in_bytes = 256 + 8192 + 128 + 128 + 512 + 256 + max_pages * 4 + 256
-        cb0 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, in_bytes)])
-        cb1 = ttnn.CBDescriptor(total_size=4096, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.bfloat16, 1024)])
-        ct = [0, 1, max_pages]
-        for t in (k_tile, self.k_norm_w, cos_dev, sin_dev, page_table, self.paged_idx_k_cache, self.raw_k_ring):
-            ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        # Exact 220-worker dual-RISC soft-float kernel is default (512.0/512 top-512 vs CPU ref);
+        # TRISC-FPU path failed the top-512 overlap check (506.3/498 at 126K) so keep disabled by default.
+        if shared is not None and n_groups >= 8 and os.environ.get("QWEN4_QSA_PF_FPU", "0") == "1":
+            n_tr = (n_groups + 7) // 8
+            used = max(1, min(grid.x * grid.y, n_tr))
+            ckey = (used, max_pages)
+            cached = self._pf_fpu_cache.get(ckey)
+            if cached is None:
+                if used == 64 and grid.x >= 8 and grid.y >= 8:
+                    used_coords = [ttnn.CoreCoord(x, y) for y in range(8) for x in range(8)]
+                    cset = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))])
+                else:
+                    all_c = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+                    used_coords = all_c[:used]
+                    cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in used_coords])
+                cbs = [
+                    ttnn.CBDescriptor(total_size=4 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=1 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=4 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=1 * 4096, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.float32, 4096)]),
+                    ttnn.CBDescriptor(total_size=1 * 4096, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(4, ttnn.float32, 4096)]),
+                    ttnn.CBDescriptor(total_size=2 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(5, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=2 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(6, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=10752,    core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(7, ttnn.uint32, 10752)]),
+                    ttnn.CBDescriptor(total_size=4 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(8, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=1 * 4096, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(9, ttnn.float32, 4096)]),
+                    ttnn.CBDescriptor(total_size=1 * 4096, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(10, ttnn.float32, 4096)]),
+                    ttnn.CBDescriptor(total_size=4 * 4096, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(11, ttnn.float32, 4096)]),
+                    ttnn.CBDescriptor(total_size=4 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(12, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=2 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(13, ttnn.bfloat16, 2048)]),
+                    ttnn.CBDescriptor(total_size=65536 + 2048 + max_pages * 4 + 256, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(14, ttnn.uint32, 65536 + 2048 + max_pages * 4 + 256)]),
+                ]
+                ct_r = [0, 1, 2, 3, 4, 5, 6, 7]
+                for t in (k_tile, shared.pf_wavg_tt, self.k_norm_w_tile, shared.pf_scaler_tt, shared.pf_eps_tt, cos_dev, sin_dev, self.raw_k_ring):
+                    ct_r += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+                ct_c = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+                ct_w = [12, 14, max_pages]
+                for t in (page_table, self.paged_idx_k_cache, shared.pf_lut32k_tt):
+                    ct_w += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+                cached = (used_coords, cset, cbs, ct_r, ct_c, ct_w)
+                self._pf_fpu_cache[ckey] = cached
+            used_coords, cset, cbs, ct_r, ct_c, ct_w = cached
 
-        rt = []
-        base = n_blocks // used
-        rem = n_blocks % used
-        cur = 0
-        for i in range(used):
-            cnt = base + (1 if i < rem else 0)
-            rt.append((coords[i], [
-                k_tile.buffer_address(), self.k_norm_w.buffer_address(),
-                cos_dev.buffer_address(), sin_dev.buffer_address(),
-                page_table.buffer_address(), self.paged_idx_k_cache.buffer_address(),
-                self.raw_k_ring.buffer_address(),
-                cur, cur + cnt, n_groups, chunk_start_pos, T_actual, slot_id, i,
-            ]))
-            cur += cnt
+            k_a, wa_a, ga_a = k_tile.buffer_address(), shared.pf_wavg_tt.buffer_address(), self.k_norm_w_tile.buffer_address()
+            sc_a, ep_a, co_a, si_a, ri_a = shared.pf_scaler_tt.buffer_address(), shared.pf_eps_tt.buffer_address(), cos_dev.buffer_address(), sin_dev.buffer_address(), self.raw_k_ring.buffer_address()
+            pt_a, ca_a, lu_a = page_table.buffer_address(), self.paged_idx_k_cache.buffer_address(), shared.pf_lut32k_tt.buffer_address()
+            rt_r, rt_c, rt_w = [], [], []
+            base, rem, cur = n_tr // used, n_tr % used, 0
+            for i in range(used):
+                cnt = base + (1 if i < rem else 0)
+                c = used_coords[i]
+                rt_r.append((c, [k_a, wa_a, ga_a, sc_a, ep_a, co_a, si_a, ri_a, cur, cur + cnt, n_groups, chunk_start_pos, T_actual, slot_id, i]))
+                rt_c.append((c, [cnt]))
+                rt_w.append((c, [pt_a, ca_a, lu_a, cur, cur + cnt, n_groups, chunk_start_pos, T_actual, i]))
+                cur += cnt
+            ttnn.generic_op(
+                [k_tile, shared.pf_wavg_tt, self.k_norm_w_tile, shared.pf_scaler_tt, shared.pf_eps_tt, cos_dev, sin_dev, self.raw_k_ring, page_table, self.paged_idx_k_cache, shared.pf_lut32k_tt],
+                ttnn.ProgramDescriptor(
+                    kernels=[
+                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fpu_reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_r, runtime_args=rt_r, config=ttnn.ReaderConfigDescriptor()),
+                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fpu_compute.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_c, runtime_args=rt_c, config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False)),
+                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fpu_writer.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_w, runtime_args=rt_w, config=ttnn.WriterConfigDescriptor()),
+                    ],
+                    semaphores=[], cbs=cbs,
+                ),
+            )
+            ttnn.deallocate(k_tile)
+            return
 
-        kdesc = ttnn.KernelDescriptor(
-            kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cset, compile_time_args=ct, runtime_args=rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        )
+        # Exact 220-worker dual-RISC soft-float kernel with common_runtime_args + cached ProgramDescriptor
+        # (zero Python per-core loop, zero TensorAccessorArgs/Descriptor rebuild per chunk; bit-identical math).
+        used = max(1, min(grid.x * grid.y, max(1, (n_groups + 1) // 2)))
+        ckey = (used, n_groups, max_pages)
+        pf_cache = getattr(self, "_pf_fp_cache", None)
+        if pf_cache is None:
+            pf_cache = self._pf_fp_cache = {}
+        prog_desc = pf_cache.get(ckey)
+        if prog_desc is None:
+            coords = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+            num_workers = used * 2
+            if used == grid.x * grid.y:
+                cset = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+            else:
+                cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords[:used]])
+            in_bytes = 256 + 8192 + 512 + 512 + 512 + 256 + 1024 + max_pages * 4 + 256
+            cb0 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, in_bytes)])
+            cb1 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, in_bytes)])
+            acc_ct = []
+            for t in (k_tile, self.k_norm_w, cos_dev, sin_dev, page_table, self.paged_idx_k_cache, self.raw_k_ring):
+                acc_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            ct_br = [0, max_pages] + acc_ct
+            ct_nc = [1, max_pages] + acc_ct
+
+            rt_br, rt_nc = [], []
+            base = n_groups // num_workers
+            rem = n_groups % num_workers
+            cur = 0
+            for i in range(used):
+                w_br = i * 2
+                cnt_br = base + (1 if w_br < rem else 0)
+                rt_br.append((coords[i], [cur, cur + cnt_br, w_br]))
+                cur += cnt_br
+                w_nc = i * 2 + 1
+                cnt_nc = base + (1 if w_nc < rem else 0)
+                rt_nc.append((coords[i], [cur, cur + cnt_nc, w_nc]))
+                cur += cnt_nc
+
+            k_br = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset, compile_time_args=ct_br, runtime_args=rt_br,
+                common_runtime_args=[0] * 11,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            k_nc = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset, compile_time_args=ct_nc, runtime_args=rt_nc,
+                common_runtime_args=[0] * 11,
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            prog_desc = ttnn.ProgramDescriptor(kernels=[k_br, k_nc], semaphores=[], cbs=[cb0, cb1])
+            pf_cache[ckey] = prog_desc
+
+        common_rt = [
+            k_tile.buffer_address(), self.k_norm_w.buffer_address(),
+            cos_dev.buffer_address(), sin_dev.buffer_address(),
+            page_table.buffer_address(), self.paged_idx_k_cache.buffer_address(),
+            self.raw_k_ring.buffer_address(),
+            n_groups, chunk_start_pos, T_actual, slot_id,
+        ]
+        prog_desc.kernels[0].common_runtime_args = common_rt
+        prog_desc.kernels[1].common_runtime_args = common_rt
         ttnn.generic_op(
             [k_tile, self.k_norm_w, cos_dev, sin_dev, page_table, self.paged_idx_k_cache, self.raw_k_ring],
-            ttnn.ProgramDescriptor(kernels=[kdesc], semaphores=[], cbs=[cb0, cb1]),
+            prog_desc,
         )
         ttnn.deallocate(k_tile)
 
@@ -365,9 +520,51 @@ class Qwen4QSAIndexer:
             )
 
         # 2. Parallel deterministic radix top-512 select:
-        #    <= 32K (max_visible_groups <= 8192) or M == 4: 16c 1-level flat packed-uint16 (115 us @ 8K, 176 us @ 32K)
-        #    >  32K and M <= 3: 32c x 2-RISC (64 threads/row) 1-level flat packed-uint16 (235 us @ 64K, 268 us @ 131K)
-        if M <= 3 and max_visible_groups > 8192:
+        #    1-op L1-direct dual-RISC tree-reduced no-guess parallel radix (32c x 2R for M<=3 up to 262K; 24c x 2R for M=4 up to 196K).
+        #    Falls back to 32c_2r / 16c above that.
+        use_noguess_1op = (M <= 3 and max_visible_groups <= 65536) or (M == 4 and max_visible_groups <= 49152)
+        if use_noguess_1op and os.environ.get("QWEN4_QSA_TOPK_FAST", "1") == "1":
+            cores_per_row = 32 if M <= 3 else 24
+            ranges, rt_b, rt_n = [], [], []
+            for r in range(M):
+                row_coords = coords[r * cores_per_row : (r + 1) * cores_per_row]
+                for c in row_coords:
+                    ranges.append(ttnn.CoreRange(c, c))
+                phys = [self.device.worker_core_from_logical_core(c) for c in row_coords]
+                rp = phys[0]
+                for ci, c in enumerate(row_coords):
+                    lp = phys[(ci // 4) * 4]
+                    args_b = [
+                        shared.scores_dram.buffer_address(), shared.topk_groups.buffer_address(),
+                        pos_tensor.buffer_address(),
+                        r, ci, rp.x, rp.y, lp.x, lp.y,
+                    ]
+                    if ci == 0:
+                        args_b += [int(phys[k].x) | (int(phys[k].y) << 16) for k in range(1, cores_per_row)]
+                    rt_b.append((c, args_b))
+                    rt_n.append((c, [shared.scores_dram.buffer_address(), r, ci, rp.x, rp.y]))
+            cset_r = ttnn.CoreRangeSet(ranges)
+            cbs_r = [
+                ttnn.CBDescriptor(total_size=8192, core_ranges=cset_r, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 8192)]),
+                ttnn.CBDescriptor(total_size=278528, core_ranges=cset_r, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, 278528)]),
+                ttnn.CBDescriptor(total_size=12288, core_ranges=cset_r, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, 12288)]),
+            ]
+            sems_r = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cset_r, initial_value=0) for i in range(5)]
+            ct_b = [0, 1, 2, MAX_GROUPS, PAGE_FLOATS, cores_per_row, 0, 1, 2, 3, 4]
+            for t in (shared.scores_dram, shared.topk_groups, pos_tensor):
+                ct_b += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            ct_n = [0, 1, 2, MAX_GROUPS, PAGE_FLOATS, cores_per_row, 1, 3, 4] + list(ttnn.TensorAccessorArgs(shared.scores_dram).get_compile_time_args())
+            ttnn.generic_op(
+                [shared.scores_dram, shared.topk_groups, pos_tensor],
+                ttnn.ProgramDescriptor(
+                    kernels=[
+                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_radix_topk512_noguess_brisc.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset_r, compile_time_args=ct_b, runtime_args=rt_b, config=ttnn.ReaderConfigDescriptor()),
+                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_radix_topk512_noguess_ncrisc.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset_r, compile_time_args=ct_n, runtime_args=rt_n, config=ttnn.WriterConfigDescriptor()),
+                    ],
+                    semaphores=sems_r, cbs=cbs_r,
+                ),
+            )
+        elif M <= 3 and max_visible_groups > 8192:
             ranges, rt = [], []
             for r in range(M):
                 y0, y1 = r * 3, r * 3 + 2

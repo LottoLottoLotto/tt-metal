@@ -209,7 +209,12 @@ class Qwen4MTPDrafter:
         self.k_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.layer.attention.set_paged_kv_cache(self.k_cache, self.v_cache)
-        if getattr(self.layer, "qsa_indexer", None) is not None:
+        _qsa_lazy = (
+            os.environ.get("QWEN4_QSA_DECODE") == "1"
+            and int(os.environ.get("QWEN4_QSA_THRESHOLD", "2052")) > 2052
+            and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"
+        )
+        if (not _qsa_lazy) and getattr(self.layer, "qsa_indexer", None) is not None:
             self.layer.qsa_indexer.allocate_cache(num_blocks)
         self._num_kv_blocks = num_blocks
         # Pre-allocated static zero block + page table for zero-allocation in-place MTP KV block zeroing (Option 1).

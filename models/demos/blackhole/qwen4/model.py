@@ -166,6 +166,12 @@ class Qwen4Transformer:
         self._page_table = None
         self._qsa_enabled = (os.environ.get("QWEN4_QSA_DECODE") == "1")
         self._qsa_threshold = int(os.environ.get("QWEN4_QSA_THRESHOLD", "2052"))
+        self._qsa_lazy = (
+            self._qsa_enabled
+            and self._qsa_threshold > 2052
+            and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"
+        )
+        self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
         self._qsa_scratch = None
         self._cos_dev = None
         self._sin_dev = None
@@ -261,10 +267,10 @@ class Qwen4Transformer:
                 k_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
                 v_cache = ttnn.zeros(kv_shape, dtype=self.kv_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
                 layer.attention.set_paged_kv_cache(k_cache, v_cache)
-                if self._qsa_enabled and getattr(layer, "qsa_indexer", None) is not None:
+                if self._qsa_enabled and (not self._qsa_lazy) and getattr(layer, "qsa_indexer", None) is not None:
                     layer.qsa_indexer.allocate_cache(num_blocks)
                 self._paged_kv_caches.append((k_cache, v_cache))
-        if self._qsa_enabled and self._qsa_scratch is None:
+        if self._qsa_enabled and (not self._qsa_lazy) and self._qsa_scratch is None:
             self._qsa_scratch = Qwen4QSASharedScratch(self.device, max_rows=4)
         pt = torch.arange(pt_width, dtype=torch.int32).reshape(1, pt_width).contiguous()
         self._num_kv_blocks = num_blocks
@@ -291,6 +297,127 @@ class Qwen4Transformer:
             device=self.device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+    def allocate_qsa_buffers(self, mtp=None) -> None:
+        """Allocate ALL QSA device tensors (weights, rings, paged index caches, shared scratch) in DRAM
+        (deferred after KV/MTP/warmup and strictly before any trace capture).
+
+        Temporarily plugs free DRAM holes below the highest existing KV/embedding buffer so
+        FreeListOpt's best-fit policy places all QSA tensors in high DRAM and leaves the
+        mid-DRAM free holes (used by prefill temporaries such as hyper_x) identical to r8.0.1.
+        All plug buffers are freed immediately before returning (and strictly before trace capture).
+        """
+        if not self._qsa_enabled:
+            return
+        num_blocks = int(getattr(self, "_num_kv_blocks", 0))
+        if num_blocks <= 0:
+            return
+        mtp_ref = mtp if mtp is not None else getattr(self, "_mtp_ref", None)
+        needs_alloc = (self._qsa_scratch is None)
+        if not needs_alloc:
+            for layer in self.layers:
+                idx = getattr(layer, "qsa_indexer", None)
+                if idx is not None and (idx.paged_idx_k_cache is None or idx.w_k_tt is None):
+                    needs_alloc = True
+                    break
+        if not needs_alloc and mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+            if mtp_ref.layer.qsa_indexer.paged_idx_k_cache is None or mtp_ref.layer.qsa_indexer.w_k_tt is None:
+                needs_alloc = True
+        if not needs_alloc:
+            return
+
+        # Compute cutoff above existing KV caches / embedding so QSA tensors land in high DRAM.
+        anchors = []
+        for kc, vc in getattr(self, "_paged_kv_caches", ()):
+            if kc is not None and hasattr(kc, "buffer_address"):
+                anchors.append(int(kc.buffer_address()))
+            if vc is not None and hasattr(vc, "buffer_address"):
+                anchors.append(int(vc.buffer_address()))
+        for t in (
+            getattr(self, "_embed_dev", None),
+            getattr(self, "_sin_dev", None),
+            getattr(mtp_ref, "v_cache", None) if mtp_ref is not None else None,
+        ):
+            if t is not None and hasattr(t, "buffer_address"):
+                anchors.append(int(t.buffer_address()))
+        cutoff = (max(anchors) + 1_000_000) if anchors else 0
+
+        plugs = []
+        try:
+            if cutoff > 0:
+                for per_bank_tiles in (2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+                    for _ in range(300):
+                        t = ttnn.empty(
+                            [32, per_bank_tiles * 8 * 32],
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            device=self.device,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        if int(t.buffer_address()) >= cutoff:
+                            ttnn.deallocate(t)
+                            break
+                        plugs.append(t)
+                for _rm_shape in ([4, 5, 128], [1, 32]):
+                    for _ in range(600):
+                        t = ttnn.empty(
+                            _rm_shape,
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=self.device,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        if int(t.buffer_address()) >= cutoff:
+                            ttnn.deallocate(t)
+                            break
+                        plugs.append(t)
+
+            for layer in self.layers:
+                idx = getattr(layer, "qsa_indexer", None)
+                if idx is not None:
+                    idx.materialize_device_tensors()
+                    if idx.paged_idx_k_cache is None:
+                        idx.allocate_cache(num_blocks)
+            if mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+                mtp_ref.layer.qsa_indexer.materialize_device_tensors()
+                if mtp_ref.layer.qsa_indexer.paged_idx_k_cache is None:
+                    mtp_nb = int(getattr(mtp_ref, "_num_kv_blocks", num_blocks)) or num_blocks
+                    mtp_ref.layer.qsa_indexer.allocate_cache(mtp_nb)
+            if self._qsa_scratch is None:
+                self._qsa_scratch = Qwen4QSASharedScratch(self.device, max_rows=4)
+        finally:
+            for p in plugs:
+                ttnn.deallocate(p)
+            plugs.clear()
+
+        # Verify every QSA device tensor > 4 KB landed above cutoff (no silent hole-plug cap overflow).
+        if cutoff > 0:
+            violations = []
+            def _check_qsa_tensor(name, t):
+                if t is None or not hasattr(t, "buffer_address"):
+                    return
+                nbytes = int(t.volume()) * (1 if t.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint8) else (2 if t.dtype in (ttnn.bfloat16, ttnn.uint16) else 4))
+                if nbytes > 4096:
+                    addr = int(t.buffer_address())
+                    if addr < cutoff:
+                        violations.append(f"{name}({nbytes}B)@{addr}<{cutoff}")
+            for i, layer in enumerate(self.layers):
+                idx = getattr(layer, "qsa_indexer", None)
+                if idx is not None:
+                    for attr in ("w_qk_tt", "w_k_tt", "q_norm_w", "k_norm_w", "k_norm_w_tile", "raw_k_ring", "paged_idx_k_cache"):
+                        _check_qsa_tensor(f"L{i}.{attr}", getattr(idx, attr, None))
+            if mtp_ref is not None and getattr(mtp_ref.layer, "qsa_indexer", None) is not None:
+                midx = mtp_ref.layer.qsa_indexer
+                for attr in ("w_qk_tt", "w_k_tt", "q_norm_w", "k_norm_w", "k_norm_w_tile", "raw_k_ring", "paged_idx_k_cache"):
+                    _check_qsa_tensor(f"MTP.{attr}", getattr(midx, attr, None))
+            if self._qsa_scratch is not None:
+                for attr in ("wsum_tt", "q_idx_tile", "scores_dram", "topk_groups", "scratch_k", "scratch_v", "pf_wavg_tt", "pf_scaler_tt", "pf_eps_tt", "pf_lut32k_tt"):
+                    _check_qsa_tensor(f"scratch.{attr}", getattr(self._qsa_scratch, attr, None))
+            if violations:
+                raise RuntimeError(
+                    f"QSA hole-plug assertion failed: {len(violations)} QSA tensor(s) >4KB allocated below cutoff {cutoff}: "
+                    + ", ".join(violations[:10])
+                )
 
     def allocate_kv_caches(self, kv_cache_shape):
         """Allocate paged KV caches sized from vLLM's kv_cache_shape (includes reserved block 0)."""
@@ -506,6 +633,7 @@ class Qwen4Transformer:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
         if self._qsa_enabled:
+            self._qsa_index_active = (not self._qsa_lazy)
             z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
             for layer in self.layers:
                 if getattr(layer, "qsa_indexer", None) is not None:
@@ -538,7 +666,7 @@ class Qwen4Transformer:
         if ple_ctx is not None:
             nbytes += int(ple_ctx.numel() * ple_ctx.element_size())
         qsa_rings = None
-        if self._qsa_enabled:
+        if self._qsa_enabled and self._qsa_active():
             qsa_rings = []
             for layer in self.layers:
                 if getattr(layer, "qsa_indexer", None) is not None:
@@ -596,12 +724,14 @@ class Qwen4Transformer:
                     )
                     ttnn.copy_host_to_device_tensor(r_host, rec)
                 layer.attention.set_external_state(rec, conv)
-        if self._qsa_enabled and payload.get("qsa_rings") is not None:
-            r_idx = 0
-            for layer in self.layers:
-                if getattr(layer, "qsa_indexer", None) is not None:
-                    layer.qsa_indexer.restore_ring(payload["qsa_rings"][r_idx], slot=0)
-                    r_idx += 1
+        if self._qsa_enabled:
+            self._qsa_index_active = (not self._qsa_lazy) or (payload.get("qsa_rings") is not None)
+            if payload.get("qsa_rings") is not None:
+                r_idx = 0
+                for layer in self.layers:
+                    if getattr(layer, "qsa_indexer", None) is not None:
+                        layer.qsa_indexer.restore_ring(payload["qsa_rings"][r_idx], slot=0)
+                        r_idx += 1
 
     def _ensure_cos_sin_dev(self):
         if self._cos_dev is None:
@@ -615,14 +745,24 @@ class Qwen4Transformer:
                 dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
             )
 
+    def _qsa_active(self) -> bool:
+        return bool(self._qsa_enabled and (self._qsa_index_active or not self._qsa_lazy))
+
     def _qsa_depth_bucket(self, pos: int) -> tuple[bool, int]:
-        if not self._qsa_enabled or pos < self._qsa_threshold:
+        if not self._qsa_active() or pos < self._qsa_threshold:
             return False, 0
         vis_g = (pos + 1) // 4
         for b in (2048, 8192, 16384, 32768, 65536, 131072):
             if vis_g <= b:
                 return True, b
         return True, 131072
+
+    def _qsa_trace_key(self, pos: int):
+        if not self._qsa_enabled:
+            return None
+        if not self._qsa_active():
+            return ("off", 0)
+        return self._qsa_depth_bucket(pos)
 
     def _compute_logits_cpu(self, h_last: ttnn.Tensor) -> torch.Tensor:
         """h_last: [1, 1, 1, 2048] BF16 TILE -> [vocab_size] FP32 CPU tensor."""
@@ -644,6 +784,7 @@ class Qwen4Transformer:
         video_grid_thw: torch.Tensor | None = None,
         full_ids_for_rope: torch.Tensor | None = None,
         keep_staged_rope: bool = False,
+        force_qsa_index: bool = False,
     ) -> torch.Tensor:
         """Prefill prompt token IDs [1, T] or [T] -> returns last-token logits [vocab_size] FP32.
 
@@ -662,6 +803,24 @@ class Qwen4Transformer:
             raise ValueError(f"Invalid start_pos={start_pos} for T={T}")
         if start_pos > 0 and (start_pos % chunk_size != 0):
             raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
+        if force_qsa_index and self._qsa_enabled:
+            self._qsa_index_active = True
+        elif self._qsa_lazy:
+            if start_pos == 0:
+                self._qsa_index_active = (T >= self._qsa_threshold)
+            else:
+                self._qsa_index_active = bool(self._qsa_index_active and (T >= self._qsa_threshold))
+        if self._qsa_active():
+            # Hard error instead of lazy allocation: persistent QSA buffers must be allocated
+            # during startup warmup strictly BEFORE any decode trace capture.
+            if self._qsa_scratch is None or any(
+                getattr(l, "qsa_indexer", None) is not None
+                and (l.qsa_indexer.paged_idx_k_cache is None or l.qsa_indexer.w_k_tt is None)
+                for l in self.layers
+            ):
+                raise RuntimeError(
+                    "QSA buffers not allocated before capture: call model.allocate_qsa_buffers() during startup warmup"
+                )
         tail_T = T - start_pos
 
         # Release active decode traces before long eager prefill (>256 tokens), whenever
@@ -681,7 +840,8 @@ class Qwen4Transformer:
                 _bucket_key = ((_tail_rem + self.kv_block_size - 1) // self.kv_block_size) * self.kv_block_size
         else:
             _bucket_key = ((_tail_rem + 31) // 32) * 32
-        _unseen_bucket = _bucket_key not in _seen_buckets
+        _bucket_entry = (_bucket_key, bool(self._qsa_active()))
+        _unseen_bucket = _bucket_entry not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
         self._v2g_pen_state = None
         if (tail_T > 256 or _unseen_bucket or bool(getattr(self, "_batched_traces", None)) or _has_b2_mtp) and (
@@ -694,7 +854,7 @@ class Qwen4Transformer:
             or _has_b2_mtp
         ):
             self.release_traces()
-        _seen_buckets.add(_bucket_key)
+        _seen_buckets.add(_bucket_entry)
 
         # Stage per-request 3D M-RoPE table on sequence start (text-only clears table & rope_delta=0).
         if start_pos == 0 and not keep_staged_rope:
@@ -908,9 +1068,9 @@ class Qwen4Transformer:
             chunk_start_tt = None
 
         qsa_pctx = None
-        if self._qsa_enabled and self.use_paged_attention:
+        if self._qsa_active() and self.use_paged_attention:
             self._ensure_cos_sin_dev()
-            qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0)
+            qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch)
 
         for layer in self.layers:
             hyper_x = layer.forward(
@@ -1106,7 +1266,7 @@ class Qwen4Transformer:
 
         # Layers 1..39 with fused combine_and_rmsnorm -> mix_from_hn across layer boundaries
         qsa_dctx = None
-        if self._qsa_enabled:
+        if self._qsa_active():
             use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
             qsa_dctx = (self._cos_dev, self._sin_dev, self._page_table, self._dec_pos1, self._qsa_scratch, 1, use_sp, max_vg, None)
         hn_next = None
@@ -1162,7 +1322,7 @@ class Qwen4Transformer:
                 warmed = set()
                 self._trace_warmed_modes = warmed
 
-            qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+            qsa_key = self._qsa_trace_key(self.seq_pos)
             warm_key = (return_token_only, qsa_key)
             if warm_key not in warmed:
                 # First call for this mode: run unified body eagerly once to populate
@@ -1404,7 +1564,7 @@ class Qwen4Transformer:
                 hx = hx_ple
             cands = [(self.layers[0], c0)]
             qsa_dctx_v2 = None
-            if self._qsa_enabled:
+            if self._qsa_active():
                 use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
                 qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
@@ -1453,7 +1613,7 @@ class Qwen4Transformer:
             ttnn.deallocate(mtp_rpos_u32)
 
             qsa_dctx_mtp = None
-            if self._qsa_enabled:
+            if self._qsa_active():
                 use_sp_m, max_vg_m = self._qsa_depth_bucket(self.seq_pos)
                 mtp_pos_2d = ttnn.reshape(mtp_pos_1d, [1, 1])
                 qsa_dctx_mtp = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2d, self._qsa_scratch, 1, use_sp_m, max_vg_m, None)
@@ -1476,7 +1636,7 @@ class Qwen4Transformer:
             ttnn.deallocate(out4); ttnn.deallocate(targets_i32); ttnn.deallocate(accepted); ttnn.deallocate(draft_i32)
 
         _prof = os.environ.get("QWEN4_PROFILE_V2") == "1"
-        v2_qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+        v2_qsa_key = self._qsa_trace_key(self.seq_pos)
         v2_warmed = getattr(self, "_v2_warmed_keys", None)
         if v2_warmed is None:
             v2_warmed = set()
@@ -1654,7 +1814,7 @@ class Qwen4Transformer:
                 hx = hx_ple
             cands = [(self.layers[0], c0)]
             qsa_dctx_v2 = None
-            if self._qsa_enabled:
+            if self._qsa_active():
                 use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
                 qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
@@ -1715,7 +1875,7 @@ class Qwen4Transformer:
             ttnn.deallocate(mtp_rpos_u32)
 
             qsa_dctx_mtpg = None
-            if self._qsa_enabled:
+            if self._qsa_active():
                 use_sp_mg, max_vg_mg = self._qsa_depth_bucket(self.seq_pos)
                 mtp_pos_2dg = ttnn.reshape(mtp_pos_1d, [1, 1])
                 qsa_dctx_mtpg = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2dg, self._qsa_scratch, 1, use_sp_mg, max_vg_mg, None)
@@ -1745,7 +1905,7 @@ class Qwen4Transformer:
             ttnn.deallocate(accepted)
             ttnn.deallocate(draft_i32)
 
-        v2g_qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+        v2g_qsa_key = self._qsa_trace_key(self.seq_pos)
         v2g_warmed = getattr(self, "_v2g_warmed_keys", None)
         if v2g_warmed is None:
             v2g_warmed = set()
@@ -1863,7 +2023,7 @@ class Qwen4Transformer:
                 hx = hx_ple
             cands = [(self.layers[0], c0)]
             qsa_dctx_v2s = None
-            if self._qsa_enabled:
+            if self._qsa_active():
                 use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
                 qsa_dctx_v2s = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
@@ -1921,7 +2081,7 @@ class Qwen4Transformer:
             mtp_sin = ttnn.embedding(self._v2s_mtp_pos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
 
             qsa_dctx_mtps = None
-            if self._qsa_enabled:
+            if self._qsa_active():
                 use_sp_ms, max_vg_ms = self._qsa_depth_bucket(self.seq_pos)
                 mtp_pos_2ds = ttnn.reshape(self._v2s_mtp_pos_i32, [1, 1])
                 qsa_dctx_mtps = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2ds, self._qsa_scratch, 1, use_sp_ms, max_vg_ms, None)
@@ -1943,7 +2103,7 @@ class Qwen4Transformer:
             ttnn.deallocate(draft_logits_rm)
 
         # Execute Trace S1 (eager warmup on first unseen QSA depth bucket so JIT never runs inside trace capture)
-        v2s_qsa_key = self._qsa_depth_bucket(self.seq_pos) if self._qsa_enabled else None
+        v2s_qsa_key = self._qsa_trace_key(self.seq_pos)
         v2s_warmed = getattr(self, "_v2s_warmed_keys", None)
         if v2s_warmed is None:
             v2s_warmed = set()

@@ -630,6 +630,47 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 )
             model.reset()
             self.mtp.reset()
+            if model._qsa_enabled and model._qsa_threshold < model.args.max_seq_len:
+                # Allocate QSA DRAM buffers AFTER KV, MTP, and prefill/dense warmups so DRAM placement matches r8.0.1,
+                # and strictly BEFORE any trace capture (Phase 2).
+                model.allocate_qsa_buffers(mtp=self.mtp)
+                # Warm every fixed prefill bucket with index active before capture so a <=256-token
+                # follow-up above the switch never compiles prefill_write while a decode trace is live.
+                for _b in (64, 128, 256, 512, 1024, 1280, 1536, 1792, 2048):
+                    if model.args.max_seq_len >= _b:
+                        model.reset()
+                        self.mtp.reset()
+                        model.prefill(torch.ones((1, _b), dtype=torch.long), mtp=self.mtp, force_qsa_index=True)
+                        ttnn.synchronize_device(model.device)
+                model.reset()
+                self.mtp.reset()
+                # Eagerly warm the sparse decode bucket at startup so crossing the threshold
+                # only pays a ~0.12s trace capture, never a ~4s JIT compile.
+                model._qsa_index_active = True
+                model.seq_pos = int(model._qsa_threshold)
+                _sp_key = model._qsa_trace_key(model.seq_pos)
+                model.verify_two_step(tok0, draft0, self.mtp, use_trace=False)
+                v2w = getattr(model, "_v2_warmed_keys", None)
+                if v2w is None:
+                    v2w = model._v2_warmed_keys = set()
+                v2w.add(_sp_key)
+                if self.sampled_mtp_available():
+                    from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec
+                    w_spec = SamplingSpec(temperature=0.7, top_k=20, top_p=0.95, seed=0)
+                    q_ids_w = torch.tensor([draft0], dtype=torch.int64)
+                    q_probs_w = torch.ones(1, dtype=torch.float32)
+                    model.seq_pos = int(model._qsa_threshold)
+                    model.verify_two_step_sampled(tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False)
+                    v2gw = getattr(model, "_v2g_warmed_keys", None)
+                    if v2gw is None:
+                        v2gw = model._v2g_warmed_keys = set()
+                    v2gw.add(_sp_key)
+                    v2sw = getattr(model, "_v2s_warmed_keys", None)
+                    if v2sw is None:
+                        v2sw = model._v2s_warmed_keys = set()
+                    v2sw.add(_sp_key)
+                model.reset()
+                self.mtp.reset()
             self._mtp_compiled = True
             logger.info("[Qwen4 vLLM] MTP-1 Phase-1 eager + prefill buckets compiled")
 
@@ -704,6 +745,29 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     model.prefill(torch.ones((1, _b), dtype=torch.long), mtp=None)
                     ttnn.synchronize_device(model.device)
             model.reset()
+            if model._qsa_enabled and model._qsa_threshold < model.args.max_seq_len:
+                # Warm one eager dense decode step before allocating QSA buffers so _embed_dev
+                # and decode-side persistent tensors are placed identically to r8.0.1.
+                model.prefill(torch.ones((1, 4), dtype=torch.long), mtp=None)
+                _ = model.decode_step(1, use_trace=False, return_token_only=False)
+                ttnn.synchronize_device(model.device)
+                model.reset()
+                model.allocate_qsa_buffers(mtp=None)
+                for _b in (64, 128, 256, 512, 1024, 1280, 1536, 1792, 2048):
+                    if model.args.max_seq_len >= _b:
+                        model.reset()
+                        model.prefill(torch.ones((1, _b), dtype=torch.long), mtp=None, force_qsa_index=True)
+                        ttnn.synchronize_device(model.device)
+                model.reset()
+                model._qsa_index_active = True
+                model.seq_pos = int(model._qsa_threshold)
+                _sp_key = model._qsa_trace_key(model.seq_pos)
+                _ = model.decode_step(1, use_trace=False, return_token_only=False)
+                tw = getattr(model, "_trace_warmed_modes", None)
+                if tw is None:
+                    tw = model._trace_warmed_modes = set()
+                tw.add((False, _sp_key))
+                model.reset()
             logger.info("[Qwen4 vLLM] Plain prefill buckets warmed up before decode trace capture")
         if self.max_batch_size > 1:
             # Eagerly compile batched decode kernels for B=2 (and B=4 if capacity>=4) using no-op (-1) positions.
@@ -724,6 +788,17 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             logger.info("[Qwen4 vLLM] Plain M=1 unified trace warmed up (return_token_only=False)")
             if self.mtp_available():
                 self.mtp_warmup(capture=True)
+        try:
+            mv = ttnn.get_memory_view(model.device, ttnn.BufferType.DRAM)
+            nb = int(mv.num_banks)
+            alloc_gib = nb * mv.total_bytes_allocated_per_bank / (1024**3)
+            free_gib = nb * mv.total_bytes_free_per_bank / (1024**3)
+            largest_gib = nb * mv.largest_contiguous_bytes_free_per_bank / (1024**3)
+            logger.info(
+                f"[DRAM_HEADROOM] banks={nb} alloc={alloc_gib:.2f}GiB free={free_gib:.2f}GiB largest_free_block={largest_gib:.2f}GiB"
+            )
+        except Exception as exc:
+            logger.warning(f"[DRAM_HEADROOM] query failed: {exc}")
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
         from vllm_tt_plugin.prefix_resume import REGISTRY
