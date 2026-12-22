@@ -694,6 +694,17 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         if self.mtp_available():
             self.mtp.zero_kv_blocks([1])
             self.mtp_warmup(capture=False)
+        else:
+            # Warm all fixed prefill buckets before any decode trace capture so persistent
+            # program-cache buffers (e.g. tiled reshape mapping tables) are never allocated
+            # while a decode trace is live.
+            for _b in (64, 128, 256, 512, 1024, 1280, 1536, 1792, 2048):
+                if model.args.max_seq_len >= _b:
+                    model.reset()
+                    model.prefill(torch.ones((1, _b), dtype=torch.long), mtp=None)
+                    ttnn.synchronize_device(model.device)
+            model.reset()
+            logger.info("[Qwen4 vLLM] Plain prefill buckets warmed up before decode trace capture")
         if self.max_batch_size > 1:
             # Eagerly compile batched decode kernels for B=2 (and B=4 if capacity>=4) using no-op (-1) positions.
             W = model._page_table_width

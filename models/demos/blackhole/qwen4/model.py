@@ -670,7 +670,17 @@ class Qwen4Transformer:
         if _seen_buckets is None:
             _seen_buckets = self._compiled_prefill_buckets = set()
         _tail_rem = tail_T % chunk_size or chunk_size
-        _bucket_key = 128 if _tail_rem <= 128 else (((_tail_rem + 255) // 256) * 256)
+        if self.use_paged_attention:
+            _b_list = (128, 256, 512, 1024, 1280, 1536, 1792, 2048) if start_pos > 0 else (64, 128, 256, 512, 1024, 1280, 1536, 1792, 2048)
+            _bucket_key = 2048
+            for _b in _b_list:
+                if _tail_rem <= _b:
+                    _bucket_key = _b
+                    break
+            if _tail_rem > _bucket_key:
+                _bucket_key = ((_tail_rem + self.kv_block_size - 1) // self.kv_block_size) * self.kv_block_size
+        else:
+            _bucket_key = ((_tail_rem + 31) // 32) * 32
         _unseen_bucket = _bucket_key not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
         self._v2g_pen_state = None
