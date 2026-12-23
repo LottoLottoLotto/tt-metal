@@ -13,6 +13,8 @@ one full-tile worker per bank is compute-bound, several keep up with the weight 
 
 from __future__ import annotations
 
+import math
+import os
 from pathlib import Path
 
 import ttnn
@@ -33,7 +35,17 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
 )
 
 _KERNEL = Path(__file__).resolve().parent / "kernels" / "streaming" / "grouped_experts_kernel.cpp"
+_BATCH_KERNEL = Path(__file__).resolve().parent / "kernels" / "streaming" / "grouped_expert_batches.cpp"
 _SPLITS = 4  # workers per DRAM bank sharing the groups
+_EXPERT_BATCH_SIZES = (1, 2, 4)
+
+
+def qwen4_expert_batch() -> int:
+    """QWEN4_EXPERT_BATCH: max token groups sharing one weight read per core; 0 (default) is off."""
+    raw = os.environ.get("QWEN4_EXPERT_BATCH", "0").strip() or "0"
+    if raw not in ("0", *map(str, _EXPERT_BATCH_SIZES)):
+        raise ValueError(f"QWEN4_EXPERT_BATCH={raw!r}: expected 0 or one of {_EXPERT_BATCH_SIZES}")
+    return int(raw)
 
 
 class GroupedExperts:
@@ -62,6 +74,15 @@ class GroupedExperts:
         self.splits = _SPLITS
         self._programs = [None, None]
         self._signatures = [None, None]
+        self.stored_experts = stored_experts
+        self._batched = None
+        bs = qwen4_expert_batch()
+        if bs > 0:
+            self._batched = GroupedExpertBatches(
+                device, gate_up, down,
+                hidden=hidden, intermediate=intermediate,
+                stored_experts=stored_experts, max_batch=bs,
+            )
 
     @staticmethod
     def _check_tiles(tensor, shape, name):
@@ -140,6 +161,8 @@ class GroupedExperts:
         return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
 
     def __call__(self, packed_x, packed_weights, experts):
+        if self._batched is not None:
+            return self._batched(packed_x, packed_weights, experts)
         rows = packed_x.shape[-2]
         if rows == 0 or rows % 32:
             raise ValueError("packed token capacity must be a positive multiple of 32")
@@ -171,4 +194,167 @@ class GroupedExperts:
                 self._signatures[stage] = signature
             ttnn.generic_op(tensors, self._programs[stage])
         ttnn.deallocate(activated)
+        return out
+
+
+class GroupedExpertBatches:
+    """Fused gate_up + weighted SwiGLU (L1) + down for batches of up to `max_batch` groups per core (1 launch).
+
+    Bit-identical to GroupedExperts (LoFi + FP32 DEST + pack-thread SwiGLU), eliminating intermediate DRAM
+    traffic and 8x redundant input reads while balancing batches largest-first across all cores.
+    """
+
+    MAX_GROUPS = 2047
+    META_BYTES = 8192
+    L1_BUDGET = 1_200_000
+    BLOCK_COLUMNS = 4
+
+    def __init__(
+        self,
+        device,
+        gate_up,
+        down,
+        hidden: int,
+        intermediate: int,
+        stored_experts: int,
+        max_batch: int = 4,
+        rows: bool = False,
+    ):
+        if max_batch not in _EXPERT_BATCH_SIZES:
+            raise ValueError(f"max_batch={max_batch}: expected one of {_EXPERT_BATCH_SIZES}")
+        self.device = device
+        self.gate_up = gate_up
+        self.down = down
+        self.hidden = hidden
+        self.intermediate = intermediate
+        self.stored_experts = stored_experts
+        self.max_batch = max_batch
+        self.rows = rows
+        self.banks = device.dram_grid_size().x
+        self.latent_tiles = hidden // 32
+        self.inter_tiles = intermediate // 32
+        if hidden % (32 * self.banks) or intermediate % (32 * self.banks):
+            raise ValueError("hidden and intermediate dimensions must split into whole tiles per bank")
+        grid = device.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+        self.core_set = _row_ranges(self.cores)
+        self.weight_tile_bytes = gate_up.get_tile().get_tile_size(gate_up.dtype)
+        self.cb_pages = self._plan_buffers(
+            self.latent_tiles, self.inter_tiles, max_batch, self.weight_tile_bytes, rows
+        )
+        self._program = None
+        self._signature = None
+
+    @classmethod
+    def _plan_buffers(cls, latent: int, inter: int, batch: int, weight_tile_bytes: int, rows: bool) -> dict:
+        step = math.lcm(2 * latent, inter)
+        weights = step * math.ceil(4 * latent / step)
+        if (2 * latent * inter) % weights or (latent * inter) % weights:
+            raise ValueError(
+                f"no weight buffer size fits gate_up ({2 * latent}t) and down ({inter}t) for latent={latent}, inter={inter}"
+            )
+        pages = {
+            0: (batch * latent, 2048),  # cb_x (BF16)
+            1: (weights, weight_tile_bytes),  # cb_w (BFP4)
+            2: (1, 64),  # cb_batch_n
+            3: (1, 64),  # cb_batch_t
+            4: ((cls.BLOCK_COLUMNS if rows else 2) * batch, 4096),  # cb_y (FP32)
+            5: (batch, 2048),  # cb_route (BF16)
+            6: (batch * inter, 2048),  # cb_h (BF16)
+            7: (1, cls.META_BYTES),  # cb_meta
+        }
+        total = sum(n * sz for n, sz in pages.values())
+        if total > cls.L1_BUDGET:
+            raise ValueError(f"expert batches of {batch} need {total} B L1/core, over {cls.L1_BUDGET}")
+        if rows:
+            x_bytes, block_pages = batch * latent * 2048, batch * cls.BLOCK_COLUMNS
+            if x_bytes % (block_pages * 4096):
+                raise ValueError(f"cb_x ({x_bytes} B) cannot alias block_pages={block_pages} FP32 tiles")
+            pages[8] = (x_bytes // 4096, 4096)
+        return pages
+
+    def _build(self, packed_x, packed_weights, experts, out):
+        tile = ttnn.TileDescriptor(ttnn.Tile([32, 32]))
+        w_tile = ttnn.TileDescriptor(self.gate_up.get_tile())
+        formats = {0: ttnn.bfloat16, 1: self.gate_up.dtype, 4: ttnn.float32, 5: ttnn.bfloat16, 6: ttnn.bfloat16}
+        cbs = []
+        for idx, (pages, size) in self.cb_pages.items():
+            if idx == 8:
+                continue
+            if idx in formats:
+                cbs.append(_cb(self.core_set, idx, formats[idx], size, pages, w_tile if idx == 1 else tile))
+            else:
+                cbs.append(_scratch_cb(self.core_set, idx, pages * size))
+        compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        if self.rows:
+            cbs[0].format_descriptors = [
+                ttnn.CBFormatDescriptor(0, ttnn.bfloat16, 2048, tile),
+                ttnn.CBFormatDescriptor(8, ttnn.float32, 4096, tile),
+            ]
+            unpack = [ttnn.UnpackToDestMode.Default] * 64
+            unpack[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            compute.unpack_to_dest_mode.extend(unpack)
+
+        y_groups = int(out.shape[1]) if self.rows else int(out.shape[-2]) // 32
+        max_groups = min(int(packed_x.shape[-2]) // 32, y_groups, int(experts.shape[-1]) - 1)
+        meta_bytes = int(experts.shape[-1]) * 4
+        if not 1 <= max_groups <= self.MAX_GROUPS or meta_bytes > self.META_BYTES:
+            raise ValueError(f"expert batches: max_groups={max_groups} or meta_bytes={meta_bytes} out of range")
+
+        common = [
+            ("latent_tiles", self.latent_tiles),
+            ("hidden_tiles", self.inter_tiles),
+            ("banks", self.banks),
+            ("max_batch_groups", self.max_batch),
+            ("max_groups_ct", self.MAX_GROUPS),
+            ("rows_out", int(self.rows)),
+        ]
+        inputs = (packed_x, experts, out, packed_weights)
+        addrs = [int(t.buffer_address()) for t in inputs]
+        w_addrs = [int(self.gate_up.buffer_address()), int(self.down.buffer_address())]
+        n_workers = len(self.cores)
+        kernel = UnifiedKernelDescriptor(
+            kernel_source=str(_BATCH_KERNEL),
+            core_ranges=self.core_set,
+            brisc_compile_time_args=_brisc_accessors(inputs),
+            brisc_named_compile_time_args=[
+                *common,
+                ("num_experts", self.stored_experts),
+                ("max_metadata_bytes_ct", self.META_BYTES),
+            ],
+            ncrisc_named_compile_time_args=[*common, ("weight_tile_bytes", self.weight_tile_bytes)],
+            trisc_named_compile_time_args=common,
+            trisc_compute_config=compute,
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                brisc_args=[(c, addrs + [i, n_workers, max_groups, meta_bytes]) for i, c in enumerate(self.cores)],
+                ncrisc_args=[(c, w_addrs + [i]) for i, c in enumerate(self.cores)],
+                trisc_args=[(c, [i]) for i, c in enumerate(self.cores)],
+            ),
+        )
+        return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
+
+    def __call__(self, packed_x, packed_weights, experts):
+        rows = packed_x.shape[-2]
+        if rows == 0 or rows % 32:
+            raise ValueError("packed token capacity must be a positive multiple of 32")
+        if self.rows:
+            blocks = self.latent_tiles // self.BLOCK_COLUMNS
+            out = ttnn.empty(
+                [1, rows // 32, blocks, 32 * self.BLOCK_COLUMNS * 32],
+                dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        else:
+            out = ttnn.empty(
+                [1, 1, rows, self.hidden], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        tensors = [packed_x, experts, out, self.gate_up, self.down, packed_weights]
+        signature = tuple((int(t.buffer_address()), tuple(t.shape)) for t in tensors)
+        if self._program is None or signature != self._signature:
+            self._program = self._build(packed_x, packed_weights, experts, out)
+            self._signature = signature
+        ttnn.generic_op(tensors, self._program)
         return out
