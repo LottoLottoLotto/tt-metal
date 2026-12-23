@@ -640,6 +640,7 @@ class Qwen4Transformer:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
         self._qsa_index_upto = 0
+        self._prefill_text = True
         if self._qsa_enabled:
             self._qsa_index_active = (not self._qsa_lazy)
             z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
@@ -685,6 +686,7 @@ class Qwen4Transformer:
             "gdn_rec": gdn_rec,
             "gdn_conv": conv_cpu,
             "ple_snap": ple_snap,
+            "prefill_text": self._prefill_text,
             "ple_ctx": ple_ctx,
             "rope_delta": int(getattr(self.rope, "rope_delta", 0)),
             "qsa_rings": qsa_rings,
@@ -697,6 +699,7 @@ class Qwen4Transformer:
         self.rope._req_cos = None
         self.rope._req_sin = None
         self.rope.rope_delta = int(payload.get("rope_delta", 0))
+        self._prefill_text = bool(payload.get("prefill_text", True))
         if self.ple_table is not None and payload.get("ple_ctx") is not None:
             self.ple_table.set_context(payload["ple_ctx"], slot=0)
         for layer in self.layers:
@@ -780,10 +783,10 @@ class Qwen4Transformer:
 
     def qsa_index_flags(self) -> tuple:
         """Index state of the live sequence, kept per slot when chunks of several requests interleave."""
-        return self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto
+        return self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto, self._prefill_text
 
     def set_qsa_index_flags(self, flags: tuple) -> None:
-        self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto = flags
+        self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto, self._prefill_text = flags
 
     def _qsa_index_complete(self, pos: int) -> bool:
         """True if index keys exist for all complete groups before pos. Decode below the switch writes none, so after
@@ -891,7 +894,12 @@ class Qwen4Transformer:
         if start_pos == 0 and not keep_staged_rope:
             self._prefill_text = image_grid_thw is None and video_grid_thw is None
         else:
-            self._prefill_text = getattr(self.rope, "_req_cos", None) is None and int(getattr(self.rope, "rope_delta", 0)) == 0
+            # The sequence so far counts too: an image can leave rope_delta at 0.
+            self._prefill_text = bool(
+                self._prefill_text
+                and getattr(self.rope, "_req_cos", None) is None
+                and int(getattr(self.rope, "rope_delta", 0)) == 0
+            )
         _bucket_entry = (_bucket_key, bool(self._qsa_write_index)) + (("sparse",) if self._chunk_is_sparse(T - _tail_rem, T) else ())
         _unseen_bucket = _bucket_entry not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
