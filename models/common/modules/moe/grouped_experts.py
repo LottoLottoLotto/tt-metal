@@ -170,7 +170,8 @@ class GroupedExperts:
         return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
 
     def __call__(self, packed_x, packed_weights, experts):
-        if self._batched is not None:
+        # The batch kernel's metadata buffer holds MAX_GROUPS groups; larger calls keep the original path.
+        if self._batched is not None and packed_x.shape[-2] // 32 <= self._batched.MAX_GROUPS:
             return self._batched(packed_x, packed_weights, experts)
         rows = packed_x.shape[-2]
         if rows == 0 or rows % 32:

@@ -873,8 +873,10 @@ def gated_deltanet_forward_ttnn(
                 and T % 32 == 0
                 and 32 <= T <= 2048
                 and B == 1
+                and device.compute_with_storage_grid_size().x >= 11
+                and device.compute_with_storage_grid_size().y >= 10  # split program uses 110 cores
             ):
-                from .fused_fir import fir_mac_silu_split, supports as fir_supports
+                from .fused_fir import fir_mac_silu_split
                 if fused_conv_state is not None:
                     history_rows = ttnn.to_memory_config(fused_conv_state, ttnn.DRAM_MEMORY_CONFIG) if fused_conv_state.is_sharded() else fused_conv_state
                     history = ttnn.to_layout(history_rows, qkv.layout, memory_config=mc)
