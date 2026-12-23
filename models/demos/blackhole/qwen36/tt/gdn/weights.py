@@ -54,6 +54,7 @@ class GDNWeights:
     native_decay_scale: object
     # Fused projection weights
     ab_proj_weight: ttnn.Tensor | None
+    prefill_ab_weight: ttnn.Tensor | None
     mega_fused_weight: object
     mega_fused_weight_decode: object
     mega_qkv_dim: object
@@ -337,6 +338,15 @@ def load_gdn_weights(mesh_device, config: GDNConfig, state_dict, tensor_cache_pa
 
     # Mega replaces every a/b consumer; generic baseline uses individual weights.
     ab_proj_weight = None
+    # Only the fused prefill rule reads this two-tile [a | b] projection. Joined on the host like the mega weight:
+    # ttnn.concat requantizes block-float tiles and changes the values.
+    prefill_ab_weight = (
+        ttnn.from_torch(
+            torch.cat([ttnn.to_torch(a_proj_weight), ttnn.to_torch(b_proj_weight)], dim=1).contiguous(),
+            dtype=linear_dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if os.environ.get("QWEN4_GDN_FAST_RULE", "0").strip() == "1" and num_v_heads == 32 else None
+    )
 
     # The packed mega projection's prefill reader/program geometry is specialized for
     # the dense 27B model. Other geometries keep their individual projections for
@@ -419,6 +429,7 @@ def load_gdn_weights(mesh_device, config: GDNConfig, state_dict, tensor_cache_pa
         native_decay_scale=native_decay_scale,
         native_frontend_bias=native_frontend_bias,
         ab_proj_weight=ab_proj_weight,
+        prefill_ab_weight=prefill_ab_weight,
         mega_fused_weight=mega_fused_weight,
         mega_fused_weight_decode=mega_fused_weight_decode,
         mega_qkv_dim=mega_qkv_dim,

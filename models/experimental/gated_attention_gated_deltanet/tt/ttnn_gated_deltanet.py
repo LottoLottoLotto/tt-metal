@@ -515,6 +515,7 @@ def gated_deltanet_forward_ttnn(
     fused_conv_state=None,
     fused_conv_state_split=None,  # list of [B,1,D] for decode (no slice)
     ab_proj_weight=None,  # fused a+b (1 matmul)
+    prefill_ab_weight=None,  # [a | b] for the fused prefill rule only
     mega_fused_weight=None,  # QKV+a+b+g in one matmul
     mega_qkv_dim=None,
     mega_a_dim=None,
@@ -870,6 +871,18 @@ def gated_deltanet_forward_ttnn(
             new_conv_k = None
             new_conv_v = None
             _mega_extracted = False
+        elif (
+            mode == "chunk" and use_inplace_state and prefill_front.enabled("QWEN4_GDN_FIR_DIRECT")
+            and (q_dim, k_dim) == (2048, 2048)
+            and prefill_front.fir_direct_supported(
+                qkv, fused_conv_weight_taps, fused_conv_bias_dev, fused_conv_state, T)
+        ):
+            q, k, v = prefill_front.fir_direct(
+                qkv, fused_conv_weight_taps, fused_conv_state, T, T if valid_len is None else valid_len)
+            ttnn.deallocate(qkv)
+            new_conv_q = new_conv_k = new_conv_v = None
+            new_fused_conv_state = fused_conv_state  # already advanced in place
+            _mega_extracted = False
         # Fused conv prefill on concatenated QKV
         elif T > 1 and fused_conv_weight_taps is not None:
             qkv = ttnn.to_layout(qkv, ttnn.TILE_LAYOUT)
@@ -1041,6 +1054,11 @@ def gated_deltanet_forward_ttnn(
         )
 
     chunk_prefill = mode == "chunk" and T > 1
+    # The caller hands over the live L1 row-major state only when the fused rule is enabled and supported.
+    fast_rule = (
+        chunk_prefill and B == 1 and recurrent_state is not None
+        and recurrent_state.layout == ttnn.ROW_MAJOR_LAYOUT
+    )
     if not native_frontend_preexpanded and not chunk_prefill:
         # Decode keeps its head layout; prefill splits flat Q/K/V inside the adapter.
         q = ttnn.reshape(q, [B, T, num_heads, head_k_dim], memory_config=mc)
@@ -1066,7 +1084,9 @@ def gated_deltanet_forward_ttnn(
 
     # Beta and g. The native decode front end consumes raw a/b and computes
     # sigmoid(b), softplus(a + dt_bias), and the recurrent decay on Tensix.
-    if _mega_extracted:
+    if fast_rule:
+        a = b_raw = beta = None  # formed inside the fused rule
+    elif _mega_extracted:
         a = a_raw
         beta = b_raw if native_decode_frontend else ttnn.sigmoid(b_raw, memory_config=mc)
     elif ab_proj_weight is not None:
@@ -1084,7 +1104,7 @@ def gated_deltanet_forward_ttnn(
         beta = b_raw if native_decode_frontend else ttnn.sigmoid(b_raw, memory_config=mc)
         a = ttnn.linear(hidden_states, a_proj_weight, memory_config=mc, compute_kernel_config=ckc,
                         program_config=_decode_pcs.get("a"))
-    if native_decode_frontend:
+    if native_decode_frontend or fast_rule:
         g = a
     else:
         if allow_neg_eigval:
@@ -1148,6 +1168,13 @@ def gated_deltanet_forward_ttnn(
             for candidate in state_candidates
         )
     # Gated delta rule: chunk prefill (fp32 seq kernel) vs decode (optimized T=1) vs recurrent fallback.
+    elif fast_rule:
+        q, k, v = (t if t.memory_config() == ttnn.DRAM_MEMORY_CONFIG else ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+                   for t in (q, k, v))
+        ab = ttnn.linear(hidden_states, prefill_ab_weight, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=ckc)
+        o = prefill_front.rule(q, k, v, ab, dt_bias, A_neg_precomputed, recurrent_state, T, valid_len)
+        ttnn.deallocate(ab)
+        new_state = recurrent_state  # advanced in place
     elif chunk_prefill:
         o, new_state = chunk_gated_delta_rule_seq_adapter(
             q=q,

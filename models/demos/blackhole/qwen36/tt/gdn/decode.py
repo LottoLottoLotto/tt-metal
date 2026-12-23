@@ -13,6 +13,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.gdn.native_frontend import native_frontend
 from models.demos.blackhole.qwen36.tt.gdn.native_output import native_output
 from models.demos.blackhole.qwen36.tt.gdn.state import init_recurrent_state, split_fused_conv_state
+from models.experimental.gated_attention_gated_deltanet.tt.gdn_prefill_front import rule_supported
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_gated_deltanet import gated_deltanet_forward_ttnn
 
 
@@ -70,7 +71,11 @@ def recurrent_forward(gdn, x, mode="recurrent", chunk_size=None, valid_len=None,
     persistent_recurrent_state = gdn.recurrent_state
     recurrent_input = persistent_recurrent_state
     recurrent_row_dram = None
-    if mode == "chunk" and persistent_recurrent_state.layout == ttnn.ROW_MAJOR_LAYOUT:
+    fast_rule = mode == "chunk" and x.shape[0] == 1 and rule_supported(
+        gdn.device, persistent_recurrent_state, w.prefill_ab_weight, w.A_neg, w.dt_bias,
+        (gdn.num_heads, gdn.head_k_dim, gdn.num_v_heads, gdn.head_v_dim), int(T), valid_len,
+    )
+    if mode == "chunk" and persistent_recurrent_state.layout == ttnn.ROW_MAJOR_LAYOUT and not fast_rule:
         # The legacy prefill kernel still consumes tiles. This one-time
         # prefill-boundary conversion is not present on the decode path.
         if persistent_recurrent_state.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
@@ -294,6 +299,7 @@ def recurrent_forward(gdn, x, mode="recurrent", chunk_size=None, valid_len=None,
         fused_conv_state=gdn.fused_conv_state,
         fused_conv_state_split=getattr(gdn, "split_conv_state", None),
         ab_proj_weight=w.ab_proj_weight,
+        prefill_ab_weight=w.prefill_ab_weight,
         mega_fused_weight=w.mega_fused_weight_decode if mode == "recurrent" or verifying else w.mega_fused_weight,
         mega_qkv_dim=w.mega_qkv_dim,
         mega_a_dim=w.mega_a_dim,
