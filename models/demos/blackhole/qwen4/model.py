@@ -13,7 +13,7 @@ from models.demos.blackhole.qwen36.tt.gdn import GDNConfig
 from models.demos.blackhole.qwen36.tt.rope import Qwen36RoPESetup
 from models.demos.blackhole.qwen4.config import Qwen4ModelArgs
 from models.demos.blackhole.qwen4.hc_kernels import v2_select_row
-from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection
+from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection, hc_stream_enabled
 from models.demos.blackhole.qwen4.layer import Qwen4DecoderLayer
 from models.demos.blackhole.qwen4.lm_head import Qwen4FastLMHead
 from models.demos.blackhole.qwen4.ple import HostNGramTable
@@ -1072,8 +1072,13 @@ class Qwen4Transformer:
             self._ensure_cos_sin_dev()
             qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch)
 
-        for layer in self.layers:
-            hyper_x = layer.forward(
+        premixed = None
+        fuse_layers = hc_stream_enabled()
+        for idx, layer in enumerate(self.layers):
+            # The PLE layer changes the residual before its attention mix, so nothing is fused across that boundary.
+            nxt = self.layers[idx + 1] if fuse_layers and idx + 1 < len(self.layers) else None
+            next_attn_hc = nxt.attn_hc if nxt is not None and nxt.ple is None else None
+            out = layer.forward(
                 hyper_x,
                 cos=cos_tt,
                 sin=sin_tt,
@@ -1085,7 +1090,10 @@ class Qwen4Transformer:
                 chunk_start_idx=chunk_start_arg,
                 chunk_start_idx_tensor=chunk_start_tt,
                 qsa_prefill_ctx=qsa_pctx,
+                premixed=premixed,
+                next_attn_hc=next_attn_hc,
             )
+            hyper_x, premixed = out if next_attn_hc is not None else (out, None)
             if diag_norms is not None:
                 last_v = ttnn.to_torch(hyper_x)[0, :, T - 1, :].float()
                 diag_norms.append(float(last_v.norm()))

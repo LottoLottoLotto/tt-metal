@@ -22,6 +22,8 @@ from models.demos.blackhole.qwen4.hc_prefill_kernels import (
     hc_prefill_mix_reduce_w8,
     hc_prefill_pack4,
     hc_prefill_scale_pack4,
+    hc_prefill_stream,
+    hc_prefill_stream_supports,
 )
 from models.demos.blackhole.qwen4.hc_kernels import (
     hc_combine,
@@ -36,6 +38,14 @@ from models.demos.blackhole.qwen4.hc_kernels import (
     hc_sumk_silu,
     hc_up_mix,
 )
+
+
+def hc_stream_enabled() -> bool:
+    """QWEN4_HC_STREAM=1: prefill combine + next mix run as one tile-row streaming program (bit-identical).
+
+    QWEN4_HC_STREAM_HELPERS=1 adds the cores a 2048-token chunk leaves idle to it (also bit-identical).
+    """
+    return os.environ.get("QWEN4_HC_STREAM", "0").strip() == "1"
 
 
 def _cached_tensor(cache_dir: Path | None, name: str, device, build_fn):
@@ -236,6 +246,11 @@ class Qwen4HyperConnection:
             ttnn.L1_MEMORY_CONFIG if is_decode else ttnn.DRAM_MEMORY_CONFIG
         )
 
+        if not is_decode and mc == ttnn.DRAM_MEMORY_CONFIG:
+            streamed = self.stream_mix(hyper_x)
+            if streamed is not None:
+                return streamed[1], streamed[2]
+
         if is_decode and self.use_combine and rows <= 16 and self.hc_hidden_size == 8192 and self.hc_lowrank == 256:
             # Ultra-fast 3-op HC mix: hc_rmsnorm_pack (64c) -> hc_down_silu (72c Dual-NoC) -> hc_up_mix (64c Dual-NoC)
             hn = hc_rmsnorm_pack(hyper_x, self.norm_w, eps=self.eps, split_k=32)
@@ -369,6 +384,26 @@ class Qwen4HyperConnection:
         mixed = ttnn.multiply(s, 1.0 / float(self.hc_count), memory_config=mc)
         ttnn.deallocate(s)
         return mixed, inj_raw
+
+    def stream_mix(
+        self,
+        hyper_x: ttnn.Tensor,
+        block_out: ttnn.Tensor | None = None,
+        inj_raw: ttnn.Tensor | None = None,
+    ) -> tuple[ttnn.Tensor | None, ttnn.Tensor, ttnn.Tensor | None] | None:
+        """Prefill [previous combine +] this mix in one program -> (hyper_out or None, mixed, inj_raw or None).
+
+        Returns None when QWEN4_HC_STREAM is off or the tensors/grid are unsupported; callers then use
+        combine() and mix().
+        """
+        if not hc_stream_enabled() or not hc_prefill_stream_supports(
+            hyper_x, self.norm_w, self.w_down_inj, self.w_up, block_out, inj_raw
+        ):
+            return None
+        helpers = os.environ.get("QWEN4_HC_STREAM_HELPERS", "0").strip() == "1"
+        return hc_prefill_stream(
+            hyper_x, self.norm_w, self.w_down_inj, self.w_up, self.eps, block_out, inj_raw, helpers=helpers
+        )
 
     def mix_from_hn(self, hn: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Fast 2-op HC mix consuming pre-normalized hn from hc_combine_rmsnorm (deallocates hn)."""
