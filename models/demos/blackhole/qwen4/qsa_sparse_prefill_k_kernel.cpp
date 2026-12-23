@@ -8,7 +8,7 @@ constexpr uint32_t TABLE_GROUPS = 32768;
 constexpr uint32_t MASK_EXP = 0x8D8D8D8D;   // 2^14
 
 template <typename Acc>
-static uint32_t build_union(uint32_t blk, uint32_t pos0, uint32_t idx_l1, uint32_t table_l1, uint32_t out_l1,
+static uint32_t build_union(uint32_t blk, uint32_t pos0, uint32_t valid, uint32_t idx_l1, uint32_t table_l1, uint32_t out_l1,
                             const Acc& uacc) {
     const uint32_t G = (pos0 + blk * 32 + 32) >> 2;
     uint32_t n = 0;
@@ -21,7 +21,8 @@ static uint32_t build_union(uint32_t blk, uint32_t pos0, uint32_t idx_l1, uint32
             tab[i + 4] = 0; tab[i + 5] = 0; tab[i + 6] = 0; tab[i + 7] = 0;
         }
         const uint32_t* p = reinterpret_cast<const uint32_t*>(idx_l1);
-        for (uint32_t r = 0; r < 32; ++r) {
+        // Padding queries select nothing: they would pull stale keys into the union and so into the work split.
+        for (uint32_t r = 0; r < 32 && blk * 32 + r < valid; ++r) {
             const uint32_t vis = (pos0 + blk * 32 + r + 1) >> 2;
             uint32_t v = vis > base ? vis - base : 0;
             if (v > lim) v = lim;
@@ -66,7 +67,7 @@ void kernel_main() {
     constexpr auto ix_args = TensorAccessorArgs<pt_args.next_compile_time_args_offset()>();
     constexpr auto un_args = TensorAccessorArgs<ix_args.next_compile_time_args_offset()>();
     const uint32_t core = get_arg_val<uint32_t>(0);
-    // common: kv, page table, union, B, pos0, page-table row, active pages, idx stride (1 or 4), idx[4], xy[cores]
+    // common: kv, page table, union, B, pos0, page-table row, active pages, idx stride (1 or 4), idx[4], xy[cores], valid tokens
     const uint32_t B = get_common_arg_val<uint32_t>(3), pos0 = get_common_arg_val<uint32_t>(4);
     const uint32_t stride = get_common_arg_val<uint32_t>(7);
     const auto kacc = TensorAccessor(kv_args, get_common_arg_val<uint32_t>(0));
@@ -87,7 +88,7 @@ void kernel_main() {
             noc_async_read_page((core * 32 + r) / stride, ix, idx_l1 + r * 2048);
         }
         noc_async_read_barrier();
-        const uint32_t n = build_union(core, pos0, idx_l1, get_write_ptr(cb_table), idx_l1 + 65536, uacc);
+        const uint32_t n = build_union(core, pos0, get_common_arg_val<uint32_t>(12 + cores), idx_l1, get_write_ptr(cb_table), idx_l1 + 65536, uacc);
         const uint32_t scratch = raw + 2048;
         *reinterpret_cast<volatile uint32_t*>(scratch) = n;
         const uint32_t xy = get_common_arg_val<uint32_t>(12);

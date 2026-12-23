@@ -1,14 +1,14 @@
 // QSA prefill selection, exact step (both data-movement RISCs, rows split between them).
 // In: per query the 1,024 best groups by BF16 score, best first (stock topk_large_indices), and all scores in FP32 tiles.
 // Out: the exact top 512 by (FP32 score descending, group id ascending), order of the ids unspecified.
-// BF16 packing is monotone and moves a score by at most one BF16 ulp. With t = FP32 score of candidate 511 and a margin of
-// 3 ulp, every candidate ranked above the first score > t + 3 ulp (walking up) is in, everything from the first score
-// < t - 3 ulp (walking down) on is out; only the window between is ranked. If the walk down reaches the end of the list,
+// BF16 packing is monotone and moves a score by less than one BF16 ulp. With t = FP32 score of candidate 511 and a margin of
+// 2 ulp, every candidate ranked above the first score > t + 2 ulp (walking up) is in, everything from the first score
+// < t - 2 ulp (walking down) on is out; only the window between is ranked, by quickselect. If the walk down reaches the end of the list,
 // the candidates may be incomplete: the row is then selected from all of its FP32 scores (counted in stats).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
-constexpr uint32_t K = 1024, KEEP = 512, NONE = 0xFFFFFFFF, MARGIN = 3u << 16, STEP = 32;
+constexpr uint32_t K = 1024, KEEP = 512, NONE = 0xFFFFFFFF, MARGIN = 2u << 16, STEP = 32;
 
 template <typename Acc>
 static inline uint64_t score_addr(const Acc& fa, uint32_t row, uint32_t g, uint32_t wt) {
@@ -46,6 +46,23 @@ void kernel_main() {
         while (p > 0 && (wsc[p - 1] < s || (wsc[p - 1] == s && wid[p - 1] > g))) { wsc[p] = wsc[p - 1]; wid[p] = wid[p - 1]; --p; }
         wsc[p] = s; wid[p] = g;
     };
+    auto before = [&](uint32_t sa, uint32_t ga, uint32_t sb, uint32_t gb) { return sa > sb || (sa == sb && ga < gb); };
+    // Move the `need` best of wid/wsc[0..n) to the front.
+    auto select = [&](uint32_t n, uint32_t need) {
+        uint32_t lo = 0, hi = n;                       // the boundary lies in [lo, hi)
+        while (hi - lo > 1 && need > lo && need < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2, ps = wsc[mid], pg = wid[mid];
+            wsc[mid] = wsc[hi - 1]; wid[mid] = wid[hi - 1];
+            uint32_t p = lo;
+            for (uint32_t i = lo; i < hi - 1; ++i) {
+                const uint32_t si = wsc[i], gi = wid[i];
+                if (before(si, gi, ps, pg)) { wsc[i] = wsc[p]; wid[i] = wid[p]; wsc[p] = si; wid[p] = gi; ++p; }
+            }
+            wsc[hi - 1] = wsc[p]; wid[hi - 1] = wid[p]; wsc[p] = ps; wid[p] = pg;
+            if (need == p || need == p + 1) break;
+            if (need < p) hi = p; else lo = p + 1;
+        }
+    };
     // FP32 scores of candidates [a, b), b - a <= STEP, into score lines at `base`; one read per candidate.
     auto fetch = [&](uint32_t row, uint32_t a, uint32_t b, uint32_t base) {
         for (uint32_t i = a; i < b; ++i) if (idx[i] != NONE) noc_async_read(score_addr(fa, row, idx[i], wt), line + (base + i - a) * 64, 64);
@@ -69,8 +86,10 @@ void kernel_main() {
         for (uint32_t b = KEEP, step = 0; open && b < K; b += STEP, ++step) {       // walk down
             if (step) fetch(row, b, b + STEP, STEP);
             for (uint32_t i = b; i < b + STEP; ++i) {
-                if (idx[i] == NONE || value(i, STEP + i - b) < lo) { open = false; complete = true; break; }
-                insert(n, K, idx[i], value(i, STEP + i - b));
+                if (idx[i] == NONE) { open = false; complete = true; break; }
+                const uint32_t s = value(i, STEP + i - b);
+                if (s < lo) { open = false; complete = true; break; }
+                wsc[n] = s; wid[n++] = idx[i];
             }
         }
         if (complete) {
@@ -80,13 +99,13 @@ void kernel_main() {
                 for (uint32_t i = b; i-- > b - STEP;) {
                     const uint32_t s = value(i, i - (b - STEP));
                     if (s > hi) { first = i + 1; open = false; break; }
-                    if (n == K) { open = false; complete = false; break; }
-                    insert(n, K, idx[i], s);
+                    wsc[n] = s; wid[n++] = idx[i];             // at most K entries: every candidate enters once
                 }
             }
         }
         if (n > max_window) max_window = n;
         if (complete) {
+            select(n, KEEP - first);
             for (uint32_t i = 0; i < first; ++i) out[i] = idx[i];
             for (uint32_t i = first; i < KEEP; ++i) out[i] = wid[i - first];
         } else {

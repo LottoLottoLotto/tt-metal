@@ -39,17 +39,24 @@ def note(why):
 
 
 def why_dense(q, k_cache, v_cache, page_table, pos0: int):
-    """None if this chunk can run sparse, else the reason. Checked before anything is allocated."""
-    dev, T = q.device(), int(q.shape[2])
-    if not supported(dev, q, k_cache, v_cache, page_table):
+    """None if this chunk runs sparse, else the reason. Depends only on static configuration and pos0: free memory must
+    never decide, or a resumed prompt could take another path than a cold one (see memory_ok)."""
+    T = int(q.shape[2])
+    if not supported(q.device(), q, k_cache, v_cache, page_table):
         return "unsupported shape, dtype, memory or grid"
     if pos0 < 4096 or pos0 % 64:
         return "too few complete groups before the chunk"
     if pos0 + T > int(page_table.shape[-1]) * 64 or (pos0 + T) // 4 > MAX_GROUPS:
         return "chunk ends beyond the page table or the group limit"
-    if ttnn.device.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank < L1_NEED:
-        return "not enough contiguous L1"
     return None
+
+
+def memory_ok(device, max_tokens: int):
+    """Startup check, after all persistent buffers exist: (fits, L1 bytes free per core, DRAM bytes free per bank)."""
+    free = [ttnn.device.get_memory_view(device, t).largest_contiguous_bytes_free_per_bank for t in (ttnn.BufferType.L1, ttnn.BufferType.DRAM)]
+    cols = ((max_tokens // 4 + 511) // 512) * 512
+    need_dram = 2048 * cols * 6 // 8 + (16 << 20)       # FP32 + BF16 scores, plus candidates, unions and states
+    return free[0] >= L1_NEED and free[1] >= need_dram, free[0], free[1]
 
 
 def _acc(*ts):
@@ -59,8 +66,10 @@ def _acc(*ts):
     return out
 
 
-def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_row: int = 0):
+def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_row: int = 0, T_valid: int | None = None):
     """q [1,16,T,256] BF16; groups: one [..,T,512] uint32 row-major tensor or 4 tensors holding queries p%4 = 0..3.
+    Rows >= T_valid (padding) attend only to their own incomplete group.
+    The result depends only on the inputs and pos0, not on addresses, block ids or free memory.
     Returns [1,16,T,256] BF16 TILE in DRAM."""
     dev = q.device()
     if not supported(dev, q, k_cache, v_cache, page_table):
@@ -112,7 +121,7 @@ def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_r
     ga = [g.buffer_address() for g in groups]
     ga += [ga[0]] * (4 - len(ga))
     head = [page_table.buffer_address(), union.buffer_address(), B, pos0, pt_row, active]
-    cr_k = [k_cache.buffer_address()] + head + [len(groups)] + ga + xy
+    cr_k = [k_cache.buffer_address()] + head + [len(groups)] + ga + xy + [T if T_valid is None else int(T_valid)]
     cr_v = [v_cache.buffer_address()] + head + [q.buffer_address(), out.buffer_address(), state.buffer_address()]
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     kernels = [

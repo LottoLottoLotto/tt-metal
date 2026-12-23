@@ -173,6 +173,7 @@ class Qwen4Transformer:
         )
         # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
         self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
+        self._sparse_prefill_fits = None
         self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
         self._qsa_scratch = None
         self._cos_dev = None
@@ -805,9 +806,15 @@ class Qwen4Transformer:
             raise ValueError(f"Invalid start_pos={start_pos} for T={T}")
         if start_pos > 0 and (start_pos % chunk_size != 0):
             raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
-        index_from = self._qsa_threshold
-        if self._sparse_prefill_threshold > 0:
-            index_from = min(index_from, self._sparse_prefill_threshold + 1)
+        if self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits is None and not (self._qsa_lazy and self._qsa_scratch is None):
+            # Decided once per process, so that every later prompt, cold or resumed, takes the same path.
+            from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
+            ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
+            self._sparse_prefill_fits = ok
+            print(f"[Qwen4] sparse prefill {'on' if ok else 'OFF, not enough memory'}: free L1 {l1} B/core, DRAM {dram} B/bank", flush=True)
+        # Sparse prefill needs the index from token 0. A prompt that starts short can be resumed beyond the threshold later
+        # and must then match a cold run, so the index is written for every prompt.
+        index_from = 0 if (self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits) else self._qsa_threshold
         if force_qsa_index and self._qsa_enabled:
             self._qsa_index_active = True
         elif self._qsa_lazy:
@@ -1080,6 +1087,7 @@ class Qwen4Transformer:
         # The index keys are rotated with plain text positions, so chunks of M-RoPE requests stay dense.
         qsa_sparse = bool(
             qsa_pctx is not None
+            and bool(self._sparse_prefill_fits)
             and 0 < self._sparse_prefill_threshold < self.seq_pos + T
             and getattr(self.rope, "_req_cos", None) is None
             and int(getattr(self.rope, "rope_delta", 0)) == 0

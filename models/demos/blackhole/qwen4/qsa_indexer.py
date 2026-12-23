@@ -397,7 +397,7 @@ class Qwen4QSAIndexer:
         return ttnn.concat([rot, rest], dim=-1)
 
     def sparse_prefill_attention(self, q, k_cache, v_cache, normed_x, cos, sin, page_table, pos0: int, T_valid: int):
-        """Exact top-512 selection + sparse attention for one prefill chunk; None if this chunk must run dense."""
+        """Exact top-512 selection + sparse attention for one prefill chunk; None if this chunk runs dense."""
         from models.demos.blackhole.qwen4 import qsa_sparse_prefill as sp
 
         if self._keys_chunk != (int(pos0), int(T_valid)):
@@ -409,7 +409,7 @@ class Qwen4QSAIndexer:
         iq = self.prefill_index_queries(normed_x, cos, sin)
         groups = sp.select_groups(iq, self.paged_idx_k_cache, page_table, pos0)
         ttnn.deallocate(iq)
-        out = sp.sparse_prefill_sdpa(q, k_cache, v_cache, page_table, [groups], pos0)
+        out = sp.sparse_prefill_sdpa(q, k_cache, v_cache, page_table, [groups], pos0, T_valid=T_valid)
         ttnn.deallocate(groups)
         return out
 
