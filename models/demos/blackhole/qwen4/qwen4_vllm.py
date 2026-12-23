@@ -343,7 +343,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         self.max_batch_size = int(max_batch_size)
         self._active_l1_slot: int | None = None
         self._active_l1_dirty: bool = False
-        self._slot_prefill_pos: dict[int, int] = {}
+        self._slot_prefill_pos: dict[int, tuple] = {}  # slot -> (position, request id, digest of the tokens before it)
         self._last_prefill_drafts: dict[int, tuple[int | None, torch.Tensor | None]] = {}
         self._per_req_draft_dist: dict[str, tuple[torch.Tensor, torch.Tensor] | None] = {}
         self._mtp_compiled = False
@@ -897,7 +897,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         return out, rope_deltas
 
     def _prefill_forward_batched(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
-        from vllm_tt_plugin.prefix_resume import REGISTRY
+        from vllm_tt_plugin.prefix_resume import REGISTRY, token_key
 
         model = self.model[0]
 
@@ -955,8 +955,10 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 if self.mtp is not None:
                     self.mtp.reset()
                 self._slot_prefill_pos.pop(slot, None)
-            elif self._slot_prefill_pos.get(slot) == spos:
-                # Chunked prefill continuation: only reload from DRAM if another slot overwrote L1
+            elif slot in self._slot_prefill_pos and self._slot_prefill_pos[slot] == (spos, req_id, token_key(full_ids_1d, spos, mm=mm_u)):
+                # Chunked prefill continuation: only reload from DRAM if another slot overwrote L1.
+                # The position alone is not enough: an aborted request leaves its entry behind, and the slot's next
+                # request can resume from its own snapshot at the same position.
                 is_chunk_cont = True
                 if self._active_l1_slot != slot:
                     model.load_slot_to_active(slot)
@@ -1047,7 +1049,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                         getattr(model, "_last_prefill_draft_logits", None),
                     )
             else:
-                self._slot_prefill_pos[slot] = plen
+                self._slot_prefill_pos[slot] = (plen, req_id, token_key(full_ids_1d, plen, mm=mm_u))
             out_logits.append(lg_u.reshape(1, -1))
 
         out = torch.stack(out_logits, dim=0)  # [N, 1, vocab_size]
@@ -1090,8 +1092,10 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         self._active_l1_slot = None
 
     def clear_req_draft_state(self, req_ids) -> None:
+        """The plugin calls this with every finished, aborted or preempted request before the next prefill."""
         for rid in req_ids:
             self._per_req_draft_dist.pop(rid, None)
+        self._slot_prefill_pos = {s: e for s, e in self._slot_prefill_pos.items() if e[1] not in req_ids}
 
     def mtp_first_drafts(
         self,
