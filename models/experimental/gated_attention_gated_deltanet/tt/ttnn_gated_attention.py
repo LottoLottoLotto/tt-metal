@@ -10,7 +10,7 @@ import os as _os
 from functools import lru_cache
 
 import ttnn
-from models.experimental.gated_attention_gated_deltanet.tt import prefill_split_heads
+from models.experimental.gated_attention_gated_deltanet.tt import gdn_prefill_front as prefill_front, prefill_split_heads
 
 
 @lru_cache(maxsize=32)
@@ -430,6 +430,8 @@ def gated_attention_forward_ttnn(
                 program_config=program_config,
             )
             return ttnn.reshape(out, original_shape[:-1] + [out.shape[-1]])
+        if program_config is None and B == 1 and T >= 32 and prefill_front.enabled("QWEN4_FA_MM_CFG"):
+            program_config = prefill_front.projection_config(x, weight, ckc)
         return ttnn.linear(
             x,
             weight,
