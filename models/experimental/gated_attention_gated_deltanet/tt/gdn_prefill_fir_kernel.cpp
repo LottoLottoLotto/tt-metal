@@ -1,27 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 // GDN prefill K=4 causal FIR + SiLU + Q/K/V split straight from the projection output, BF16, B=1, D=8192.
-//   projection [1, rows * 32, in_stride * 32] TILE DRAM, columns 0..255 are Q|K|V before the convolution
+//   projection [1, rows * 32, in_stride * 32] TILE DRAM or L1, columns 0..255 are Q|K|V before the convolution
 //   history    [1, 3, 8192] ROW_MAJOR on one L1 core: the three tokens before this chunk (the live conv state)
 //   taps       4 x [1, 1, 8192] TILE DRAM
 // out[t] = silu(((x[t-3] * w0 + x[t-2] * w1) + x[t-1] * w2) + x[t] * w3), rounded to BF16 after every step, which is
-// the arithmetic of fused_fir_kernel.cpp: the 16-bit DEST rounds each step, so the accumulator never leaves DEST.
+// the arithmetic of fused_fir_kernel.cpp. One SFPU pass keeps the accumulator in a register and applies the rounding of
+// ttnn's mul, addcmul and silu after each step.
 // The core that owns row 0 of a column reads that column's history and then replaces it by tokens
 // valid_len - 3 .. valid_len - 1, so the concat, the state slice and the state copies disappear.
 #include <cstdint>
 #include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/compute_kernel_api.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
-#include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/pack.h"
+#ifdef TRISC_MATH
+#include "ckernel_sfpu_conversions.h"
+#include "ckernel_sfpu_sigmoid.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+// DEST tiles 0..3 = x[t-3], x[t-2], x[t-1], x[t]; 4..7 = their taps. Result in tile 0. 16-bit DEST only.
+static void fir_silu_face() {
+    using namespace sfpi;
+    using namespace ckernel::sfpu;
+    constexpr int kTileRows = 32;  // DEST rows of one tile in SFPU strides
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        vFloat x = dst_reg[0];
+        vFloat w = dst_reg[4 * kTileRows];
+        vFloat acc = float32_to_bf16_rne(x * w);
+        v_if(x == 0 || w == 0) { acc = 0.0f; }
+        v_endif;
+        acc = convert<vFloat16b>(dst_reg[1 * kTileRows] * dst_reg[5 * kTileRows] + acc, RoundMode::Nearest);
+        acc = convert<vFloat16b>(dst_reg[2 * kTileRows] * dst_reg[6 * kTileRows] + acc, RoundMode::Nearest);
+        acc = convert<vFloat16b>(dst_reg[3 * kTileRows] * dst_reg[7 * kTileRows] + acc, RoundMode::Nearest);
+        dst_reg[0] = convert<vFloat16b>(acc * _sfpu_sigmoid_<false>(acc), RoundMode::Nearest);
+        dst_reg++;
+    }
+}
+#endif
 #endif
 
 namespace gdn_fir {
 constexpr uint32_t kTile = 2048;
 constexpr uint32_t kCols = 256;
-constexpr uint32_t kOldest = 0, kTap0 = 1, kInputs = 2, kTaps = 3, kScratch = 6, kOut = 16;
+constexpr uint32_t kInputs = 0, kTaps = 1, kScratch = 6, kOut = 16;  // four tiles per item and per column, oldest first
 constexpr uint32_t kRows = get_named_compile_time_arg_val("rows");
 #if defined(COMPILE_FOR_NCRISC)
 constexpr uint32_t kHalf = 32;       // one face row
@@ -64,7 +86,8 @@ void kernel_main() {
     const uint32_t end = get_arg_val<uint32_t>(1);
 #if defined(COMPILE_FOR_NCRISC)
     const auto dram = tensor_accessor::make_interleaved_dspec<true>();
-    const auto input = TensorAccessor(dram, get_common_arg_val<uint32_t>(0), kTile);
+    const auto input = TensorAccessor(tensor_accessor::make_interleaved_dspec<
+        get_named_compile_time_arg_val("input_dram") == 1>(), get_common_arg_val<uint32_t>(0), kTile);
     const uint32_t state = get_common_arg_val<uint32_t>(5);
     const uint64_t state_noc = get_noc_addr(get_common_arg_val<uint32_t>(6), get_common_arg_val<uint32_t>(7), state);
     const uint32_t valid_len = get_common_arg_val<uint32_t>(8);
@@ -79,13 +102,11 @@ void kernel_main() {
     bool fresh = true;
     for (uint32_t item = begin; item < end; ++item) {
         if (fresh) {
-            cb_reserve_back(kTap0, 1);
-            cb_reserve_back(kTaps, 3);
-            const uint32_t first = get_write_ptr(kTap0);
-            const uint32_t others = get_write_ptr(kTaps);
+            cb_reserve_back(kTaps, 4);
+            const uint32_t taps = get_write_ptr(kTaps);
             for (uint32_t tap = 0; tap < 4; ++tap) {
                 const auto weight = TensorAccessor(dram, get_common_arg_val<uint32_t>(1 + tap), kTile);
-                noc_async_read(weight.get_noc_addr(col), tap == 0 ? first : others + (tap - 1) * kTile, kTile);
+                noc_async_read(weight.get_noc_addr(col), taps + tap * kTile, kTile);
             }
             if (row != 0) {
                 noc_async_read(input.get_noc_addr((row - 1) * in_stride + col), spare, kTile);
@@ -123,26 +144,19 @@ void kernel_main() {
                 }
                 noc_async_writes_flushed();
             }
-            broadcast_tap(first);
-            for (uint32_t tap = 0; tap < 3; ++tap) broadcast_tap(others + tap * kTile);
-            cb_push_back(kTap0, 1);
-            cb_push_back(kTaps, 3);
+            for (uint32_t tap = 0; tap < 4; ++tap) broadcast_tap(taps + tap * kTile);
+            cb_push_back(kTaps, 4);
             fresh = false;
         }
-        cb_reserve_back(kOldest, 1);
-        cb_reserve_back(kInputs, 3);
-        const uint32_t oldest = get_write_ptr(kOldest);
+        cb_reserve_back(kInputs, 4);
         const uint32_t inputs = get_write_ptr(kInputs);
-        const uint32_t tile = inputs + 2 * kTile;
+        const uint32_t tile = inputs + 3 * kTile;
         noc_async_read(input.get_noc_addr(row * in_stride + col), tile, kTile);
         noc_async_read_barrier();
-        shift_tile(tile, tail, oldest, 3);
-        shift_tile(tile, tail, inputs, 2);
-        shift_tile(tile, tail, inputs + kTile, 1);
+        for (uint32_t shift = 1; shift < 4; ++shift) shift_tile(tile, tail, inputs + (3 - shift) * kTile, shift);
         save_tail(tile, next_tail);
         noc_async_read_barrier();
-        cb_push_back(kOldest, 1);
-        cb_push_back(kInputs, 3);
+        cb_push_back(kInputs, 4);
         const uint32_t swap = tail;
         tail = next_tail;
         next_tail = swap;
@@ -175,36 +189,19 @@ void kernel_main() {
     }
     noc_async_write_barrier();
 #elif defined(COMPILE_FOR_TRISC)
-    unary_op_init_common(kOldest, kOut);
+    unary_op_init_common(kInputs, kOut);  // inputs and taps are both BF16
+    copy_tile_to_dst_init_short(kInputs);
+    MATH((SFPU_UNARY_INIT_FN(silu, ckernel::sfpu::silu_init, (false))));
     uint32_t row = begin % kRows;
-    bool fresh = true;
     for (uint32_t item = begin; item < end; ++item) {
-        if (fresh) {
-            cb_wait_front(kTap0, 1);
-            cb_wait_front(kTaps, 3);
-            fresh = false;
-        }
-        cb_wait_front(kOldest, 1);
-        cb_wait_front(kInputs, 3);
+        cb_wait_front(kTaps, 4);
+        cb_wait_front(kInputs, 4);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short_with_dt(kTaps, kOldest);
-        copy_tile(kOldest, 0, 0);
-        copy_tile_to_dst_init_short_with_dt(kOldest, kTap0);
-        copy_tile(kTap0, 0, 1);
-        copy_tile_to_dst_init_short_with_dt(kTap0, kInputs);
-        for (uint32_t tap = 0; tap < 3; ++tap) copy_tile(kInputs, tap, 2 + tap);
-        copy_tile_to_dst_init_short_with_dt(kInputs, kTaps);
-        for (uint32_t tap = 0; tap < 3; ++tap) copy_tile(kTaps, tap, 5 + tap);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
-        addcmul_tile_init();
-        for (uint32_t tap = 0; tap < 3; ++tap)
-            addcmul_tile<DataFormat::Float16_b>(0, 2 + tap, 5 + tap, 0, 0x3f800000u);
-        silu_tile_init();
-        silu_tile(0);
+        for (uint32_t t = 0; t < 4; ++t) copy_tile(kInputs, t, t);
+        for (uint32_t t = 0; t < 4; ++t) copy_tile(kTaps, t, 4 + t);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(fir_silu_face, 0, VectorMode::RC)));
         tile_regs_commit();
-        cb_pop_front(kOldest, 1);
-        cb_pop_front(kInputs, 3);
+        cb_pop_front(kInputs, 4);
         cb_reserve_back(kOut, 1);
         tile_regs_wait();
         pack_tile(0, kOut);
@@ -212,9 +209,7 @@ void kernel_main() {
         cb_push_back(kOut, 1);
         if (++row == kRows) {
             row = 0;
-            fresh = true;
-            cb_pop_front(kTap0, 1);
-            cb_pop_front(kTaps, 3);
+            cb_pop_front(kTaps, 4);
         }
     }
 #endif

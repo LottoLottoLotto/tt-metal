@@ -81,6 +81,10 @@ def projection_config(x, weight, compute_config):
     return _matmul_config(int(x.shape[-2]) // 32, int(x.shape[-1]) // 32, int(weight.shape[-1]) // 32)
 
 
+def l1_free(device):
+    return ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+
+
 def _core_set():
     return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(_GRID[0] - 1, _GRID[1] - 1))})
 
@@ -157,15 +161,16 @@ def fir_direct(qkv, taps, history, tokens, valid_len):
         ttnn.corerange_to_cores(history.memory_config().shard_spec.grid, row_wise=True)[0])
     cores = _core_set()
     rows = tokens // 32
+    dram = int(qkv.memory_config().buffer_type == ttnn.BufferType.DRAM)
     kernels = _kernels(
-        "gdn_prefill_fir_kernel.cpp", rows,
+        "gdn_prefill_fir_kernel.cpp", (rows, dram),
         [int(qkv.buffer_address()), *(int(t.buffer_address()) for t in taps), int(history.buffer_address()), owner.x,
          owner.y, int(valid_len), int(qkv.padded_shape[-1]) // 32],
         [int(t.buffer_address()) for t in (q, k, v)],
-        lambda: (cores, [("rows", rows)], _split(256 * rows), _compute(ttnn.MathFidelity.HiFi4, False, (0, 1)), []))
+        lambda: (cores, [("rows", rows), ("input_dram", dram)], _split(256 * rows), _compute(ttnn.MathFidelity.HiFi4, False), []))
     program = ttnn.ProgramDescriptor(
         kernels=kernels, semaphores=[],
-        cbs=[_cb(0, 2, cores), _cb(1, 1, cores), _cb(2, 6, cores), _cb(3, 3, cores), _cb(6, 2, cores), _cb(16, 4, cores)])
+        cbs=[_cb(0, 8, cores), _cb(1, 4, cores), _cb(6, 2, cores), _cb(16, 4, cores)])
     ttnn.generic_op([qkv, *taps, history, q, k, v], program)
     return q, k, v
 
@@ -189,9 +194,9 @@ def _rule_cbs():
     cbs = [_cb(i, n * _DEPTH, _core_set(), f32) for i, n in ((25, 4), (26, 4), (27, 4), (28, 1), (29, 4), (30, 1), (31, 1))]
     b = _BATCH
     cbs += [_cb(i, 4 * b, prep) for i in (0, 1, 2)] + [_cb(i, b, prep, f32) for i in (3, 4)]
-    cbs += [_cb(i, 1, prep, f32) for i in (5, 6, 7, 8, 9)] + [_cb(16, 3, prep)]
-    cbs += [_cb(i, 4 * b, prep, f32) for i in (10, 13, 14, 15)]
-    cbs += [_cb(i, b, prep, f32) for i in (11, 12, 17, 18, 19, 20, 21, 22, 23, 24)]
+    cbs += [_cb(i, 1, prep, f32) for i in (5, 6, 7, 8, 9)] + [_cb(16, b, prep, f32), _cb(32, 3, prep)]
+    cbs += [_cb(i, 4 * b, prep, f32) for i in (13, 14, 15)] + [_cb(10, 8 * b, prep, f32)]
+    cbs += [_cb(i, 2 * b, prep, f32) for i in (11, 12)] + [_cb(i, b, prep, f32) for i in (17, 18, 19, 20, 21, 22, 23, 24)]
     cbs += [_cb(0, 16, scan), _cb(11, 16, scan), _cb(16, 8, scan, f32)]
     cbs += [_cb(i, 4, scan, f32) for i in (3, 4, 5, 6, 7)] + [_cb(i, 16, scan, f32) for i in (1, 8, 9)]
     state = _cb(2, 16, scan, f32)  # shared with 10, its full-precision view
@@ -222,7 +227,7 @@ def rule_supported(device, state, ab_weight, scale, bias, heads, tokens, valid_l
         raise RuntimeError("QWEN4_GDN_FAST_RULE=1 must be set when the weights are loaded: the [a | b] projection is missing")
     prep, scan, cbs = _rule_cbs()
     need = max(sum(cb.total_size for cb in cbs if cb.core_ranges != other) for other in (prep, scan))
-    free = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    free = l1_free(device)
     if free < need:
         print(f"[GDN] fused prefill rule skipped: {free} B of L1 free per core, {need} B needed", flush=True)
         return False

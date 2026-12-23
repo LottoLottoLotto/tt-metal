@@ -35,7 +35,7 @@ namespace gdn_prep {
 constexpr uint32_t kBatch = get_named_compile_time_arg_val("batch");
 constexpr uint32_t kW = 4;  // tiles per head row (128 channels), for keys and values
 constexpr uint32_t q = 0, k = 1, v = 2, g = 3, beta = 4, eye = 5, tril = 6, ones = 7, mask_diag = 8, mask_low = 9;
-constexpr uint32_t sq = 10, rs = 11, inv = 12, qn = 13, kn = 14, kbeta = 15, scratch = 16;
+constexpr uint32_t sq = 10, rs = 11, inv = 12, qn = 13, kn = 14, kbeta = 15, qk = 16, scratch = 32;
 constexpr uint32_t decay = 17, dexp = 18, dfac = 19, drow = 20, t1 = 21, t2 = 22, lmask = 23, nd = 24;
 constexpr uint32_t o_vbeta = 25, o_kd = 26, o_qdecay = 27, o_intra = 28, o_kdect = 29, o_dl = 30, o_tinv = 31;
 constexpr uint32_t kGroups = 32 / kBatch;  // batches per chunk
@@ -49,16 +49,18 @@ namespace {
 FORCE_INLINE void zero(uint32_t address, uint32_t bytes) {
     for (; bytes > 0; bytes -= 512, address += 512) noc_async_read(get_noc_addr(MEM_ZEROS_BASE), address, 512);
 }
-template <typename F>
-FORCE_INLINE void constant(uint32_t cb, F&& on) {
+// One FLOAT32 tile with ones where first(i) <= j < last(i).
+template <typename First, typename Last>
+FORCE_INLINE void constant(uint32_t cb, First&& first, Last&& last) {
     cb_reserve_back(cb, 1);
     const uint32_t address = get_write_ptr(cb);
     zero(address, 4096);
     noc_async_read_barrier();
-    auto p = reinterpret_cast<volatile uint32_t*>(address);
-    for (uint32_t i = 0; i < 32; ++i)
-        for (uint32_t j = 0; j < 32; ++j)
-            if (on(i, j)) p[(i / 16) * 512 + (j / 16) * 256 + (i % 16) * 16 + j % 16] = 0x3f800000u;
+    for (uint32_t i = 0; i < 32; ++i) {
+        auto row = reinterpret_cast<volatile uint32_t*>(address) + (i / 16) * 512 + (i % 16) * 16;
+        const uint32_t end = last(i);
+        for (uint32_t j = first(i); j < end; ++j) row[j < 16 ? j : 256 - 16 + j] = 0x3f800000u;
+    }
     cb_push_back(cb, 1);
 }
 }  // namespace
@@ -70,7 +72,7 @@ using namespace gdn_prep;
 FORCE_INLINE void need(uint32_t cb, uint32_t n) { cb_wait_front(cb, n); }
 FORCE_INLINE void drop(uint32_t cb, uint32_t n) { cb_pop_front(cb, n); }
 
-// n output tiles, four per DEST window; math(i, dst) forms tile i.
+// n output tiles, at most four per DEST window; math(first tile, count) forms them in DEST 0..count - 1.
 template <typename F>
 FORCE_INLINE void emit(uint32_t out, uint32_t n, F&& math) {
     cb_reserve_back(out, n);
@@ -85,76 +87,65 @@ FORCE_INLINE void emit(uint32_t out, uint32_t n, F&& math) {
     }
     cb_push_back(out, n);
 }
-// Elementwise with b fixed (step 0) or walking (step 1).
+// Every CB below is FLOAT32 except q, k and v, so only the helpers that read those switch the unpacker formats.
+// Elementwise over n tiles; an operand with step 0 is one fixed tile.
 void mul(uint32_t a, uint32_t b, uint32_t step, uint32_t out, uint32_t n) {
-    reconfig_data_format(a, b);
     mul_tiles_init(a, b);
     emit(out, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) mul_tiles(a, b, t + j, (t + j) * step, j); });
 }
-void add(uint32_t a, uint32_t step, uint32_t b, uint32_t out, uint32_t n) {
-    reconfig_data_format(a, b);
+void add(uint32_t a, uint32_t step, uint32_t b, uint32_t out) {
     add_tiles_init(a, b);
-    emit(out, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) add_tiles(a, b, (t + j) * step, t + j, j); });
+    emit(out, kBatch, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) add_tiles(a, b, (t + j) * step, t + j, j); });
 }
-void sub(uint32_t a, uint32_t b, uint32_t out, uint32_t n) {
-    reconfig_data_format(a, b);
+void sub(uint32_t a, uint32_t b, uint32_t out) {
     sub_tiles_init(a, b);
-    emit(out, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) sub_tiles(a, b, t + j, t + j, j); });
+    emit(out, kBatch, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) sub_tiles(a, b, t + j, t + j, j); });
 }
-// One product per output tile; a fixed (step 0) or walking.
-void mm(uint32_t a, uint32_t step, uint32_t b, uint32_t out, uint32_t n) {
-    reconfig_data_format(b, a);
+// One product per output tile.
+void mm(uint32_t a, uint32_t step, uint32_t b, uint32_t out) {
     matmul_init(a, b, 0);
-    emit(out, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) matmul_tiles(a, b, (t + j) * step, t + j, j); });
+    emit(out, kBatch, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) matmul_tiles(a, b, (t + j) * step, t + j, j); });
 }
 // out[i] = a[i, :] @ b[i, :]^T over the four key tiles.
-void gram(uint32_t a, uint32_t b, uint32_t out, uint32_t n) {
-    reconfig_data_format(b, a);
+void gram(uint32_t a, uint32_t b, uint32_t out) {
     matmul_init(a, b, 1);
-    emit(out, n, [&](uint32_t t, uint32_t m) {
+    emit(out, kBatch, [&](uint32_t t, uint32_t m) {
         for (uint32_t j = 0; j < m; ++j)
             for (uint32_t c = 0; c < kW; ++c) matmul_tiles(a, b, (t + j) * kW + c, (t + j) * kW + c, j);
     });
 }
-void rowsum(uint32_t a, uint32_t out, uint32_t n) {
-    reconfig_data_format(ones, a);
+void rowsum(uint32_t a, uint32_t out) {
     matmul_init(a, ones, 0);
-    emit(out, n, [&](uint32_t t, uint32_t m) {
+    emit(out, kBatch, [&](uint32_t t, uint32_t m) {
         for (uint32_t j = 0; j < m; ++j)
             for (uint32_t c = 0; c < kW; ++c) matmul_tiles(a, ones, (t + j) * kW + c, 0, j);
     });
 }
-// a has width tiles per item, scaled per row by column 0 of col[item].
-void scale_rows(uint32_t a, uint32_t col, uint32_t out, uint32_t n) {
-    reconfig_data_format(a, col);
+// The four tiles of one item, scaled per row by column 0 of col[item].
+void scale_item(uint32_t a, uint32_t col, uint32_t out, uint32_t item) {
     mul_bcast_cols_init_short(a, col);
-    emit(out, n * kW, [&](uint32_t t, uint32_t m) {
-        for (uint32_t j = 0; j < m; ++j) mul_tiles_bcast_cols(a, col, t + j, (t + j) / kW, j);
-    });
+    emit(out, kW, [&](uint32_t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) mul_tiles_bcast_cols(a, col, item * kW + j, item, j); });
 }
-void exp_of(uint32_t a, uint32_t out, uint32_t n) {
-    reconfig_data_format_srca(a);
+void scale_rows(uint32_t a, uint32_t col, uint32_t out) {
+    for (uint32_t i = 0; i < kBatch; ++i) scale_item(a, col, out, i);
+}
+// mode C leaves columns 16..31 as they are; only for results read through column 0.
+void exp_of(uint32_t a, uint32_t out, VectorMode mode) {
     copy_tile_to_dst_init_short(a);
     exp_tile_init();
-    emit(out, n, [&](uint32_t t, uint32_t m) {
+    emit(out, kBatch, [&](uint32_t t, uint32_t m) {
         for (uint32_t j = 0; j < m; ++j) copy_tile(a, t + j, j);
-        for (uint32_t j = 0; j < m; ++j) exp_tile(j);
+        for (uint32_t j = 0; j < m; ++j) exp_tile(j, mode);
     });
 }
-void transposed(uint32_t a, uint32_t out, uint32_t n) {
-    reconfig_data_format_srca(a);
+void transposed(uint32_t a, uint32_t out, uint32_t first, uint32_t n) {
     transpose_init(a);
-    emit(out, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) transpose_tile(a, t + j, j); });
+    emit(out, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) transpose_tile(a, first + t + j, j); });
 }
-// x / sqrt(sum(x^2) + eps) [* scale]
-void normalize(uint32_t x, uint32_t out, uint32_t n, bool scaled) {
-    mul(x, x, 1, sq, n * kW);
-    need(sq, n * kW);
-    rowsum(sq, rs, n);
-    need(rs, n);
-    drop(sq, n * kW);
-    reconfig_data_format_srca(rs);
-    emit(inv, n, [&](uint32_t t, uint32_t m) {
+// 1 / sqrt(sum + eps) [* scale]
+void inverse_norm(bool scaled) {
+    need(rs, kBatch);
+    emit(inv, kBatch, [&](uint32_t t, uint32_t m) {
         copy_tile_to_dst_init_short(rs);
         for (uint32_t j = 0; j < m; ++j) copy_tile(rs, t + j, j);
         binop_with_scalar_tile_init();
@@ -166,129 +157,144 @@ void normalize(uint32_t x, uint32_t out, uint32_t n, bool scaled) {
             for (uint32_t j = 0; j < m; ++j) mul_unary_tile(j, get_named_compile_time_arg_val("scale"));
         }
     });
-    need(inv, n);
-    drop(rs, n);
-    scale_rows(x, inv, out, n);
-    drop(inv, n);
-    drop(x, n * kW);
+    drop(rs, kBatch);
 }
 
+// A step that needs the result of the step before it waits for the whole unpack-math-pack chain, so the long chains
+// (norms, decay, inversion) are interleaved with work that does not depend on them.
 void prep() {
-    constexpr uint32_t n = kBatch;
-    need(q, n * kW);
-    need(k, n * kW);
-    need(v, n * kW);
+    constexpr uint32_t n = kBatch, nw = kBatch * kW;
+    need(q, nw);
+    need(k, nw);
+    need(v, nw);
     need(g, n);
     need(beta, n);
-    scale_rows(v, beta, o_vbeta, n);
-    drop(v, n * kW);
-    normalize(k, kn, n, false);
-    normalize(q, qn, n, true);
-    mm(tril, 0, g, decay, n);
-    mm(ones, 0, g, t1, n);  // g_sum
-    need(kn, n * kW);
-    scale_rows(kn, beta, kbeta, n);
-    drop(beta, n);
-    drop(g, n);
+    reconfig_data_format(k, k);
+    mul(k, k, 1, sq, nw);
+    mul(q, q, 1, sq, nw);
+    reconfig_data_format(v, beta);  // BF16 on SrcA, FLOAT32 on SrcB
+    scale_rows(v, beta, o_vbeta);
+    drop(v, nw);
+    reconfig_data_format(beta, beta);
+    mm(tril, 0, g, decay);
+    mm(ones, 0, g, t1);  // g_sum
+    need(sq, nw);
+    rowsum(sq, rs);
+    drop(sq, nw);
+    need(sq, nw);
+    rowsum(sq, rs);
+    drop(sq, nw);
     need(decay, n);
-    exp_of(decay, dexp, n);
-    transposed(decay, drow, n);
+    exp_of(decay, dexp, VectorMode::C);
+    transposed(decay, drow, 0, n);
     need(t1, n);
-    sub(t1, decay, t2, n);
-    need(t2, n);
+    sub(t1, decay, t2);
     drop(t1, n);
-    exp_of(t2, dfac, n);
+    drop(g, n);
+    inverse_norm(false);
+    inverse_norm(true);
+    need(t2, n);
+    exp_of(t2, dfac, VectorMode::C);
     drop(t2, n);
     // L_mask = tril(exp(tril(decay_i - decay_j)))
-    reconfig_data_format(ones, decay);
     mul_bcast_cols_init_short(ones, decay);
     emit(t1, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) mul_tiles_bcast_cols(ones, decay, 0, t + j, j); });
+    drop(decay, n);
+    need(inv, n);
+    reconfig_data_format(k, inv);
+    scale_rows(k, inv, kn);
+    drop(inv, n);
+    drop(k, nw);
+    need(inv, n);
+    scale_rows(q, inv, qn);
+    drop(inv, n);
+    drop(q, nw);
+    reconfig_data_format(beta, beta);
     need(t1, n);
     need(drow, n);
-    drop(decay, n);
-    reconfig_data_format(t1, drow);
     sub_bcast_rows_init_short(t1, drow);
     emit(t2, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) sub_tiles_bcast_rows(t1, drow, t + j, t + j, j); });
-    need(t2, n);
     drop(t1, n);
     drop(drow, n);
-    mul(t2, tril, 0, t1, n);
-    need(t1, n);
-    drop(t2, n);
-    exp_of(t1, t2, n);
+    need(kn, nw);
+    scale_rows(kn, beta, kbeta);
+    drop(beta, n);
     need(t2, n);
+    mul(t2, tril, 0, t1, n);
+    drop(t2, n);
+    need(qn, nw);
+    gram(qn, kn, qk);
+    need(t1, n);
+    exp_of(t1, t2, VectorMode::RC);
     drop(t1, n);
+    need(kbeta, nw);
+    gram(kbeta, kn, t1);  // k_beta @ k^T
+    need(t2, n);
     mul(t2, tril, 0, lmask, n);
     drop(t2, n);
     // -N = diag(M) - M, M = (k_beta @ k^T) * L_mask
-    need(kbeta, n * kW);
-    gram(kbeta, kn, t1, n);
+    need(dexp, n);
+    scale_item(kbeta, dexp, o_kd, 0);
     need(lmask, n);
     need(t1, n);
     mul(t1, lmask, 1, t2, n);
-    need(t2, n);
     drop(t1, n);
+    scale_item(kbeta, dexp, o_kd, 1);
+    drop(kbeta, nw);
+    need(t2, n);
     mul(t2, eye, 0, t1, n);
+    scale_item(qn, dexp, o_qdecay, 0);
     need(t1, n);
-    sub(t1, t2, rs, n);
-    need(rs, n);
+    sub(t1, t2, rs);
     drop(t1, n);
     drop(t2, n);
+    scale_item(qn, dexp, o_qdecay, 1);
+    drop(qn, nw);
     // T_inv = (I + N)^-1: Horner on the two diagonal 16x16 blocks at once, then the exact off-diagonal block.
-    reconfig_data_format_srca(rs);
+    need(rs, n);
     copy_tile_to_dst_init_short(rs);
     emit(t1, n, [&](uint32_t t, uint32_t m) { for (uint32_t j = 0; j < m; ++j) copy_tile(rs, t + j, j); });
-    need(t1, n);
     drop(rs, n);
+    need(dfac, n);
+    scale_item(kn, dfac, sq, 0);
+    need(t1, n);
     mul(t1, mask_diag, 0, nd, n);
     mul(t1, mask_low, 0, rs, n);
     drop(t1, n);
     need(nd, n);
-    add(eye, 0, nd, t2, n);
+    add(eye, 0, nd, t2);
+    scale_item(kn, dfac, sq, 1);
+    drop(kn, nw);
     need(t2, n);
     for (uint32_t m = 2; m < 16; ++m) {
-        mm(nd, 1, t2, t1, n);
+        mm(nd, 1, t2, t1);
+        switch (m) {
+            case 2: need(qk, n); mul(qk, lmask, 1, o_intra, n); drop(qk, n); drop(lmask, n); break;
+            case 3: mul(dfac, dexp, 1, o_dl, n); drop(dfac, n); drop(dexp, n); break;
+            case 4: need(sq, nw); transposed(sq, o_kdect, 0, kW); break;
+            case 5: transposed(sq, o_kdect, kW, kW); drop(sq, nw); break;
+            default: break;
+        }
         need(t1, n);
         drop(t2, n);
-        add(eye, 0, t1, t2, n);
+        add(eye, 0, t1, t2);
         need(t2, n);
         drop(t1, n);
     }
     drop(nd, n);
     need(rs, n);
-    mm(t2, 1, rs, t1, n);
+    mm(t2, 1, rs, t1);
+    mul(t2, mask_diag, 0, nd, n);
     need(t1, n);
     drop(rs, n);
-    mm(t1, 1, t2, rs, n);
-    mul(t2, mask_diag, 0, nd, n);
+    mm(t1, 1, t2, rs);
     drop(t1, n);
     drop(t2, n);
     need(rs, n);
     need(nd, n);
-    add(nd, 1, rs, o_tinv, n);
+    add(nd, 1, rs, o_tinv);
     drop(rs, n);
     drop(nd, n);
-    // Hand-off operands of the scan.
-    need(dexp, n);
-    scale_rows(kbeta, dexp, o_kd, n);
-    drop(kbeta, n * kW);
-    need(qn, n * kW);
-    gram(qn, kn, t1, n);
-    scale_rows(qn, dexp, o_qdecay, n);
-    drop(qn, n * kW);
-    need(dfac, n);
-    scale_rows(kn, dfac, sq, n);
-    drop(kn, n * kW);
-    need(t1, n);
-    mul(t1, lmask, 1, o_intra, n);
-    drop(t1, n);
-    drop(lmask, n);
-    need(sq, n * kW);
-    transposed(sq, o_kdect, n * kW);
-    drop(sq, n * kW);
-    mul(dfac, dexp, 1, o_dl, n);
-    drop(dfac, n);
-    drop(dexp, n);
 }
 }  // namespace
 #endif
@@ -309,11 +315,11 @@ void kernel_main() {
     // The first column of g and beta is rewritten per item; the rest of their buffers stays zero.
     zero(get_write_ptr(g), kBatch * fp32);
     zero(get_write_ptr(beta), kBatch * fp32);
-    constant(eye, [](uint32_t i, uint32_t j) { return i == j; });
-    constant(tril, [](uint32_t i, uint32_t j) { return j <= i; });
-    constant(ones, [](uint32_t, uint32_t) { return true; });
-    constant(mask_diag, [](uint32_t i, uint32_t j) { return (i < 16) == (j < 16); });
-    constant(mask_low, [](uint32_t i, uint32_t j) { return i >= 16 && j < 16; });
+    constant(eye, [](uint32_t i) { return i; }, [](uint32_t i) { return i + 1; });
+    constant(tril, [](uint32_t) { return 0; }, [](uint32_t i) { return i + 1; });
+    constant(ones, [](uint32_t) { return 0; }, [](uint32_t) { return 32; });
+    constant(mask_diag, [](uint32_t i) { return i & 16; }, [](uint32_t i) { return (i & 16) + 16; });
+    constant(mask_low, [](uint32_t) { return 0; }, [](uint32_t i) { return i & 16; });
     cb_reserve_back(scratch, 1);
     const uint32_t g_tiles = get_write_ptr(scratch);
     const uint32_t b_tiles = g_tiles + fp32;
@@ -374,9 +380,9 @@ void kernel_main() {
     }
 #elif defined(COMPILE_FOR_BRISC)
     constexpr uint32_t fp32 = 4096;
-    static_assert(kBatch < 4 && kDepth <= 8 && kDepth % kBatch == 0 && kBatches <= 16 * kProducers);
+    static_assert(kBatch == 2 && kDepth <= 8 && kDepth % kBatch == 0 && kBatches <= 16 * kProducers);
     // In the order compute finishes them: cb, tiles per item.
-    constexpr uint32_t order[7][2] = {{o_vbeta, 4}, {o_tinv, 1}, {o_kd, 4}, {o_qdecay, 4}, {o_intra, 1}, {o_kdect, 4}, {o_dl, 1}};
+    constexpr uint32_t order[7][2] = {{o_vbeta, 4}, {o_kd, 4}, {o_qdecay, 4}, {o_intra, 1}, {o_dl, 1}, {o_kdect, 4}, {o_tinv, 1}};
     uint32_t ring[7];
     for (uint32_t o = 0; o < 7; ++o) ring[o] = get_read_ptr(order[o][0]);
     volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
