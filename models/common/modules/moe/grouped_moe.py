@@ -14,8 +14,8 @@ Those three stages exchange the packed token rows and the FP32 expert outputs th
                     every token's FP32 row segment straight into its slot on the core that sums it
   reduce.cpp        per phase: FP32 sum in slot order, one BF16 rounding, output tiles
 
-All buffers are invocation-local. ``plan`` picks the fastest layout that fits the free L1; without one the caller
-keeps the DRAM path.
+All buffers are invocation-local. ``plan`` picks the fastest layout that fits the free L1 and keeps it for that token
+count; without one the caller keeps the DRAM path.
 """
 from __future__ import annotations
 
@@ -39,6 +39,9 @@ _DOWN_BATCH = 4  # groups sharing one read of the down weights
 # Weight tiles read over NoC 1: of the 128 of a gate + up column pair, and per output column of 16 (measured best).
 _NOC1_UP, _NOC1_DOWN = 48, 3
 _BF16, _FP32 = 2048, 4096  # tile bytes
+# L1 per core left free when a layout is first chosen. A server chooses during warm-up and allocates more L1 later
+# (35 KB measured with one sequence); the choice must still fit then, or a new program is built while serving.
+_L1_RESERVE = 64 * 1024
 
 
 def qwen4_fast_moe_prefill() -> bool:
@@ -74,6 +77,7 @@ class GroupedMoE:
             and gate_up.dtype == down.dtype == ttnn.bfloat4_b
         )
         self._programs = {}
+        self._plans = {}  # token count -> layout, or None for the DRAM path
 
     # ---- sizes -------------------------------------------------------------------------------------------------
 
@@ -116,7 +120,7 @@ class GroupedMoE:
         return (groups + 32) // 32 * 32
 
     def plan(self, x, logits):
-        """The first of ``_PLANS`` this call can run with, or None."""
+        """The layout for this token count, or None. It is chosen once, so later calls reuse the warmed programs."""
         if not self.fits_model:
             return None
         for tensor, width in ((x, self.hidden), (logits, self.num_experts + 32)):
@@ -131,7 +135,10 @@ class GroupedMoE:
             return None
         view = ttnn.get_memory_view(self.device, ttnn.BufferType.L1)
         free, banks = int(view.largest_contiguous_bytes_free_per_bank), int(view.num_banks)
-        return next((plan for plan in _PLANS if self._l1_need(tokens, banks, plan) <= free), None)
+        fits = lambda plan, limit: self._l1_need(tokens, banks, plan) <= limit
+        if tokens not in self._plans or (self._plans[tokens] and not fits(self._plans[tokens], free)):
+            self._plans[tokens] = next((plan for plan in _PLANS if fits(plan, free - _L1_RESERVE)), None)
+        return self._plans[tokens]
 
     # ---- programs ----------------------------------------------------------------------------------------------
 
