@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstdint>
+#if !defined(COMPILE_FOR_TRISC)
 #include "api/dataflow/dataflow_api.h"
+#endif
 
 namespace {
 // BF16 -> signed Q16 fixed point; |x| is clamped below 2^14 (router logits are far smaller).
