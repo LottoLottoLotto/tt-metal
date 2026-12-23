@@ -59,7 +59,7 @@ static uint32_t build_union(uint32_t blk, uint32_t pos0, uint32_t idx_l1, uint32
 void kernel_main() {
     constexpr uint32_t SK = get_compile_time_arg_val(0), BR = get_compile_time_arg_val(1), NB = get_compile_time_arg_val(2);
     constexpr uint32_t cb_k = get_compile_time_arg_val(3), cb_ctrl = get_compile_time_arg_val(4), cb_raw = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_stage = get_compile_time_arg_val(6), cb_v = get_compile_time_arg_val(7), cb_table = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_stage = get_compile_time_arg_val(6), cb_idx = get_compile_time_arg_val(7), cb_table = get_compile_time_arg_val(8);
     constexpr uint32_t max_pages = get_compile_time_arg_val(9), cores = get_compile_time_arg_val(10);
     constexpr auto kv_args = TensorAccessorArgs<11>();
     constexpr auto pt_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
@@ -81,7 +81,7 @@ void kernel_main() {
     read_pt_row_chunked(get_common_arg_val<uint32_t>(5), ptacc, pt_l1, get_common_arg_val<uint32_t>(6));
 
     if (core < B) {
-        const uint32_t idx_l1 = get_write_ptr(cb_v);
+        const uint32_t idx_l1 = get_write_ptr(cb_idx);      // 64 KB indices + 16 entry pages, in an output CB that is idle now
         for (uint32_t r = 0; r < 32; ++r) {
             const auto ix = TensorAccessor(ix_args, get_common_arg_val<uint32_t>(8 + (stride == 4 ? (r & 3) : 0)));
             noc_async_read_page((core * 32 + r) / stride, ix, idx_l1 + r * 2048);

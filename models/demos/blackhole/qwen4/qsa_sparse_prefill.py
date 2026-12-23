@@ -44,7 +44,7 @@ def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_r
     if not supported(dev, q, k_cache, v_cache, page_table):
         raise ValueError("sparse_prefill_sdpa: unsupported shape, dtype, memory or grid")
     T = int(q.shape[2])
-    if pos0 % 64 or (pos0 + T) // 4 > MAX_GROUPS:
+    if pos0 % 64 or (pos0 + T) // 4 > MAX_GROUPS or pos0 + T > int(page_table.shape[-1]) * 64:
         raise ValueError(f"sparse_prefill_sdpa: bad range pos0={pos0} T={T}")
     if len(groups) not in (1, 4):
         raise ValueError("sparse_prefill_sdpa: groups must hold 1 or 4 tensors")
@@ -57,7 +57,7 @@ def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_r
     union = ttnn.empty([B * UNION_PAGES, 1024], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DRAM)
     state = ttnn.empty([1, 1, (n + 1) * 32, STATE_TILES * 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=DRAM)
 
-    key = (id(dev), max_pages, tuple(_acc(q, k_cache, page_table, groups[0])))
+    key = (id(dev), SK, STAGE_ROWS, STAGE_RING, max_pages, tuple(_acc(q, k_cache, page_table, groups[0])))
     st = _static.get(key)
     if st is None:
         cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
@@ -84,7 +84,7 @@ def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_r
         scale = struct.unpack("<I", struct.pack("<f", 256 ** -0.5))[0]
         st = _static[key] = (cores, cs, xy, cbs, scale)
     cores, cs, xy, cbs, scale = st
-    ct_k = [SK, STAGE_ROWS, STAGE_RING, 1, 15, 18, 16, 2, 7, max_pages, n] + _acc(k_cache, page_table, groups[0], union)
+    ct_k = [SK, STAGE_ROWS, STAGE_RING, 1, 15, 18, 16, 8, 7, max_pages, n] + _acc(k_cache, page_table, groups[0], union)
     ct_v = [SK, STAGE_ROWS, STAGE_RING, 2, 0, 18, 17, 14, 20, 21, 19, 3, 4, max_pages, n] + _acc(v_cache, page_table, union, q, out, state)
     ct_c = [SK, scale, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 19]
     ga = [g.buffer_address() for g in groups]
@@ -124,6 +124,8 @@ def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0):
     G = (pos0 + T) // 4
     if tuple(iq.shape) != (1, 4, T, 128) or T % 32 or pos0 % 64 or iq.dtype != ttnn.bfloat16 or iq.layout != ttnn.TILE_LAYOUT:
         raise ValueError("select_groups: unsupported query tensor")
+    if pos0 + T > int(page_table.shape[-1]) * 64:
+        raise ValueError("select_groups: chunk ends beyond the page table")
     if pos0 < 2048:
         raise ValueError("select_groups: needs 512 complete groups before the chunk")
     DRAM = ttnn.DRAM_MEMORY_CONFIG
