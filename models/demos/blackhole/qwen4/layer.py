@@ -181,8 +181,14 @@ class Qwen4DecoderLayer:
         skip_ple: bool = False,
         qsa_prefill_ctx=None,
         qsa_decode_ctx=None,
-    ) -> ttnn.Tensor:
-        """hyper_x: [1, 4, rows, 2048] BF16 TILE -> returns [1, 4, rows, 2048] BF16 TILE."""
+        premixed: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
+        next_attn_hc: Qwen4HyperConnection | None = None,
+    ) -> ttnn.Tensor | tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor] | None]:
+        """hyper_x: [1, 4, rows, 2048] BF16 TILE -> returns [1, 4, rows, 2048] BF16 TILE.
+
+        Prefill with QWEN4_HC_STREAM=1: `premixed` is this layer's attention mix computed by the previous layer, and
+        with `next_attn_hc` the result is (hyper_out, next layer's premixed or None).
+        """
         rows = int(hyper_x.shape[-2])
 
         # 1. Optional PLE injection (layer 1 only)
@@ -199,7 +205,7 @@ class Qwen4DecoderLayer:
         # 2. Attention Hyper-Connection mix -> [1, 1, rows, 2048]
         # Note: ttnn.reshape between [1, 1, rows, D] and [1, rows, D] aliases the same
         # device buffer, so never deallocate the source tensor before the reshaped alias is consumed.
-        attn_in_4d, attn_inj = self.attn_hc.mix(hyper_x)
+        attn_in_4d, attn_inj = premixed if premixed is not None else self.attn_hc.mix(hyper_x)
         attn_in_3d = ttnn.reshape(attn_in_4d, [1, rows, self.args.dim])
 
         # 3. Attention (GDN or Full Attention)
@@ -238,23 +244,34 @@ class Qwen4DecoderLayer:
         attn_out_4d = ttnn.reshape(attn_out_3d, [1, 1, rows, self.args.dim])
 
         # 4. Attention Hyper-Connection combine -> [1, 1, rows, 8192]
-        hyper_mid = self.attn_hc.combine(hyper_x, attn_out_4d, attn_inj)
+        # 5. MLP Hyper-Connection mix -> [1, 1, rows, 2048]
+        streamed = self.mlp_hc.stream_mix(hyper_x, attn_out_4d, attn_inj) if mode == "prefill" else None
+        if streamed is not None:
+            hyper_mid, mlp_in, mlp_inj = streamed
+        else:
+            hyper_mid = self.attn_hc.combine(hyper_x, attn_out_4d, attn_inj)
         ttnn.deallocate(hyper_x)
         ttnn.deallocate(attn_out_4d)
         ttnn.deallocate(attn_inj)
-
-        # 5. MLP Hyper-Connection mix -> [1, 1, rows, 2048]
-        mlp_in, mlp_inj = self.mlp_hc.mix(hyper_mid)
+        if streamed is None:
+            mlp_in, mlp_inj = self.mlp_hc.mix(hyper_mid)
 
         # 6. MoE forward -> [1, 1, rows, 2048]
         mlp_out = self.feed_forward.forward(mlp_in, mode=mode)
         ttnn.deallocate(mlp_in)
 
-        # 7. MLP Hyper-Connection combine -> [1, 4, rows, 2048]
-        hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
+        # 7. MLP Hyper-Connection combine -> [1, 4, rows, 2048], fused with the next layer's attention mix when given
+        next_premixed = None
+        streamed = next_attn_hc.stream_mix(hyper_mid, mlp_out, mlp_inj) if next_attn_hc is not None else None
+        if streamed is not None:
+            hyper_out, next_premixed = streamed[0], (streamed[1], streamed[2])
+        else:
+            hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
         ttnn.deallocate(hyper_mid)
         ttnn.deallocate(mlp_out)
         ttnn.deallocate(mlp_inj)
+        if next_attn_hc is not None:
+            return hyper_out, next_premixed
         return hyper_out
 
     def decode_one_fused(
