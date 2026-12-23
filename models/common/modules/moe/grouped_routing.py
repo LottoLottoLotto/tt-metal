@@ -200,20 +200,32 @@ def grouped_combine(packed_output, inverse, top_k: int = 8):
     [1,1,T,H] interleaved DRAM tensor. Both arguments remain caller-owned.
     Padded rows in the last output tile are explicitly zero.
     """
-    _check_tiles(packed_output, "packed_output", dtype=ttnn.float32)
+    blocked = packed_output.layout == ttnn.ROW_MAJOR_LAYOUT
+    if blocked:
+        if (packed_output.dtype != ttnn.float32
+                or packed_output.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+                or len(packed_output.shape) != 4):
+            raise ValueError("blocked packed_output must be interleaved DRAM FLOAT32 ROW_MAJOR [1, G, blocks, 32*4*32]")
+        _, _groups, blocks, _ = packed_output.shape
+        hidden, chunk = int(blocks) * 4 * 32, 4
+    else:
+        _check_tiles(packed_output, "packed_output", dtype=ttnn.float32)
+        hidden = packed_output.shape[-1]
+        if packed_output.shape[-2] % 32:
+            raise ValueError("need whole packed-output tiles")
+        chunk = next(c for c in (4, 2, 1) if (hidden // 32) % c == 0)
     if (not 1 <= top_k <= 31 or inverse.dtype != ttnn.uint32 or inverse.layout != ttnn.ROW_MAJOR_LAYOUT
             or inverse.memory_config() != ttnn.DRAM_MEMORY_CONFIG
             or tuple(inverse.shape)[:2] != (1, 1) or inverse.shape[-1] != 32):
         raise ValueError("inverse must be interleaved DRAM UINT32 [1,1,T,32], 1 <= top_k <= 31")
     device = packed_output.device()
-    tokens, hidden = inverse.shape[-2], packed_output.shape[-1]
-    if tokens < 1 or hidden % 32 or packed_output.shape[-2] % 32:
-        raise ValueError("need T >= 1 and whole packed-output tiles")
+    tokens = inverse.shape[-2]
+    if tokens < 1 or hidden % 32:
+        raise ValueError("need T >= 1 and whole hidden tiles")
     out = _empty(device, [1, 1, tokens, hidden])
-    # Row-major projections: each token-slot row segment is one contiguous read.
-    rows = ttnn.to_layout(packed_output, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    # Row-major projections: skip DRAM untilize when GroupedExpertBatches(rows=True) already wrote blocked rows.
+    rows = packed_output if blocked else ttnn.to_layout(packed_output, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     width_tiles = hidden // 32
-    chunk = next(c for c in (4, 2, 1) if width_tiles % c == 0)
     items = ((tokens + 31) // 32) * (width_tiles // chunk)
     cores, cs = _workers(device, items)
     tensors = [rows, inverse, out]
@@ -223,7 +235,8 @@ def grouped_combine(packed_output, inverse, top_k: int = 8):
         args.extend(_accessor_args(tensor))
     runtime = [(c, addresses + [i, len(cores)]) for i, c in enumerate(cores)]
     named_args = [
-        ("tokens", tokens), ("width_tiles", width_tiles), ("selected", top_k + 1), ("chunk", chunk),
+        ("tokens", tokens), ("width_tiles", width_tiles), ("selected", top_k + 1),
+        ("chunk", chunk), ("blocked_rows", int(blocked)),
     ]
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False)
@@ -258,5 +271,6 @@ def grouped_combine(packed_output, inverse, top_k: int = 8):
              buffer(2, ttnn.bfloat16, 2048, chunk), buffer(16, ttnn.bfloat16, 2048, 2 * chunk)],
         semaphores=[])
     ttnn.generic_op(tensors, program)
-    ttnn.deallocate(rows)
+    if not blocked:
+        ttnn.deallocate(rows)
     return out

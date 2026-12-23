@@ -48,6 +48,14 @@ def qwen4_expert_batch() -> int:
     return int(raw)
 
 
+def qwen4_expert_rows() -> bool:
+    """QWEN4_EXPERT_ROWS: batched experts untilize FP32 output in L1 to row-major blocks (skips combine untilize)."""
+    rows = os.environ.get("QWEN4_EXPERT_ROWS", "0").strip() == "1"
+    if rows and not qwen4_expert_batch():
+        raise ValueError("QWEN4_EXPERT_ROWS=1 requires QWEN4_EXPERT_BATCH > 0")
+    return rows
+
+
 class GroupedExperts:
     """Project packed groups with the existing bank-shuffled gate/up and down tensors."""
 
@@ -82,6 +90,7 @@ class GroupedExperts:
                 device, gate_up, down,
                 hidden=hidden, intermediate=intermediate,
                 stored_experts=stored_experts, max_batch=bs,
+                rows=qwen4_expert_rows(),
             )
 
     @staticmethod

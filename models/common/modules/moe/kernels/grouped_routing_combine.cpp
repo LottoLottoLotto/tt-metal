@@ -24,6 +24,7 @@ void kernel_main() {
     constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
     constexpr uint32_t selected = get_named_compile_time_arg_val("selected");
     constexpr uint32_t chunk = get_named_compile_time_arg_val("chunk");
+    constexpr bool blocked = get_named_compile_time_arg_val("blocked_rows") != 0;
     constexpr uint32_t chunks = width_tiles / chunk;
     constexpr uint32_t items = ((tokens + 31) / 32) * chunks;
     static_assert(width_tiles % chunk == 0);
@@ -38,7 +39,7 @@ void kernel_main() {
 #endif
 #if defined(COMPILE_FOR_NCRISC)
     constexpr uint32_t segment = chunk * 32 * 4;  // one token's FP32 columns in the block
-    const auto packed = TensorAccessor(packed_args, get_arg_val<uint32_t>(0), width_tiles * 32 * 4);
+    const auto packed = TensorAccessor(packed_args, get_arg_val<uint32_t>(0), blocked ? 32 * segment : width_tiles * 32 * 4);
     const auto inverse = TensorAccessor(inverse_args, get_arg_val<uint32_t>(1), 128);
     const uint32_t inverse_base = get_write_ptr(cb_inverse);
     auto* indices = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inverse_base);
@@ -46,7 +47,8 @@ void kernel_main() {
     uint32_t last_tile_row = 0xffffffffu;
     for (uint32_t item = begin; item < end; ++item) {
         const uint32_t tile_row = item / chunks;
-        const uint32_t column = (item % chunks) * segment;
+        const uint32_t block_column = item % chunks;
+        const uint32_t column = block_column * segment;
         const uint32_t valid = tokens - tile_row * 32 < 32 ? tokens - tile_row * 32 : 32;
         if (tile_row != last_tile_row) {
             for (uint32_t r = 0; r < valid; ++r) {
@@ -68,7 +70,10 @@ void kernel_main() {
                         noc_async_read(zeros, dst + off, MEM_ZEROS_SIZE);
                     }
                 } else {
-                    noc_async_read(get_noc_addr(index, packed) + column, dst, segment);
+                    const uint64_t row = blocked
+                        ? get_noc_addr((index / 32u) * chunks + block_column, packed) + (index % 32u) * segment
+                        : get_noc_addr(index, packed) + column;
+                    noc_async_read(row, dst, segment);
                 }
             }
         }
