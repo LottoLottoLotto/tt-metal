@@ -55,7 +55,6 @@ void kernel_main() {
         if (recv) {
             CircularBuffer(cb_rx_max).wait_front(SQ);
             CircularBuffer(cb_rx_sum).wait_front(SQ);
-            CircularBuffer(cb_rx_out).wait_front(SQ * D);
             configure_single_tile_pack(cur.max);
             max_block<VectorMode::C>(prev.max, cb_rx_max, cur.max, SQ);
             auto rescale = [&](uint32_t in_max, uint32_t in_out, uint32_t in_sum, bool acc) {
@@ -67,10 +66,15 @@ void kernel_main() {
                 }
                 PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
                 for (uint32_t g = 0; g < SQ / 2; ++g) {
-                    salad_correct_fused<2, D, 8>(in_out, in_sum, cb_corr, prev.out, prev.sum, g, g, g);
+                    // The received output (acc) is popped head pair by head pair, so it and corr are read from the front.
+                    salad_correct_fused<2, D, 8>(in_out, in_sum, cb_corr, prev.out, prev.sum, acc ? 0 : g, g, g);
+                    if (acc) {
+                        CircularBuffer(cb_corr).pop_front(2);
+                        CircularBuffer(in_out).pop_front(2 * D);
+                    }
                 }
                 PACK((llk_pack_reconfig_l1_acc(0)));
-                CircularBuffer(cb_corr).pop_front(SQ);
+                if (!acc) CircularBuffer(cb_corr).pop_front(SQ);
                 PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                 UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
                 UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
@@ -79,7 +83,6 @@ void kernel_main() {
             rescale(cb_rx_max, cb_rx_out, cb_rx_sum, true);
             CircularBuffer(cb_rx_max).pop_front(SQ);
             CircularBuffer(cb_rx_sum).pop_front(SQ);
-            CircularBuffer(cb_rx_out).pop_front(SQ * D);
             CircularBuffer(prev.max).pop_front(SQ);
             own_max = cur.max;
         }

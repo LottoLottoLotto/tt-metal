@@ -12,7 +12,7 @@ import ttnn
 
 KERNEL_DIR = Path(__file__).resolve().parent
 _TB, _T16 = 1088, 2048
-SK, STAGE_ROWS, STAGE_RING = 8, 2, 4      # K chunk (tile rows); KV tile rows per DRAM batch, batches in flight
+SK, STAGE_ROWS, STAGE_RING = 4, 2, 4      # K chunk (tile rows); KV tile rows per DRAM batch, batches in flight
 UNION_PAGES, STATE_TILES, MAX_GROUPS = 32, 80, 131072
 _static = {}
 
@@ -70,12 +70,12 @@ def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_r
         spec = [  # (ids, format, page, pages)
             ((0,), bf16, _T16, 72), ((1,), bfp8, _TB, 2 * SK * 9), ((2,), bfp8, _TB, 2 * SK * 8),
             ((3,), bf16, _T16, 1), ((4,), bf16, _T16, 1), ((5,), bf16, _T16, 1),
-            ((6, 19), bf16, _T16, 8 * max(SK, 8)),                    # scores; a received state's out tiles share the memory
+            ((6,), bf16, _T16, 8 * SK),      # scores: exactly one K chunk (the streaming step never advances its write pointer)
             ((7,), bf16, _T16, 64), ((8,), bf16, _T16, 64),
             ((9,), bf16, _T16, 8), ((10,), bf16, _T16, 8), ((11,), bf16, _T16, 8), ((12,), bf16, _T16, 8),
             ((13,), bf16, _T16, 8), ((14,), bf16, _T16, 16), ((15,), u32, 16, 160),
             ((16,), bfp8, _TB, STAGE_ROWS * STAGE_RING * 8), ((17,), bfp8, _TB, STAGE_ROWS * STAGE_RING * 8),
-            ((18,), u32, raw, 1), ((20,), bf16, _T16, 8), ((21,), bf16, _T16, 8),
+            ((18,), u32, raw, 1), ((19,), bf16, _T16, 16), ((20,), bf16, _T16, 8), ((21,), bf16, _T16, 8),
         ]
         cbs = [
             ttnn.CBDescriptor(total_size=pg * cnt, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(i, f, pg) for i in ids])
@@ -117,17 +117,18 @@ def sparse_prefill_sdpa(q, k_cache, v_cache, page_table, groups, pos0: int, pt_r
 BAND = 16      # key tiles (32 groups each) per scorer unit
 
 
-def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0):
+def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0, return_stats: bool = False):
     """iq [1,4,T,128] BF16 TILE (normed, rotated indexer queries); idx_k_cache: Qwen4QSAIndexer.paged_idx_k_cache.
-    Returns the top-512 complete groups of every query, uint32 row-major, one row per query."""
+    Returns the exact top-512 complete groups of every query (FP32 score descending, lower id wins ties), uint32 row-major,
+    one row per query, ids in no particular order. The caller must have written the index keys of this chunk."""
     dev, T = iq.device(), int(iq.shape[2])
     G = (pos0 + T) // 4
     if tuple(iq.shape) != (1, 4, T, 128) or T % 32 or pos0 % 64 or iq.dtype != ttnn.bfloat16 or iq.layout != ttnn.TILE_LAYOUT:
         raise ValueError("select_groups: unsupported query tensor")
     if pos0 + T > int(page_table.shape[-1]) * 64:
         raise ValueError("select_groups: chunk ends beyond the page table")
-    if pos0 < 2048:
-        raise ValueError("select_groups: needs 512 complete groups before the chunk")
+    if pos0 < 4096:
+        raise ValueError("select_groups: needs 1024 complete groups before the chunk")
     DRAM = ttnn.DRAM_MEMORY_CONFIG
     grid = dev.compute_with_storage_grid_size()
     n, B = grid.x * grid.y, T // 32
@@ -136,25 +137,40 @@ def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0):
     blocks = (pos0 + T + 63) // 64
     active = min(max_pages, (blocks + 15) // 16 * 16)
     sc = ttnn.empty([1, 1, T, bands * BAND * 32], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DRAM)
+    fp = ttnn.empty([1, 1, T, bands * BAND * 32], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=DRAM)
     cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
     cs = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     pt_bytes = (max_pages * 4 + 63) // 64 * 64
     cbs = [ttnn.CBDescriptor(total_size=pg * cnt, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(i, f, pg)]) for i, f, pg, cnt in (
-        (0, ttnn.bfloat16, _T16, 32), (1, ttnn.bfloat16, _T16, BAND * 4), (2, ttnn.float32, 4096, BAND), (3, ttnn.bfloat16, _T16, 2 * BAND), (4, ttnn.uint32, pt_bytes, 1))]
+        (0, ttnn.bfloat16, _T16, 32), (1, ttnn.bfloat16, _T16, BAND * 4), (2, ttnn.float32, 4096, 2 * BAND), (3, ttnn.bfloat16, _T16, BAND), (4, ttnn.uint32, pt_bytes, 1))]
     U = bands * B
     rt = [(c, [U * i // n, U * (i + 1) // n - U * i // n]) for i, c in enumerate(cores)]
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    def kd(name, ct, crt, cfg):
+    def kd(name, ct, crt, cfg, rt=rt):
         return ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / name), source_type=src, core_ranges=cs, compile_time_args=ct,
                                      common_runtime_args=crt, runtime_args=rt, config=cfg)
-    ttnn.generic_op([iq, idx_k_cache, page_table, sc], ttnn.ProgramDescriptor(kernels=[
+    ttnn.generic_op([iq, idx_k_cache, page_table, sc, fp], ttnn.ProgramDescriptor(kernels=[
         kd("qsa_sparse_prefill_score_reader.cpp", [BAND, B] + _acc(iq, idx_k_cache, page_table),
            [iq.buffer_address(), idx_k_cache.buffer_address(), page_table.buffer_address(), pt_row, active, blocks], ttnn.ReaderConfigDescriptor()),
-        kd("qsa_sparse_prefill_score_writer.cpp", [BAND, B] + _acc(sc), [sc.buffer_address(), pos0], ttnn.WriterConfigDescriptor()),
+        kd("qsa_sparse_prefill_score_writer.cpp", [BAND, B] + _acc(sc, fp), [sc.buffer_address(), pos0, fp.buffer_address(), bands * BAND], ttnn.WriterConfigDescriptor()),
         kd("qsa_sparse_prefill_score_compute.cpp", [BAND, B], [], ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False)),
     ], semaphores=[], cbs=cbs))
-    groups = ttnn.experimental.topk_large_indices(sc, k=512, valid_length=G)
+    cand = ttnn.experimental.topk_large_indices(sc, k=1024, valid_length=G)
     ttnn.deallocate(sc)
-    return groups
+    out = ttnn.empty([1, 1, T, 512], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DRAM)
+    stats = ttnn.empty([2 * n, 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DRAM)
+    ecb = 4096 + 2048 + 4096 + 8192 + 64
+    crt = [cand.buffer_address(), fp.buffer_address(), out.buffer_address(), stats.buffer_address(), bands * BAND, pos0]
+    rts = [[(c, [T * w // (2 * n), T * (w + 1) // (2 * n) - T * w // (2 * n), w]) for i, c in enumerate(cores) for w in (2 * i + k,)] for k in (0, 1)]
+    ttnn.generic_op([cand, fp, stats, out], ttnn.ProgramDescriptor(kernels=[
+        kd("qsa_sparse_prefill_exact_kernel.cpp", [k] + _acc(cand, fp, out, stats), crt, cfg, rts[k])
+        for k, cfg in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()))
+    ], semaphores=[], cbs=[ttnn.CBDescriptor(total_size=ecb, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(k, ttnn.uint32, ecb)]) for k in (0, 1)]))
+    ttnn.deallocate(cand)
+    ttnn.deallocate(fp)
+    if return_stats:
+        return out, stats
+    ttnn.deallocate(stats)
+    return out

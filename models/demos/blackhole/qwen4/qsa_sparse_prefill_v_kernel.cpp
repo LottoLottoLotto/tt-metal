@@ -54,20 +54,21 @@ void kernel_main() {
     auto finish_item = [&](const qsp::Item& it) {
         if (it.recv) {
             noc_semaphore_wait_min(sem_state, 1);
-            while (!cb_pages_reservable_at_back(cb_v, 2 * SK * 8));   // cb_rx_out shares the score CB: last chunk must be done
-            constexpr uint32_t cbs[3] = {cb_rx_max, cb_rx_sum, cb_rx_out}, n[3] = {8, 8, 64};
             uint32_t pg = core * qsp::STATE_TILES;
-            qsp::set_tag(10);
-            for (uint32_t c = 0; c < 3; ++c) {
-                cb_reserve_back(cbs[c], n[c]);
-                const uint32_t l1 = get_write_ptr(cbs[c]);
-                for (uint32_t i = 0; i < n[c]; ++i, ++pg) {
+            auto get = [&](uint32_t cb, uint32_t n) {
+                cb_reserve_back(cb, n);
+                const uint32_t l1 = get_write_ptr(cb);
+                qsp::set_tag(10);
+                for (uint32_t i = 0; i < n; ++i, ++pg) {
                     const uint64_t a = sacc.get_noc_addr(pg);
                     qsp::set_src(a); qsp::rd((uint32_t)a, l1 + i * T16, T16);
                 }
-            }
-            qsp::wait_tag(10);
-            for (uint32_t c = 0; c < 3; ++c) cb_push_back(cbs[c], n[c]);
+                qsp::wait_tag(10);
+                cb_push_back(cb, n);
+            };
+            get(cb_rx_max, 8);
+            get(cb_rx_sum, 8);
+            for (uint32_t g = 0; g < 4; ++g) get(cb_rx_out, 16);      // the merge pops two heads at a time
         }
         const uint32_t blk = it.unit % B, kvh = it.unit / B;
         const uint32_t rows = it.send ? qsp::STATE_TILES / 8 : 8;
