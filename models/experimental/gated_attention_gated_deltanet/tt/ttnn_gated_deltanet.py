@@ -20,6 +20,7 @@ from .ttnn_delta_rule_ops import (
     recurrent_gated_delta_rule_decode_inplace_ttnn,
 )
 from .ttnn_delta_rule_seq import chunk_gated_delta_rule_seq_adapter
+from . import gdn_prefill_front as prefill_front
 
 _L1_SEQ_THRESHOLD = 512
 _GENERIC_BASELINE = os.environ.get("QWEN36_GENERIC_BASELINE") == "1"
@@ -568,6 +569,11 @@ def gated_deltanet_forward_ttnn(
     ckc = compute_kernel_config
     _decode_pcs = (decode_program_configs or {}) if (T == 1 and B == 1 and not verifying) else {}
 
+    def prefill_config(x, weight):
+        if mode == "chunk" and B == 1 and T > 1 and prefill_front.enabled("QWEN4_GDN_MM_CFG"):
+            return prefill_front.projection_config(x, weight, ckc)
+        return None
+
     def decode_linear(x, weight, program_config=None):
         """Treat serving slots as M rows, not independent matmul batches."""
         if (
@@ -592,6 +598,8 @@ def gated_deltanet_forward_ttnn(
             and device.compute_with_storage_grid_size().y == 10
         ):
             program_config = _prefill_projection_program_config(T, int(weight.shape[-2]), int(weight.shape[-1]))
+        if program_config is None:
+            program_config = prefill_config(x, weight)
         if T == 1 and B > 1:
             x = ttnn.reshape(x, [1, 1, B, x.shape[-1]])
             out = ttnn.linear(
@@ -837,7 +845,8 @@ def gated_deltanet_forward_ttnn(
         new_conv_v = None
         _mega_extracted = False
     elif qkv_proj_weight is not None and q_dim is not None:
-        qkv = ttnn.linear(hidden_states, qkv_proj_weight, memory_config=mc, compute_kernel_config=ckc)
+        qkv = ttnn.linear(hidden_states, qkv_proj_weight, memory_config=mc, compute_kernel_config=ckc,
+                          program_config=prefill_config(hidden_states, qkv_proj_weight))
         # Fused conv prefill on concatenated QKV
         if verify_two:
             qkv = ttnn.to_layout(qkv, ttnn.TILE_LAYOUT)
@@ -1247,7 +1256,8 @@ def gated_deltanet_forward_ttnn(
                 from models.experimental.gated_attention_gated_deltanet.tt.gdn_prefill_kernels import gdn_prefill_head_gate
 
                 gate = gate_raw if _mega_extracted else ttnn.linear(
-                    hidden_states, g_proj_weight, memory_config=mc, compute_kernel_config=ckc
+                    hidden_states, g_proj_weight, memory_config=mc, compute_kernel_config=ckc,
+                    program_config=prefill_config(hidden_states, g_proj_weight),
                 )
                 o = gdn_prefill_head_gate(normalized, gate, use_silu=(output_gate_type in ("swish", "silu")))
                 ttnn.deallocate(normalized)
