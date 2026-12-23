@@ -30,6 +30,7 @@ def supported(device, q, k_cache, v_cache, page_table) -> bool:
     )
 
 
+MIN_START = 4096           # tokens before the first sparse chunk: 1,024 complete groups for the candidate topk
 L1_NEED = 1_010_000        # bytes per core: circular buffers of the largest program here, rounded up
 COUNTS = {}                # per layer and chunk: "sparse", or the reason for running dense
 
@@ -44,7 +45,7 @@ def why_dense(q, k_cache, v_cache, page_table, pos0: int):
     T = int(q.shape[2])
     if not supported(q.device(), q, k_cache, v_cache, page_table):
         return "unsupported shape, dtype, memory or grid"
-    if pos0 < 4096 or pos0 % 64:
+    if pos0 < MIN_START or pos0 % 64:
         return "too few complete groups before the chunk"
     if pos0 + T > int(page_table.shape[-1]) * 64 or (pos0 + T) // 4 > MAX_GROUPS:
         return "chunk ends beyond the page table or the group limit"
@@ -158,7 +159,7 @@ def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0, retur
         raise ValueError("select_groups: unsupported query tensor")
     if pos0 + T > int(page_table.shape[-1]) * 64:
         raise ValueError("select_groups: chunk ends beyond the page table")
-    if pos0 < 4096:
+    if pos0 < MIN_START:
         raise ValueError("select_groups: needs 1024 complete groups before the chunk")
     DRAM = ttnn.DRAM_MEMORY_CONFIG
     grid = dev.compute_with_storage_grid_size()

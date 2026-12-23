@@ -174,6 +174,8 @@ class Qwen4Transformer:
         # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
         self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
         self._sparse_prefill_fits = None
+        self._sparse_prefill_defer = False   # serving: decide at the end of warm-up, not in its first prefill
+        self._prefill_text = True
         self._qsa_index_upto = 0             # tokens covered by index keys that PREFILL wrote; -1 = no index from token 0
         self._qsa_write_index = False        # this prefill writes index keys (decode only does so when _qsa_active())
         self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
@@ -755,6 +757,34 @@ class Qwen4Transformer:
     def _qsa_active(self) -> bool:
         return bool(self._qsa_enabled and (self._qsa_index_active or not self._qsa_lazy))
 
+    def decide_sparse_prefill(self) -> None:
+        """Check once per process whether sparse prefill fits, so that every prompt, cold or resumed, takes the same path.
+        Serving calls this at the end of warm-up, when all persistent buffers exist; scripts get it on the first prefill."""
+        if self._sparse_prefill_threshold <= 0 or (self._qsa_lazy and self._qsa_scratch is None):
+            return
+        from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
+        ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
+        self._sparse_prefill_fits, self._sparse_prefill_defer = ok, False
+        print(f"[Qwen4] sparse prefill {'on' if ok else 'OFF, not enough memory'}: free L1 {l1} B/core, DRAM {dram} B/bank", flush=True)
+
+    def _chunk_is_sparse(self, pos0: int, pos1: int) -> bool:
+        """The one rule for sparse chunks; also keys the compiled prefill buckets. _prefill_text is set by prefill()."""
+        from models.demos.blackhole.qwen4.qsa_sparse_prefill import MIN_START
+        return bool(
+            self._qsa_write_index
+            and self._sparse_prefill_fits
+            and 0 < self._sparse_prefill_threshold < pos1
+            and pos0 >= MIN_START
+            and self._prefill_text       # index keys use plain text positions, so M-RoPE requests stay dense
+        )
+
+    def qsa_index_flags(self) -> tuple:
+        """Index state of the live sequence, kept per slot when chunks of several requests interleave."""
+        return self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto
+
+    def set_qsa_index_flags(self, flags: tuple) -> None:
+        self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto = flags
+
     def _qsa_index_complete(self, pos: int) -> bool:
         """True if index keys exist for all complete groups before pos. Decode below the switch writes none, so after
         such a decode only the part that prefill wrote counts."""
@@ -815,12 +845,8 @@ class Qwen4Transformer:
             raise ValueError(f"Invalid start_pos={start_pos} for T={T}")
         if start_pos > 0 and (start_pos % chunk_size != 0):
             raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
-        if self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits is None and not (self._qsa_lazy and self._qsa_scratch is None):
-            # Decided once per process, so that every later prompt, cold or resumed, takes the same path.
-            from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
-            ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
-            self._sparse_prefill_fits = ok
-            print(f"[Qwen4] sparse prefill {'on' if ok else 'OFF, not enough memory'}: free L1 {l1} B/core, DRAM {dram} B/bank", flush=True)
+        if self._sparse_prefill_fits is None and not self._sparse_prefill_defer:
+            self.decide_sparse_prefill()
         sparse_on = bool(self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits)
         # With sparse prefill every prompt writes its index from token 0, so that a chat that starts short and is resumed
         # beyond the threshold takes the same path as a cold run. Decode keeps its own rule (_qsa_index_active).
@@ -861,9 +887,12 @@ class Qwen4Transformer:
                 _bucket_key = ((_tail_rem + self.kv_block_size - 1) // self.kv_block_size) * self.kv_block_size
         else:
             _bucket_key = ((_tail_rem + 31) // 32) * 32
-        # The tail chunk of a sparse prompt compiles other programs than a dense one of the same size.
-        _tail_sparse = bool(self._qsa_write_index and sparse_on and T > self._sparse_prefill_threshold)
-        _bucket_entry = (_bucket_key, bool(self._qsa_write_index)) + (("sparse",) if _tail_sparse else ())
+        # A sparse tail chunk compiles other programs than a dense one of the same size.
+        if start_pos == 0 and not keep_staged_rope:
+            self._prefill_text = image_grid_thw is None and video_grid_thw is None
+        else:
+            self._prefill_text = getattr(self.rope, "_req_cos", None) is None and int(getattr(self.rope, "rope_delta", 0)) == 0
+        _bucket_entry = (_bucket_key, bool(self._qsa_write_index)) + (("sparse",) if self._chunk_is_sparse(T - _tail_rem, T) else ())
         _unseen_bucket = _bucket_entry not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
         self._v2g_pen_state = None
@@ -1095,14 +1124,7 @@ class Qwen4Transformer:
             self._ensure_cos_sin_dev()
             qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch)
 
-        # The index keys are rotated with plain text positions, so chunks of M-RoPE requests stay dense.
-        qsa_sparse = bool(
-            qsa_pctx is not None
-            and bool(self._sparse_prefill_fits)
-            and 0 < self._sparse_prefill_threshold < self.seq_pos + T
-            and getattr(self.rope, "_req_cos", None) is None
-            and int(getattr(self.rope, "rope_delta", 0)) == 0
-        )
+        qsa_sparse = qsa_pctx is not None and self._chunk_is_sparse(self.seq_pos, self.seq_pos + T)
 
         premixed = None
         fuse_layers = hc_stream_enabled()
