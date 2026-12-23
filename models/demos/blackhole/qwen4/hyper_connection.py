@@ -41,7 +41,10 @@ from models.demos.blackhole.qwen4.hc_kernels import (
 
 
 def hc_stream_enabled() -> bool:
-    """QWEN4_HC_STREAM=1: prefill combine + next mix run as one tile-row streaming program (bit-identical)."""
+    """QWEN4_HC_STREAM=1: prefill combine + next mix run as one tile-row streaming program (bit-identical).
+
+    QWEN4_HC_STREAM_HELPERS=1 adds the cores a 2048-token chunk leaves idle to it (also bit-identical).
+    """
     return os.environ.get("QWEN4_HC_STREAM", "0").strip() == "1"
 
 
@@ -397,7 +400,10 @@ class Qwen4HyperConnection:
             hyper_x, self.norm_w, self.w_down_inj, self.w_up, block_out, inj_raw
         ):
             return None
-        return hc_prefill_stream(hyper_x, self.norm_w, self.w_down_inj, self.w_up, self.eps, block_out, inj_raw)
+        helpers = os.environ.get("QWEN4_HC_STREAM_HELPERS", "0").strip() == "1"
+        return hc_prefill_stream(
+            hyper_x, self.norm_w, self.w_down_inj, self.w_up, self.eps, block_out, inj_raw, helpers=helpers
+        )
 
     def mix_from_hn(self, hn: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Fast 2-op HC mix consuming pre-normalized hn from hc_combine_rmsnorm (deallocates hn)."""

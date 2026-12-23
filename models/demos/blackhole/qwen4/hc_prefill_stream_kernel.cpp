@@ -7,8 +7,13 @@
 //   mixed   = 0.25 * sum_s sigmoid(silu(low) @ w_up[s]) * hn[s]  (written to DRAM)
 //
 // One worker core owns one 32-token tile row (256 residual tiles) and keeps it in L1 from the single DRAM read to the
-// single DRAM write. Three extra cores read norm_w / w_down / w_up from DRAM once and multicast them, chunk by chunk,
-// to all workers, which consume them in lockstep.
+// single DRAM write. Sender cores read norm_w, w_down and w_up from DRAM once and multicast them, chunk by chunk, to all
+// workers, which consume them in lockstep.
+//
+// HC_HELP=1 (64 workers on an 11x10 grid): the remaining 43 cores take the last 24 of the 64 output columns of the up
+// projection and mix. Workers come in threes (a, b, c) with two helpers: helper 0 does all 24 columns of a and the even
+// ones of b, helper 1 all of c and the odd ones of b. The workers send low and the hn columns; a second w_up sender
+// feeds the helpers.
 //
 // The result is bit-identical to the ttnn op chain it replaces, so every rounding step of that chain is kept: DEST width,
 // fidelity, matmul block order, FP32 packer L1 accumulation and BF16 intermediates.
@@ -60,7 +65,7 @@ constexpr uint32_t kWu = 15;       // w_up chunks
 constexpr uint32_t kMix = 16;      // mixed output
 constexpr uint32_t kInjOut = 17;   // inj output
 constexpr uint32_t kLowRaw = 18;   // 8 tiles
-constexpr uint32_t kLow = 19;      // 8 tiles
+constexpr uint32_t kLow = 19;      // 8 tiles per source row (helpers: up to 2 rows)
 constexpr uint32_t kGates = 20;    // 16 tiles
 constexpr uint32_t kDone = 21;     // one token per kWriteCols residual columns sent to DRAM -> they may be overwritten
 constexpr uint32_t kPart = 22;     // FP32 w_down partials (UnpackToDestFp32)
@@ -79,8 +84,12 @@ constexpr uint32_t kWdChunk = kDownK * kDownW;
 constexpr uint32_t kWdChunks = kTiles * kDownW / kWdChunk;
 constexpr uint32_t kUpCols = 2;  // w_up arrives per column pair: K rows 0..5 of both columns, then rows 6..7 of both
 constexpr uint32_t kUpAccK = 6;
-constexpr uint32_t kWuChunk = kLowTiles * kStreams;
-constexpr uint32_t kWuChunks = kCols;
+constexpr uint32_t kWuChunk = kLowTiles * kStreams;  // one output column of all streams
+constexpr uint32_t kHelpCols = HC_HELP ? 24 : 0;     // output columns done by helpers
+constexpr uint32_t kOwnCols = kCols - kHelpCols;     // output columns done by the worker that owns the row
+constexpr uint32_t kHelpPairs = kHelpCols / kUpCols;
+constexpr uint32_t kHelpTiles = kHelpCols * kStreams;    // hn of source row a or c on a helper
+constexpr uint32_t kHelpTilesB = kHelpPairs * kStreams;  // hn of source row b (every other column) on a helper
 constexpr uint32_t kReadCols = 8;  // residual columns per read batch: one per DRAM bank
 constexpr uint32_t kWriteCols = 16;
 constexpr uint32_t kSquares = 8;   // columns of squares reduced per DEST section
@@ -88,11 +97,12 @@ constexpr uint32_t kSquares = 8;   // columns of squares reduced per DEST sectio
 
 #if defined(COMPILE_FOR_NCRISC)
 namespace hc_stream {
-// Receive `chunks` multicast chunks from one sender into cb.
-FORCE_INLINE void receive(uint32_t cb, uint32_t chunk, uint32_t chunks, uint32_t stream, uint32_t sx, uint32_t sy) {
+// Receive multicast chunks [first, last) of one sender into cb.
+FORCE_INLINE void receive(
+    uint32_t cb, uint32_t chunk, uint32_t first, uint32_t last, uint32_t stream, uint32_t sx, uint32_t sy) {
     const uint64_t ready = get_noc_addr(sx, sy, get_semaphore(stream));
     volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 + stream));
-    for (uint32_t i = 0; i < chunks; ++i) {
+    for (uint32_t i = first; i < last; ++i) {
         cb_reserve_back(cb, chunk);
         noc_semaphore_inc(ready, 1);
         noc_semaphore_wait_min(valid, i + 1);
@@ -101,8 +111,9 @@ FORCE_INLINE void receive(uint32_t cb, uint32_t chunk, uint32_t chunks, uint32_t
 }
 
 template <typename Acc>
-FORCE_INLINE void send_read(uint32_t cb, uint32_t bytes, uint32_t chunk, uint32_t chunks, const Acc& acc, uint32_t stream) {
-    for (uint32_t i = 0; i < chunks; ++i) {
+FORCE_INLINE void send_read(
+    uint32_t cb, uint32_t bytes, uint32_t chunk, uint32_t first, uint32_t last, const Acc& acc, uint32_t stream) {
+    for (uint32_t i = first; i < last; ++i) {
         cb_reserve_back(cb, chunk);
         uint32_t dst = get_write_ptr(cb);
         for (uint32_t t = 0; t < chunk; ++t) {
@@ -128,6 +139,51 @@ FORCE_INLINE void send_read(uint32_t cb, uint32_t bytes, uint32_t chunk, uint32_
         noc_async_read_barrier();
         cb_push_back(cb, chunk);
     }
+}
+}  // namespace hc_stream
+#endif
+
+#if defined(COMPILE_FOR_BRISC)
+namespace hc_stream {
+// Multicast every chunk of cb to `rects` core rectangles once all receivers have room for it. The CB has the same L1
+// address and the same push sequence on sender and receivers. Rectangles are (x0, y0, x1, y1, cores) common args.
+FORCE_INLINE void multicast(
+    uint32_t cb, uint32_t chunk, uint32_t chunks, uint32_t bytes, uint32_t stream, uint32_t rect_arg, uint32_t rects) {
+    volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(stream));
+    const uint32_t valid_addr = get_semaphore(3 + stream);
+    volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
+    uint64_t noc[2];
+    uint32_t cores[2];
+    uint32_t receivers = 0;
+    for (uint32_t r = 0; r < rects; ++r) {
+        const uint32_t a = rect_arg + 5 * r;
+        const uint32_t x0 = get_common_arg_val<uint32_t>(a), y0 = get_common_arg_val<uint32_t>(a + 1);
+        const uint32_t x1 = get_common_arg_val<uint32_t>(a + 2), y1 = get_common_arg_val<uint32_t>(a + 3);
+#if NOC_INDEX == 0
+        noc[r] = get_noc_multicast_addr(x0, y0, x1, y1, 0);
+#else
+        noc[r] = get_noc_multicast_addr(x1, y1, x0, y0, 0);
+#endif
+        cores[r] = get_common_arg_val<uint32_t>(a + 4);
+        receivers += cores[r];
+    }
+    for (uint32_t i = 0; i < chunks; ++i) {
+        cb_wait_front(cb, chunk);
+        noc_semaphore_wait(ready, receivers);
+        noc_semaphore_set(ready, 0);
+        const uint32_t src = get_read_ptr(cb);
+        for (uint32_t r = 0; r < rects; ++r) {
+            noc_async_write_multicast(src, noc[r] | src, bytes, cores[r]);
+        }
+        noc_async_writes_flushed();  // Blackhole may otherwise send the flag before the last data packet
+        *valid = i + 1;
+        for (uint32_t r = 0; r < rects; ++r) {
+            noc_semaphore_set_multicast(valid_addr, noc[r] | valid_addr, cores[r]);
+        }
+        noc_async_writes_flushed();
+        cb_pop_front(cb, chunk);
+    }
+    noc_async_write_barrier();
 }
 }  // namespace hc_stream
 #endif
@@ -521,26 +577,34 @@ ALWI void sigmoid_pack4(uint32_t cb) {
     cb_push_back(cb, kStreams);
 }
 
-ALWI void project_up_and_mix() {
-    constexpr uint32_t kBatch = 4;
-    cb_wait_front(kLow, kLowTiles);
-    dest32();
+// One output column of a w_up column pair: which row of low, which column of the pair, and its first hn tile, which
+// advances by hn_step per pair.
+struct Unit {
+    uint32_t low, q, hn, hn_step;
+};
+
+// For every column pair and unit: gate = sigmoid(low @ w_up), mixed = 0.25 * sum_s gate[s] * hn[s].
+// The mix runs after every `mix_pairs` pairs.
+void project_up_and_mix(uint32_t pairs, const Unit* unit, uint32_t units, uint32_t mix_pairs) {
+    constexpr uint32_t acc_tiles = kUpAccK * kStreams;
+    constexpr uint32_t rest_tiles = (kLowTiles - kUpAccK) * kStreams;
     PACK((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::sigmoid>(sfpu::hc_sigmoid_init)));
-    for (uint32_t c = 0; c < kCols; c += kBatch) {
-        for (uint32_t pair = 0; pair < kBatch; pair += kUpCols) {
+    for (uint32_t pair0 = 0; pair0 < pairs; pair0 += mix_pairs) {
+        for (uint32_t pair = 0; pair < mix_pairs; ++pair) {
             // The matmul runs as in ttnn (in0_block_w = 2): three FP32 L1-accumulated blocks, then the last block on top
-            // of the reloaded partials. Both columns of a pair are accumulated first, so the pack thread does not have
-            // to wait for the reload between its accumulation and its sigmoid.
+            // of the reloaded partials. All units of a pair are accumulated first, so the pack thread does not have to
+            // wait for the reload between its accumulation and its sigmoid.
             reconfig_data_format<SrcOrder::Reverse>(kLow, kWu);
             pack_reconfig_data_format(kPartU);
             mm_init(kLow, kWu, kStreams);
-            for (uint32_t q = 0; q < kUpCols; ++q) {
-                cb_wait_front(kWu, kUpAccK * kStreams);
+            cb_wait_front(kWu, kUpCols * acc_tiles);
+            for (uint32_t u = 0; u < units; ++u) {
+                const uint32_t w = unit[u].q * acc_tiles;
                 cb_reserve_back(kPartU, kStreams);
                 for (uint32_t k = 0; k < kUpAccK; k += 2) {
                     tile_regs_acquire();
-                    mm(kLow, kWu, k, k * kStreams, kStreams);
-                    mm(kLow, kWu, k + 1, (k + 1) * kStreams, kStreams);
+                    mm(kLow, kWu, unit[u].low + k, w + k * kStreams, kStreams);
+                    mm(kLow, kWu, unit[u].low + k + 1, w + (k + 1) * kStreams, kStreams);
                     tile_regs_commit();
                     tile_regs_wait();
                     if (k < 4) {
@@ -552,13 +616,14 @@ ALWI void project_up_and_mix() {
                     tile_regs_release();
                 }
                 cb_push_back(kPartU, kStreams);
-                cb_pop_front(kWu, kUpAccK * kStreams);
             }
+            cb_pop_front(kWu, kUpCols * acc_tiles);
             PACK((llk_pack_reconfig_l1_acc(0)));
             pack_reconfig_data_format(kGates);
-            for (uint32_t q = 0; q < kUpCols; ++q) {
+            cb_wait_front(kWu, kUpCols * rest_tiles);
+            for (uint32_t u = 0; u < units; ++u) {
+                const uint32_t w = unit[u].q * rest_tiles;
                 cb_wait_front(kPartU, kStreams);
-                cb_wait_front(kWu, (kLowTiles - kUpAccK) * kStreams);
                 tile_regs_acquire();
                 copy_tile_to_dst_init_short_with_dt(kWu, kPartU);
                 for (uint32_t s = 0; s < kStreams; ++s) {
@@ -568,28 +633,37 @@ ALWI void project_up_and_mix() {
                 reconfig_data_format_srca(kPartU, kWu);
                 mm_init(kLow, kWu, kStreams);
                 for (uint32_t k = kUpAccK; k < kLowTiles; ++k) {
-                    mm(kLow, kWu, k, (k - kUpAccK) * kStreams, kStreams);
+                    mm(kLow, kWu, unit[u].low + k, w + (k - kUpAccK) * kStreams, kStreams);
                 }
                 sigmoid_pack4(kGates);
-                cb_pop_front(kWu, (kLowTiles - kUpAccK) * kStreams);
             }
+            cb_pop_front(kWu, kUpCols * rest_tiles);
+        }
+        uint32_t gate_tiles = mix_pairs * units * kStreams;
+        if (gate_tiles == 12) {
+            cb_reserve_back(kGates, kStreams);  // unused: keeps the 16-tile CB aligned
+            cb_push_back(kGates, kStreams);
+            gate_tiles = 16;
         }
 
-        cb_wait_front(kGates, kBatch * kStreams);
+        cb_wait_front(kGates, gate_tiles);
         reconfig_data_format(kGates, kHn);
         MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::sigmoid>(sfpu::hc_sum4_init)));
         mul2_init(kGates, kHn);
-        for (uint32_t j = 0; j < kBatch; ++j) {
-            tile_regs_acquire();
-            for (uint32_t s = 0; s < kStreams; ++s) {
-                mul2(kGates, kHn, j * kStreams + s, (c + j) * kStreams + s, s);
+        uint32_t gate = 0;
+        for (uint32_t pair = 0; pair < mix_pairs; ++pair) {
+            for (uint32_t u = 0; u < units; ++u) {
+                const uint32_t hn = unit[u].hn + (pair0 + pair) * unit[u].hn_step;
+                tile_regs_acquire();
+                for (uint32_t s = 0; s < kStreams; ++s) {
+                    mul2(kGates, kHn, gate++, hn + s, s);
+                }
+                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, hc_sum4_quarter, 0, VectorMode::RC));
+                pack4(kMix, 1);
             }
-            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, hc_sum4_quarter, 0, VectorMode::RC));
-            pack4(kMix, 1);
         }
-        cb_pop_front(kGates, kBatch * kStreams);
+        cb_pop_front(kGates, gate_tiles);
     }
-    cb_pop_front(kLow, kLowTiles);
 }
 }  // namespace hc_stream
 
@@ -599,29 +673,62 @@ void hc_stream_compute() {
     combine_and_inv_rms();
     normalize();
     project_down();
-    project_up_and_mix();
+    cb_wait_front(kLow, kLowTiles);  // never popped: the writer may still send it to the helpers
+    dest32();
+    const Unit unit[2] = {{0, 0, 0, kUpCols * kStreams}, {0, 1, kStreams, kUpCols * kStreams}};
+    project_up_and_mix(kOwnCols / kUpCols, unit, 2, 2);
 }
+
+#if HC_HELP
+// Helper: columns kOwnCols.. of source row a, and column q_b of every pair of source row b if there is one.
+void hc_help_compute(uint32_t sources, uint32_t q_b) {
+    using namespace hc_stream;
+    compute_kernel_hw_startup(kX, kX, kX);
+    cb_wait_front(kHn, kHelpTiles + kHelpTilesB);
+    cb_wait_front(kLow, sources * kLowTiles);
+    const Unit unit[3] = {
+        {0, 0, 0, kUpCols * kStreams}, {0, 1, kStreams, kUpCols * kStreams}, {kLowTiles, q_b, kHelpTiles, kStreams}};
+    project_up_and_mix(kHelpPairs, unit, sources + 1, 1);
+}
+#endif
 #endif
 
 void kernel_main() {
     using namespace hc_stream;
 #if defined(COMPILE_FOR_NCRISC)
-    const uint32_t role = get_arg_val<uint32_t>(0);  // 0 worker, 1..3 weight sender
+    // 0 worker, 1 norm_w + w_down sender, 2 w_up sender for the workers, 3 w_up sender for the helpers, 4 helper
+    const uint32_t role = get_arg_val<uint32_t>(0);
     const uint32_t tr = get_arg_val<uint32_t>(1);
-    if (role != 0) {
-        const uint32_t addr = get_common_arg_val<uint32_t>(9 + role);
-        if (role == 1) {
-            const auto acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), addr, kBf16Bytes);
-            send_read(kNw, kBf16Bytes, kNwChunk, kNwChunks, acc, 0);
-        } else if (role == 2) {
-            const auto acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), addr, HC_WD_BYTES);
-            send_read(kWd, HC_WD_BYTES, kWdChunk, kWdChunks, acc, 1);
-        } else {
-            const auto acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), addr, HC_WU_BYTES);
-            send_read(kWu, HC_WU_BYTES, kWuChunk, kWuChunks, acc, 2);
-        }
+    if (role == 1) {
+        const auto nw =
+            TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(10), kBf16Bytes);
+        send_read(kNw, kBf16Bytes, kNwChunk, 0, kNwChunks, nw, 0);
+        const auto wd =
+            TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(11), HC_WD_BYTES);
+        send_read(kWd, HC_WD_BYTES, kWdChunk, 0, kWdChunks, wd, 1);
         return;
     }
+    if (role == 2 || role == 3) {
+        const auto wu =
+            TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(12), HC_WU_BYTES);
+        send_read(kWu, HC_WU_BYTES, kWuChunk, role == 2 ? 0 : kOwnCols, role == 2 ? kOwnCols : kCols, wu, 2);
+        return;
+    }
+#if HC_HELP
+    if (role == 4) {
+        const uint32_t sources = get_arg_val<uint32_t>(2);
+        const uint32_t sx = get_common_arg_val<uint32_t>(8), sy = get_common_arg_val<uint32_t>(9);
+        receive(kWu, kWuChunk, 0, 2, 2, sx, sy);  // fills the CB while the workers are still in the down projection
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), sources);
+        cb_reserve_back(kHn, kHelpTiles + kHelpTilesB);  // the workers have written these tiles
+        cb_push_back(kHn, kHelpTiles + kHelpTilesB);
+        cb_reserve_back(kLow, sources * kLowTiles);
+        cb_push_back(kLow, sources * kLowTiles);
+        receive(kWu, kWuChunk, 2, kHelpCols, 2, sx, sy);
+        noc_async_atomic_barrier();
+        return;
+    }
+#endif
     const uint32_t stream_stride = get_common_arg_val<uint32_t>(3);
     const auto hyper_in = TensorAccessor(
         tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(0), kBf16Bytes);
@@ -704,49 +811,47 @@ void kernel_main() {
         cb_push_back(kBlock, kReadCols);
 #endif
     }
-    receive(kNw, kNwChunk, kNwChunks, 0, get_common_arg_val<uint32_t>(4), get_common_arg_val<uint32_t>(5));
-    receive(kWd, kWdChunk, kWdChunks, 1, get_common_arg_val<uint32_t>(6), get_common_arg_val<uint32_t>(7));
-    receive(kWu, kWuChunk, kWuChunks, 2, get_common_arg_val<uint32_t>(8), get_common_arg_val<uint32_t>(9));
+    receive(kNw, kNwChunk, 0, kNwChunks, 0, get_common_arg_val<uint32_t>(4), get_common_arg_val<uint32_t>(5));
+    receive(kWd, kWdChunk, 0, kWdChunks, 1, get_common_arg_val<uint32_t>(4), get_common_arg_val<uint32_t>(5));
+    receive(kWu, kWuChunk, 0, kOwnCols, 2, get_common_arg_val<uint32_t>(6), get_common_arg_val<uint32_t>(7));
     noc_async_atomic_barrier();
 
 #elif defined(COMPILE_FOR_BRISC)
     const uint32_t role = get_arg_val<uint32_t>(0);
     const uint32_t tr = get_arg_val<uint32_t>(1);
-    if (role != 0) {
-        const uint32_t workers = get_common_arg_val<uint32_t>(4);
-        const uint32_t stream = role - 1;
-        const uint32_t cb = (role == 1) ? kNw : (role == 2) ? kWd : kWu;
-        const uint32_t chunk = (role == 1) ? kNwChunk : (role == 2) ? kWdChunk : kWuChunk;
-        const uint32_t chunks = (role == 1) ? kNwChunks : (role == 2) ? kWdChunks : kWuChunks;
-        const uint32_t bytes = chunk * ((role == 1) ? kBf16Bytes : (role == 2) ? HC_WD_BYTES : HC_WU_BYTES);
-        const uint32_t x0 = get_common_arg_val<uint32_t>(5), y0 = get_common_arg_val<uint32_t>(6);
-        const uint32_t x1 = get_common_arg_val<uint32_t>(7), y1 = get_common_arg_val<uint32_t>(8);
-        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(stream));
-        const uint32_t valid_addr = get_semaphore(3 + stream);
-        volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
-        // The CB has the same L1 address and the same push sequence on sender and workers.
-        for (uint32_t i = 0; i < chunks; ++i) {
-            cb_wait_front(cb, chunk);
-            noc_semaphore_wait(ready, workers);
-            noc_semaphore_set(ready, 0);
-            const uint32_t src = get_read_ptr(cb);
-#if NOC_INDEX == 0
-            const uint64_t data = get_noc_multicast_addr(x0, y0, x1, y1, src);
-            const uint64_t flag = get_noc_multicast_addr(x0, y0, x1, y1, valid_addr);
-#else
-            const uint64_t data = get_noc_multicast_addr(x1, y1, x0, y0, src);
-            const uint64_t flag = get_noc_multicast_addr(x1, y1, x0, y0, valid_addr);
-#endif
-            noc_async_write_multicast(src, data, bytes, workers);
-            noc_async_writes_flushed();  // Blackhole may otherwise send the flag before the last data packet
-            *valid = i + 1;
-            noc_semaphore_set_multicast(valid_addr, flag, workers);
-            noc_async_writes_flushed();
-            cb_pop_front(cb, chunk);
+    if (role == 1) {
+        multicast(kNw, kNwChunk, kNwChunks, kNwChunk * kBf16Bytes, 0, 5, 1);
+        multicast(kWd, kWdChunk, kWdChunks, kWdChunk * HC_WD_BYTES, 1, 5, 1);
+        return;
+    }
+    if (role == 2) {
+        multicast(kWu, kWuChunk, kOwnCols, kWuChunk * HC_WU_BYTES, 2, 5, 1);
+        return;
+    }
+    const auto mixed_out = TensorAccessor(
+        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(1), kBf16Bytes);
+#if HC_HELP
+    if (role == 3) {
+        multicast(kWu, kWuChunk, kHelpCols, kWuChunk * HC_WU_BYTES, 2, 10, 2);
+        return;
+    }
+    if (role == 4) {
+        const uint32_t sources = get_arg_val<uint32_t>(2);
+        const uint32_t first = tr * kCols + kOwnCols;
+        const uint32_t first_b = get_arg_val<uint32_t>(3) * kCols + kOwnCols + get_arg_val<uint32_t>(4);
+        for (uint32_t pair = 0; pair < kHelpPairs; ++pair) {
+            for (uint32_t u = 0; u < sources + 1; ++u) {
+                const uint32_t page = (u < 2 ? first + u : first_b) + pair * kUpCols;
+                cb_wait_front(kMix, 1);
+                noc_async_write(get_read_ptr(kMix), get_noc_addr(page, mixed_out), kBf16Bytes);
+                noc_async_writes_flushed();
+                cb_pop_front(kMix, 1);
+            }
         }
         noc_async_write_barrier();
         return;
     }
+#endif
     const uint32_t stream_stride = get_common_arg_val<uint32_t>(3);
     cb_reserve_back(kDone, kCols / kWriteCols);
 #if HC_COMBINE
@@ -772,6 +877,40 @@ void kernel_main() {
 #else
     cb_push_back(kDone, kCols / kWriteCols);
 #endif
+#if HC_HELP
+    {
+        // hn columns first (the down projection is still running), then low, then one count per helper.
+        const bool shared = get_arg_val<uint32_t>(2) != 0;  // worker b of its group: two helpers
+        const uint64_t h0 = get_noc_addr(get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4), 0);
+        const uint64_t h1 = get_noc_addr(get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), 0);
+        cb_wait_front(kHn, kTiles);
+        const uint32_t dst = get_read_ptr(kHn);  // same address on the helpers
+        const uint32_t src = dst + kOwnCols * kStreams * kBf16Bytes;
+        constexpr uint32_t col_bytes = kStreams * kBf16Bytes;
+        if (shared) {
+            for (uint32_t pair = 0; pair < kHelpPairs; ++pair) {
+                const uint32_t to = dst + kHelpTiles * kBf16Bytes + pair * col_bytes;
+                noc_async_write(src + 2 * pair * col_bytes, h0 | to, col_bytes);
+                noc_async_write(src + (2 * pair + 1) * col_bytes, h1 | to, col_bytes);
+            }
+        } else {
+            noc_async_write(src, h0 | dst, kHelpTiles * kBf16Bytes);
+        }
+        cb_wait_front(kLow, kLowTiles);  // never popped
+        const uint32_t low = get_read_ptr(kLow);
+        const uint32_t low_to = low + (shared ? kLowTiles * kBf16Bytes : 0);
+        noc_async_write(low, h0 | low_to, kLowTiles * kBf16Bytes);
+        if (shared) {
+            noc_async_write(low, h1 | low_to, kLowTiles * kBf16Bytes);
+        }
+        noc_async_write_barrier();
+        const uint32_t sem = get_semaphore(6);
+        noc_semaphore_inc(h0 | sem, 1);
+        if (shared) {
+            noc_semaphore_inc(h1 | sem, 1);
+        }
+    }
+#endif
 #if HC_DOWN_W == 9
     {
         const auto inj_out = TensorAccessor(
@@ -782,9 +921,7 @@ void kernel_main() {
         cb_pop_front(kInjOut, 1);
     }
 #endif
-    const auto mixed_out = TensorAccessor(
-        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(1), kBf16Bytes);
-    for (uint32_t c = 0; c < kCols; c += 4) {
+    for (uint32_t c = 0; c < kOwnCols; c += 4) {
         cb_wait_front(kMix, 4);
         const uint32_t src = get_read_ptr(kMix);
         for (uint32_t i = 0; i < 4; ++i) {
@@ -794,11 +931,17 @@ void kernel_main() {
         cb_pop_front(kMix, 4);
     }
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
 
 #elif defined(COMPILE_FOR_TRISC)
-    if (get_arg_val<uint32_t>(0) != 0) {
-        return;
+    const uint32_t role = get_arg_val<uint32_t>(0);
+    if (role == 0) {
+        hc_stream_compute();
     }
-    hc_stream_compute();
+#if HC_HELP
+    if (role == 4) {
+        hc_help_compute(get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(4));
+    }
+#endif
 #endif
 }

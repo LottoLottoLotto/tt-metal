@@ -190,8 +190,8 @@ def hc_prefill_mix_reduce_w8(w8: ttnn.Tensor, hn8: ttnn.Tensor) -> ttnn.Tensor:
     return out
 
 
-# Upper bound of the circular buffers of hc_prefill_stream on one core (with combine, BFP8 weights).
-_STREAM_L1_BYTES = 920 * 1024
+# Upper bound of the circular buffers of hc_prefill_stream on one core (with combine, helpers and BFP8 weights).
+_STREAM_L1_BYTES = 940 * 1024
 _WEIGHT_TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 _STREAM_COLS = 8  # workers sit in an 8-wide rectangle, one 32-token tile row per core
 
@@ -249,6 +249,59 @@ def hc_prefill_stream_supports(
     return ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank >= _STREAM_L1_BYTES
 
 
+_LAYOUTS: dict = {}
+
+
+def _stream_layout(device, n: int, helpers: bool):
+    """Core set, per-core runtime args, sender coordinates and multicast rectangles; the same for every call."""
+    key = (device.id(), n, helpers)
+    if key in _LAYOUTS:
+        return _LAYOUTS[key]
+
+    def _core(x, y):
+        return ttnn.CoreCoord(x, y)
+
+    def _xy(c):
+        v = device.worker_core_from_logical_core(c)
+        return [int(v.x), int(v.y)]
+
+    cols = min(n, _STREAM_COLS)
+    workers = [_core(i % cols, i // cols) for i in range(n)]
+    rects = [(workers[0], workers[-1])]  # multicast targets: the workers, then the helpers
+    if helpers:
+        # Row 0 right of the workers holds the senders, everything else that is left are helpers.
+        senders = [_core(_STREAM_COLS + i, 0) for i in range(3)]
+        rects += [(_core(_STREAM_COLS, 1), _core(10, 7)), (_core(0, 8), _core(10, 9))]
+        helper_cores = [_core(x, y) for c0, c1 in rects[1:] for y in range(c0.y, c1.y + 1) for x in range(c0.x, c1.x + 1)]
+    else:
+        senders = [_core(_STREAM_COLS, i) for i in range(2)]
+        helper_cores = []
+    cs = ttnn.CoreRangeSet({ttnn.CoreRange(c0, c1) for c0, c1 in rects + [(senders[0], senders[-1])]})
+
+    # Per core: role, tile row, ... (see kernel_main). Workers i = 3g, 3g+1, 3g+2 share helpers 2g and 2g+1.
+    args = [(c, [i + 1, 0]) for i, c in enumerate(senders)]
+    for i, c in enumerate(workers):
+        targets = []
+        if helpers:
+            first = 2 * (i // 3)
+            shared = i % 3 == 1
+            pair = [helper_cores[first], helper_cores[first + 1]] if shared else [helper_cores[first + i % 3 // 2]] * 2
+            targets = [int(shared)] + _xy(pair[0]) + _xy(pair[1])
+        args.append((c, [0, i] + targets))
+    for h, c in enumerate(helper_cores):
+        row_a, row_b = 3 * (h // 2) + 2 * (h % 2), 3 * (h // 2) + 1
+        sources = 2 if row_b < n else 1
+        args.append((c, [4, row_a, sources, row_b, h % 2]))
+    sender_xy = sum((_xy(c) for c in senders), []) + [0, 0] * (3 - len(senders))
+    rect_args = []
+    for c0, c1 in rects:
+        # NoC x coordinates skip two non-worker columns; a multicast only reaches the worker cores of its rectangle.
+        rect_args += _xy(c0) + _xy(c1) + [(c1.x - c0.x + 1) * (c1.y - c0.y + 1)]
+    rect_args += [0] * (15 - len(rect_args))
+    _LAYOUTS[key] = (cs, args, sender_xy, rect_args)
+    return _LAYOUTS[key]
+
+
 def hc_prefill_stream(
     hyper_x: ttnn.Tensor,
     norm_w: ttnn.Tensor,
@@ -257,11 +310,13 @@ def hc_prefill_stream(
     eps: float,
     block_out: ttnn.Tensor | None = None,
     inj_raw: ttnn.Tensor | None = None,
+    helpers: bool = False,
 ) -> tuple[ttnn.Tensor | None, ttnn.Tensor, ttnn.Tensor | None]:
     """One program for [combine(hyper_x, block_out, inj_raw) +] mix of the next hyper-connection.
 
     Returns (hyper_out [1,4,T,2048] or None without block_out, mixed [1,1,T,2048], inj [1,1,T,32] or None when
-    w_down has no injection columns), bit-identical to the separate ttnn ops.
+    w_down has no injection columns), bit-identical to the separate ttnn ops. helpers=True lets the 43 cores that a
+    2048-token chunk leaves idle on an 11x10 grid take part of the up projection; other shapes ignore it.
     """
     if not hc_prefill_stream_supports(hyper_x, norm_w, w_down, w_up, block_out, inj_raw):
         raise ValueError("unsupported hc_prefill_stream shape/dtype/grid; use the separate ops")
@@ -280,20 +335,9 @@ def hc_prefill_stream(
     mixed = _empty([1, 1, rows, 2048])
     inj_out = _empty([1, 1, rows, 32]) if down_w == 9 else None
 
-    cols = min(n, _STREAM_COLS)
-    grid_rows = (n + cols - 1) // cols
-    workers = [ttnn.CoreCoord(i % cols, i // cols) for i in range(n)]
-    senders = [ttnn.CoreCoord(_STREAM_COLS, y) for y in range(3)]
-    cs = ttnn.CoreRangeSet(
-        {
-            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, grid_rows - 1)),
-            ttnn.CoreRange(senders[0], senders[-1]),
-        }
-    )
-    args = [(c, [0, i]) for i, c in enumerate(workers)] + [(c, [i + 1, 0]) for i, c in enumerate(senders)]
-    p0 = device.worker_core_from_logical_core(workers[0])
-    p1 = device.worker_core_from_logical_core(workers[-1])
-    sender_xy = [int(v) for c in senders for p in (device.worker_core_from_logical_core(c),) for v in (p.x, p.y)]
+    grid = device.compute_with_storage_grid_size()
+    helpers = helpers and n == 64 and grid.x >= 11 and grid.y >= 10
+    cs, args, sender_xy, rect_args = _stream_layout(device, n, helpers)
 
     tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
     wd_b, wu_b = _WEIGHT_TILE_BYTES[w_down.dtype], _WEIGHT_TILE_BYTES[w_up.dtype]
@@ -318,10 +362,8 @@ def hc_prefill_stream(
         _cb(2048, (12, bf16, 2048)),
         _cb(8 * 2048, (16, bf16, 2048)),
         _cb(2 * 2048, (17, bf16, 2048)),
-        _cb(8 * 2048, (19, bf16, 2048)),
+        _cb((16 if helpers else 8) * 2048, (19, bf16, 2048)),
         _cb(4 * 2048, (21, bf16, 2048)),
-    ]
-    cbs += [
         _cb(8 * 4096, (7, bf16, 2048), (8, fp32, 4096), (20, bf16, 2048)),  # never live together
         _cb(4 * 4096, (9, fp32, 4096)),
         _cb(8 * 2048, (18, bf16, 2048)),
@@ -345,6 +387,7 @@ def hc_prefill_stream(
     compute.unpack_to_dest_mode.extend(unpack)
     defines = [
         ("HC_COMBINE", str(int(combine))),
+        ("HC_HELP", str(int(helpers))),
         ("HC_DOWN_W", str(down_w)),
         ("HC_WD_BYTES", str(wd_b)),
         ("HC_WU_BYTES", str(wu_b)),
@@ -361,9 +404,8 @@ def hc_prefill_stream(
         ncrisc_common_runtime_args=[_addr(hyper_x), _addr(block_out), _addr(inj_raw), n * 64]
         + sender_xy
         + [_addr(norm_w), _addr(w_down), _addr(w_up), eps_bits],
-        brisc_common_runtime_args=[_addr(hyper_out), _addr(mixed), _addr(inj_out), n * 64, n]
-        + [int(p0.x), int(p0.y), int(p1.x), int(p1.y)],
-        trisc_common_runtime_args=[eps_bits],
+        brisc_common_runtime_args=[_addr(hyper_out), _addr(mixed), _addr(inj_out), n * 64, 0]
+        + rect_args,
         trisc_compute_config=compute,
         per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
             ncrisc_args=args, brisc_args=args, trisc_args=args,
@@ -374,7 +416,7 @@ def hc_prefill_stream(
         cbs=cbs,
         semaphores=[
             ttnn.SemaphoreDescriptor(id=i, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0)
-            for i in range(6)
+            for i in range(7)
         ],
     )
     io = [hyper_x, norm_w, w_down, w_up] + ([block_out, inj_raw] if combine else [])
