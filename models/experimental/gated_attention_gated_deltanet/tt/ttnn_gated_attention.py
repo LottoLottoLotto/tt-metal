@@ -10,6 +10,7 @@ import os as _os
 from functools import lru_cache
 
 import ttnn
+from models.experimental.gated_attention_gated_deltanet.tt import prefill_split_heads
 
 
 @lru_cache(maxsize=32)
@@ -467,6 +468,25 @@ def gated_attention_forward_ttnn(
         ttnn.deallocate(key_states)
         ttnn.deallocate(qkv_fused)
         query_states = q_decode
+    elif (
+        not (use_fused_qkv or verify_two or verify_many) and norm_weights_pre_offset
+        and memory_config in (None, ttnn.DRAM_MEMORY_CONFIG)
+        and prefill_split_heads.supported(
+            hidden_states, q_proj_weight, k_proj_weight, v_proj_weight,
+            num_attention_heads, num_key_value_heads, head_dim,
+        )
+    ):
+        projections = [decode_linear(hidden_states, w) for w in (q_proj_weight, k_proj_weight, v_proj_weight)]
+        query_raw, gate, key_raw, value_states = prefill_split_heads.split_heads(
+            *projections, num_attention_heads, num_key_value_heads
+        )
+        for projection in projections:
+            ttnn.deallocate(projection)
+        query_states = ttnn.rms_norm(query_raw, weight=q_norm_weight, epsilon=norm_eps)
+        key_states = ttnn.rms_norm(key_raw, weight=k_norm_weight, epsilon=norm_eps)
+        ttnn.deallocate(query_raw)
+        ttnn.deallocate(key_raw)
+        query_states, key_states = apply_rotary_pos_emb_ttnn(query_states, key_states, cos, sin)
     else:
         if use_fused_qkv:
             qkv_fused = decode_linear(
