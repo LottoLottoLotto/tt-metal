@@ -15,7 +15,8 @@
 //   [0] = k_tile_addr, [1] = w_addr, [2] = cos_addr, [3] = sin_addr,
 //   [4] = pt_addr, [5] = cache_addr, [6] = ring_addr,
 //   [7] = g_start, [8] = g_end, [9] = n_groups_total (T_actual / 4),
-//   [10] = chunk_start_pos, [11] = T_actual, [12] = slot_id, [13] = worker_id
+//   [10] = chunk_start_pos, [11] = T_actual, [12] = slot_id, [13] = worker_id,
+//   [14] = rope_row0: cos/sin row of the chunk's first token (chunk_start_pos for plain text)
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -86,6 +87,7 @@ void kernel_main() {
     const uint32_t T_actual = get_arg_val<uint32_t>(11);
     const uint32_t slot_id = get_arg_val<uint32_t>(12);
     const uint32_t worker_id = get_arg_val<uint32_t>(13);
+    const uint32_t rope_row0 = get_arg_val<uint32_t>(14);
 
     const auto k_acc = TensorAccessor(k_args, k_addr);
     const auto w_acc = TensorAccessor(w_args, w_addr);
@@ -188,9 +190,9 @@ void kernel_main() {
             loaded_tr = tr0;
         }
         for (uint32_t bi = 0; bi < batch; ++bi) {
-            uint32_t global_pos = chunk_start_pos + (lg_base + bi) * 4u;
-            noc_async_read_page(global_pos, cos_acc, cos_l1 + bi * 128u);
-            noc_async_read_page(global_pos, sin_acc, sin_l1 + bi * 128u);
+            uint32_t rope_row = rope_row0 + (lg_base + bi) * 4u;
+            noc_async_read_page(rope_row, cos_acc, cos_l1 + bi * 128u);
+            noc_async_read_page(rope_row, sin_acc, sin_l1 + bi * 128u);
         }
         noc_async_read_barrier();
 

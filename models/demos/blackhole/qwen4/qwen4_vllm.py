@@ -962,9 +962,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     model.load_slot_to_active(slot)
                 model.seq_pos = spos
                 model.rope.rope_delta = model._slot_rope_deltas.get(slot, 0)
-                rc, rs = model._slot_req_rope.get(slot, (None, None))
-                model.rope._req_cos = rc
-                model.rope._req_sin = rs
+                model.rope.set_request_table(model._slot_req_rope.get(slot))
             elif REGISTRY.active:
                 snap = REGISTRY.take(full_ids_1d, spos, request_id=req_id, mm=mm_u)
                 model.restore_resume_state(snap, start_pos=spos)
@@ -1037,7 +1035,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             if is_final:
                 model._slot_req_rope.pop(slot, None)
             else:
-                model._slot_req_rope[slot] = (model.rope._req_cos, model.rope._req_sin)
+                model._slot_req_rope[slot] = model.rope.request_table()
             # Keep live state in active L1 lazily; flush to DRAM only when switching slots or entering B>=2
             self._active_l1_slot = slot
             self._active_l1_dirty = True

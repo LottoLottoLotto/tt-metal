@@ -68,6 +68,7 @@ class Qwen36RoPESetup:
         self.inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
         self._req_cos = None  # [S, head_dim] bf16, sequence-indexed M-RoPE cos (None => text)
         self._req_sin = None
+        self._req_next = None  # [S] int64: RoPE position of a text token that would follow prompt[: i + 1]
         self.rope_delta = 0  # mrope_position_delta: decode rope_pos = kv_pos + rope_delta
 
         # Single-device decode keeps only one stable device row. Refreshing it
@@ -180,8 +181,7 @@ class Qwen36RoPESetup:
         from models.demos.blackhole.qwen36.tt.attention.rope_tp import get_rope_index, get_rot_mats
 
         if image_grid_thw is None and video_grid_thw is None:
-            self._req_cos = None
-            self._req_sin = None
+            self.set_request_table(None)
             self.rope_delta = 0
             return 0
 
@@ -207,8 +207,25 @@ class Qwen36RoPESetup:
         # get_rot_mats returns [B, S, head_dim]; B==1 here (single-sequence prefill).
         self._req_cos = cos[0].to(torch.bfloat16)  # [S, head_dim]
         self._req_sin = sin[0].to(torch.bfloat16)
+        self._req_next = torch.cummax(position_ids[:, 0].max(dim=0).values, dim=0).values + 1
         self.rope_delta = int(deltas[0, 0].item())
         return self.rope_delta
+
+    def request_table(self):
+        """Per-request M-RoPE state to keep while another request uses this object (None for text)."""
+        return None if self._req_cos is None else (self._req_cos, self._req_sin, self._req_next)
+
+    def set_request_table(self, table):
+        self._req_cos, self._req_sin, self._req_next = table if table is not None else (None, None, None)
+
+    def delta_at(self, pos):
+        """rope_delta of the prompt cut at `pos`: only images and videos before `pos` count.
+
+        A state snapshot at `pos` is shared by every prompt with the same first `pos` tokens, so it must not
+        carry the offset of media that come later in the prompt that happened to write it."""
+        if self._req_next is None or pos >= self._req_next.shape[0]:
+            return int(self.rope_delta)
+        return int(self._req_next[pos - 1]) - pos if pos > 0 else 0
 
     def _extend_req_table(self, length):
         """Grow the per-request M-RoPE table to >= `length` positions with text-continuation rows

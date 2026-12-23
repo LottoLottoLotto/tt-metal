@@ -240,7 +240,7 @@ class Qwen4Transformer:
         # Concurrent batched decode state (Option B)
         self._batched_capacity = 0
         self._slot_rope_deltas: dict[int, int] = {}
-        self._slot_req_rope: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+        self._slot_req_rope: dict[int, tuple] = {}  # rope.request_table() of a slot between its prefill chunks
         self._dec_rope_pos1 = None
         self._v2_rope_pos2 = None
         self._batched_gdn_states = []  # list of (layer, bat_rec [cap,32,128,128], bat_conv [cap,3,8192])
@@ -678,7 +678,7 @@ class Qwen4Transformer:
             "gdn_conv": conv_cpu,
             "ple_snap": ple_snap,
             "ple_ctx": ple_ctx,
-            "rope_delta": int(getattr(self.rope, "rope_delta", 0)),
+            "rope_delta": self.rope.delta_at(self.seq_pos),
             "qsa_rings": qsa_rings,
         }, nbytes
 
@@ -686,8 +686,7 @@ class Qwen4Transformer:
         """Restore non-KV model state in-place (preserving device addresses for Metal traces)."""
         self.seq_pos = int(start_pos)
         self._v2g_pen_state = None
-        self.rope._req_cos = None
-        self.rope._req_sin = None
+        self.rope.set_request_table(None)
         self.rope.rope_delta = int(payload.get("rope_delta", 0))
         if self.ple_table is not None and payload.get("ple_ctx") is not None:
             self.ple_table.set_context(payload["ple_ctx"], slot=0)
@@ -1070,7 +1069,17 @@ class Qwen4Transformer:
         qsa_pctx = None
         if self._qsa_active() and self.use_paged_attention:
             self._ensure_cos_sin_dev()
-            qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch)
+            # Index keys use the same RoPE rows as this chunk's attention; K/V and index addresses keep cache positions.
+            qsa_cos, qsa_sin, rope_row0 = self._cos_dev, self._sin_dev, int(self.seq_pos)
+            if getattr(self.rope, "_req_cos", None) is not None:
+                qsa_cos, qsa_sin = (
+                    ttnn.from_torch(t[0], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    for t in (cos_t, sin_t)
+                )
+                rope_row0 = 0
+            elif int(getattr(self.rope, "rope_delta", 0)) != 0:
+                rope_row0 = max(0, self.seq_pos + int(self.rope.rope_delta))
+            qsa_pctx = (qsa_cos, qsa_sin, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch, rope_row0)
 
         premixed = None
         fuse_layers = hc_stream_enabled()
@@ -1276,7 +1285,7 @@ class Qwen4Transformer:
         qsa_dctx = None
         if self._qsa_active():
             use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
-            qsa_dctx = (self._cos_dev, self._sin_dev, self._page_table, self._dec_pos1, self._qsa_scratch, 1, use_sp, max_vg, None)
+            qsa_dctx = (self._cos_dev, self._sin_dev, self._page_table, self._dec_pos1, self._dec_rope_pos1, self._qsa_scratch, 1, use_sp, max_vg, None)
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
@@ -1574,7 +1583,7 @@ class Qwen4Transformer:
             qsa_dctx_v2 = None
             if self._qsa_active():
                 use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
-                qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
+                qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._v2_rope_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
@@ -1618,20 +1627,19 @@ class Qwen4Transformer:
             ttnn.deallocate(next_tok_u32)
             mtp_cos = ttnn.embedding(mtp_rpos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             mtp_sin = ttnn.embedding(mtp_rpos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
-            ttnn.deallocate(mtp_rpos_u32)
 
             qsa_dctx_mtp = None
             if self._qsa_active():
                 use_sp_m, max_vg_m = self._qsa_depth_bucket(self.seq_pos)
                 mtp_pos_2d = ttnn.reshape(mtp_pos_1d, [1, 1])
-                qsa_dctx_mtp = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2d, self._qsa_scratch, 1, use_sp_m, max_vg_m, None)
+                qsa_dctx_mtp = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2d, mtp_rpos_u32, self._qsa_scratch, 1, use_sp_m, max_vg_m, None)
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=mtp_pos_1d, page_table=self._page_table,
                 qsa_decode_ctx=qsa_dctx_mtp,
             )
             ttnn.deallocate(mtp_emb); ttnn.deallocate(sel_hyper); ttnn.deallocate(mtp_pos_1d)
-            ttnn.deallocate(mtp_cos); ttnn.deallocate(mtp_sin)
+            ttnn.deallocate(mtp_cos); ttnn.deallocate(mtp_sin); ttnn.deallocate(mtp_rpos_u32)
 
             # Fast 93K-vocab draft LM head (3 chunks instead of 8 -> 2.7x faster!)
             draft_u32 = self.lm_head.forward_argmax_draft_device(draft_h, num_chunks=3)
@@ -1824,7 +1832,7 @@ class Qwen4Transformer:
             qsa_dctx_v2 = None
             if self._qsa_active():
                 use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
-                qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
+                qsa_dctx_v2 = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._v2_rope_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
@@ -1880,13 +1888,12 @@ class Qwen4Transformer:
             ttnn.deallocate(next_tok_u32)
             mtp_cos = ttnn.embedding(mtp_rpos_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
             mtp_sin = ttnn.embedding(mtp_rpos_u32, self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
-            ttnn.deallocate(mtp_rpos_u32)
 
             qsa_dctx_mtpg = None
             if self._qsa_active():
                 use_sp_mg, max_vg_mg = self._qsa_depth_bucket(self.seq_pos)
                 mtp_pos_2dg = ttnn.reshape(mtp_pos_1d, [1, 1])
-                qsa_dctx_mtpg = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2dg, self._qsa_scratch, 1, use_sp_mg, max_vg_mg, None)
+                qsa_dctx_mtpg = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2dg, mtp_rpos_u32, self._qsa_scratch, 1, use_sp_mg, max_vg_mg, None)
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=mtp_pos_1d, page_table=self._page_table,
@@ -1896,6 +1903,7 @@ class Qwen4Transformer:
             ttnn.deallocate(sel_hyper)
             ttnn.deallocate(mtp_cos)
             ttnn.deallocate(mtp_sin)
+            ttnn.deallocate(mtp_rpos_u32)
 
             # On-device MTP draft Gumbel-max (reads mtp_pos_1d + 1 and updated pen_table!)
             draft_u32 = self.lm_head.forward_gumbel_draft_device(
@@ -2033,7 +2041,7 @@ class Qwen4Transformer:
             qsa_dctx_v2s = None
             if self._qsa_active():
                 use_sp, max_vg = self._qsa_depth_bucket(self.seq_pos)
-                qsa_dctx_v2s = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
+                qsa_dctx_v2s = (self._cos_dev, self._sin_dev, self._v2_page_table, self._v2_pos2, self._v2_rope_pos2, self._qsa_scratch, 2, use_sp, max_vg, None)
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
@@ -2092,7 +2100,7 @@ class Qwen4Transformer:
             if self._qsa_active():
                 use_sp_ms, max_vg_ms = self._qsa_depth_bucket(self.seq_pos)
                 mtp_pos_2ds = ttnn.reshape(self._v2s_mtp_pos_i32, [1, 1])
-                qsa_dctx_mtps = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2ds, self._qsa_scratch, 1, use_sp_ms, max_vg_ms, None)
+                qsa_dctx_mtps = (self._cos_dev, self._sin_dev, self._page_table, mtp_pos_2ds, self._v2s_mtp_pos_u32, self._qsa_scratch, 1, use_sp_ms, max_vg_ms, None)
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=self._v2s_mtp_pos_i32, page_table=self._page_table,
@@ -2543,9 +2551,7 @@ class Qwen4Transformer:
     def load_slot_to_active(self, slot: int) -> None:
         """Copy batched DRAM slot `slot` into active single-user L1 GDN + PLE state (in-place)."""
         self.rope.rope_delta = self._slot_rope_deltas.get(slot, 0)
-        rc, rs = self._slot_req_rope.get(slot, (None, None))
-        self.rope._req_cos = rc
-        self.rope._req_sin = rs
+        self.rope.set_request_table(self._slot_req_rope.get(slot))
         from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
         conv_rows_cpu = []
         for (layer, bat_rec, bat_conv), (_l2, l1_rec, l1_conv) in zip(self._batched_gdn_states, self._native_gdn_states):
@@ -2723,7 +2729,7 @@ class Qwen4Transformer:
             use_sp, max_vg = qsa_key
             pt_groups = [(r, 1 << r) for r in range(bucket)]
             qsa_dctx = (
-                self._cos_dev, self._sin_dev, pt_b, pos_i32,
+                self._cos_dev, self._sin_dev, pt_b, pos_i32, bufs["pos_u32"],
                 self._qsa_scratch, bucket, use_sp, max_vg,
                 self._qsa_scratch.batched_slot_ids[bucket], pt_groups,
             )
@@ -2981,7 +2987,7 @@ class Qwen4Transformer:
         if self._qsa_enabled:
             use_sp, max_vg = qsa_key
             qsa_dctx = (
-                self._cos_dev, self._sin_dev, bufs["pt4"], bufs["pos4"],
+                self._cos_dev, self._sin_dev, bufs["pt4"], bufs["pos4"], bufs["pos4_u32"],
                 self._qsa_scratch, 4, use_sp, max_vg,
                 self._qsa_scratch.b2_mtp_slot_ids, [(0, 0b0011), (2, 0b1100)],
             )
@@ -3020,7 +3026,7 @@ class Qwen4Transformer:
         if self._qsa_enabled and getattr(mtp.layer, "qsa_indexer", None) is not None:
             use_sp, max_vg = qsa_key
             qsa_dctx_m = (
-                self._cos_dev, self._sin_dev, bufs["d_pt2"], bufs["d_pos2"],
+                self._cos_dev, self._sin_dev, bufs["d_pt2"], bufs["d_pos2"], bufs["d_pos2_u32"],
                 self._qsa_scratch, 2, use_sp, max_vg,
                 self._qsa_scratch.batched_slot_ids[2], [(0, 0b0001), (1, 0b0010)],
             )

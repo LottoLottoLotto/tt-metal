@@ -214,8 +214,8 @@ class Qwen4DecoderLayer:
             if self.qsa_indexer is not None and qsa_prefill_ctx is not None:
                 self.qsa_indexer.prefill_write(attn_in_4d, *qsa_prefill_ctx)
             elif self.qsa_indexer is not None and qsa_decode_ctx is not None:
-                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
-                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
                 if use_sparse:
                     def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g):
                         _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg)
@@ -294,8 +294,8 @@ class Qwen4DecoderLayer:
         if self.is_full_attention:
             qsa_hook = None
             if self.qsa_indexer is not None and qsa_decode_ctx is not None:
-                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
-                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
                 if use_sparse:
                     def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g):
                         _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg)
@@ -349,8 +349,8 @@ class Qwen4DecoderLayer:
         if self.is_full_attention:
             qsa_hook = None
             if self.qsa_indexer is not None and qsa_decode_ctx is not None:
-                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
-                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
                 if use_sparse:
                     def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
                         _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)
@@ -404,8 +404,8 @@ class Qwen4DecoderLayer:
         if self.is_full_attention:
             qsa_hook = None
             if self.qsa_indexer is not None and qsa_decode_ctx is not None:
-                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
-                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
                 if use_sparse:
                     def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
                         _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)
@@ -460,8 +460,8 @@ class Qwen4DecoderLayer:
         if self.is_full_attention:
             qsa_hook = None
             if self.qsa_indexer is not None and qsa_decode_ctx is not None:
-                cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
-                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+                cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
+                self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
                 if use_sparse:
                     def _qsa_hook(kc, vc, _idx=self.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g):
                         _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg)
