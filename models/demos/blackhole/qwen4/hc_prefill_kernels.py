@@ -25,12 +25,13 @@ def _full_grid_work(device, total_items: int):
     return cs, ranges
 
 
-def _bf16_cb(idx: int, num_tiles: int, cs) -> ttnn.CBDescriptor:
+def _bf16_cb(idx: int, num_tiles: int, cs, dtype=ttnn.bfloat16) -> ttnn.CBDescriptor:
     tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+    tile_bytes = 1088 if dtype == ttnn.bfloat8_b else 2048
     return ttnn.CBDescriptor(
-        total_size=num_tiles * 2048,
+        total_size=num_tiles * tile_bytes,
         core_ranges=cs,
-        format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.bfloat16, 2048, tile)],
+        format_descriptors=[ttnn.CBFormatDescriptor(idx, dtype, tile_bytes, tile)],
     )
 
 
@@ -160,6 +161,9 @@ def hc_prefill_mix_reduce_w8(w8: ttnn.Tensor, hn8: ttnn.Tensor) -> ttnn.Tensor:
     rows = int(w8.shape[-2])
     rows_tiles = rows // 32
     items = rows_tiles * 64
+    w_dtype, h_dtype = w8.dtype, hn8.dtype
+    w_tb = 1088 if w_dtype == ttnn.bfloat8_b else 2048
+    h_tb = 1088 if h_dtype == ttnn.bfloat8_b else 2048
     out = ttnn.empty([1, 1, rows, 2048], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     cs, ranges = _full_grid_work(device, items)
     compute = ttnn.ComputeConfigDescriptor(
@@ -168,6 +172,7 @@ def hc_prefill_mix_reduce_w8(w8: ttnn.Tensor, hn8: ttnn.Tensor) -> ttnn.Tensor:
     kernel = UnifiedKernelDescriptor(
         kernel_source=str(_DIR / "hc_prefill_mix_reduce_w8_kernel.cpp"),
         core_ranges=cs,
+        defines=[("HC_W_TILE_BYTES", str(w_tb)), ("HC_H_TILE_BYTES", str(h_tb))],
         ncrisc_common_runtime_args=[int(w8.buffer_address()), int(hn8.buffer_address())],
         brisc_common_runtime_args=[int(out.buffer_address())],
         trisc_compute_config=compute,
@@ -177,7 +182,7 @@ def hc_prefill_mix_reduce_w8(w8: ttnn.Tensor, hn8: ttnn.Tensor) -> ttnn.Tensor:
     )
     prog = ttnn.ProgramDescriptor(
         kernels=kernel.get_kernel_descriptors().kernels,
-        cbs=[_bf16_cb(0, 8, cs), _bf16_cb(1, 8, cs), _bf16_cb(16, 2, cs)],
+        cbs=[_bf16_cb(0, 8, cs, w_dtype), _bf16_cb(1, 8, cs, h_dtype), _bf16_cb(16, 2, cs)],
         semaphores=[],
     )
     ttnn.generic_op([w8, hn8, out], prog)

@@ -254,6 +254,7 @@ class Qwen4HyperConnection:
             and mc == ttnn.DRAM_MEMORY_CONFIG
         )
         if fast_hc_pf:
+            w8_dt = ttnn.bfloat8_b if os.environ.get("QWEN4_HC_W8_BFP8", "0").strip() == "1" else ttnn.bfloat16
             cfg = _get_fp32_rmsnorm_cfg(hyper_x.device())
             n0 = ttnn.rms_norm(hyper_x, epsilon=self.eps, compute_kernel_config=cfg, memory_config=mc)
             hn8 = hc_prefill_scale_pack4(n0, self.norm_w)
@@ -269,7 +270,7 @@ class Qwen4HyperConnection:
             low_act = ttnn.silu(low, memory_config=mc)
             ttnn.deallocate(low)
             w8 = ttnn.linear(
-                low_act, self.w_up, activation="sigmoid", compute_kernel_config=self.compute_prefill, memory_config=mc
+                low_act, self.w_up, activation="sigmoid", dtype=w8_dt, compute_kernel_config=self.compute_prefill, memory_config=mc
             )
             ttnn.deallocate(low_act)
             mixed = hc_prefill_mix_reduce_w8(w8, hn8)

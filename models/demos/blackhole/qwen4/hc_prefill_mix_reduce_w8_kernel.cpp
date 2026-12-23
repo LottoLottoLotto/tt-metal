@@ -15,6 +15,14 @@
 
 namespace hc_pf_mix8 {
 constexpr uint32_t kTileBytes = 2048;
+#ifndef HC_W_TILE_BYTES
+#define HC_W_TILE_BYTES 2048
+#endif
+#ifndef HC_H_TILE_BYTES
+#define HC_H_TILE_BYTES 2048
+#endif
+constexpr uint32_t kWTileBytes = HC_W_TILE_BYTES;
+constexpr uint32_t kHTileBytes = HC_H_TILE_BYTES;
 constexpr uint32_t kCols = 64;
 constexpr uint32_t kStreams = 4;
 constexpr uint32_t kW = 0;
@@ -29,9 +37,9 @@ void kernel_main() {
     const uint32_t end = get_arg_val<uint32_t>(1);
 #if defined(COMPILE_FOR_NCRISC)
     const auto w_in = TensorAccessor(
-        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(0), kTileBytes);
+        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(0), kWTileBytes);
     const auto h_in = TensorAccessor(
-        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(1), kTileBytes);
+        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(1), kHTileBytes);
     for (uint32_t item = begin; item < end; ++item) {
         const uint32_t tile_row = item / kCols;
         const uint32_t col = item % kCols;
@@ -42,8 +50,8 @@ void kernel_main() {
         const uint32_t h_dst = get_write_ptr(kH);
         for (uint32_t s = 0; s < kStreams; ++s) {
             const uint32_t tid = row_base + s * kCols;
-            noc_async_read(get_noc_addr(tid, w_in), w_dst + s * kTileBytes, kTileBytes);
-            noc_async_read(get_noc_addr(tid, h_in), h_dst + s * kTileBytes, kTileBytes);
+            noc_async_read(get_noc_addr(tid, w_in), w_dst + s * kWTileBytes, kWTileBytes);
+            noc_async_read(get_noc_addr(tid, h_in), h_dst + s * kHTileBytes, kHTileBytes);
         }
         noc_async_read_barrier();
         cb_push_back(kW, kStreams);
