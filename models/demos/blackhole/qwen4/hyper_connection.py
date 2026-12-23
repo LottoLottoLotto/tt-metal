@@ -17,8 +17,11 @@ import torch
 import ttnn
 from models.common.modules.moe.tt_moe_local import decode_program_config
 from models.demos.blackhole.qwen4.hc_prefill_kernels import (
+    hc_prefill_combine,
     hc_prefill_mix_reduce,
+    hc_prefill_mix_reduce_w8,
     hc_prefill_pack4,
+    hc_prefill_scale_pack4,
 )
 from models.demos.blackhole.qwen4.hc_kernels import (
     hc_combine,
@@ -242,6 +245,38 @@ class Qwen4HyperConnection:
             ttnn.deallocate(hn)
             return mixed, inj_raw
 
+        fast_hc_pf = (
+            not is_decode
+            and os.environ.get("QWEN4_FAST_HC_PREFILL", "0").strip() == "1"
+            and rows % 32 == 0
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and mc == ttnn.DRAM_MEMORY_CONFIG
+        )
+        if fast_hc_pf:
+            cfg = _get_fp32_rmsnorm_cfg(hyper_x.device())
+            n0 = ttnn.rms_norm(hyper_x, epsilon=self.eps, compute_kernel_config=cfg, memory_config=mc)
+            hn8 = hc_prefill_scale_pack4(n0, self.norm_w)
+            ttnn.deallocate(n0)
+            di = ttnn.linear(hn8, self.w_down_inj, compute_kernel_config=self.compute_prefill, memory_config=mc)
+            if self.use_combine:
+                low = ttnn.slice(di, [0, 0, 0, 0], [1, 1, rows, self.hc_lowrank], memory_config=mc)
+                inj_raw = ttnn.slice(di, [0, 0, 0, self.hc_lowrank], [1, 1, rows, self.hc_lowrank + 32], memory_config=mc)
+                ttnn.deallocate(di)
+            else:
+                low = di
+                inj_raw = None
+            low_act = ttnn.silu(low, memory_config=mc)
+            ttnn.deallocate(low)
+            w8 = ttnn.linear(
+                low_act, self.w_up, activation="sigmoid", compute_kernel_config=self.compute_prefill, memory_config=mc
+            )
+            ttnn.deallocate(low_act)
+            mixed = hc_prefill_mix_reduce_w8(w8, hn8)
+            ttnn.deallocate(w8)
+            ttnn.deallocate(hn8)
+            return mixed, inj_raw
+
         hn4 = group_rms_norm_4(hyper_x, self.norm_w, eps=self.eps, memory_config=mc)
 
         if is_decode:
@@ -368,6 +403,15 @@ class Qwen4HyperConnection:
         mc = memory_config if memory_config is not None else (
             ttnn.L1_MEMORY_CONFIG if rows <= 32 else ttnn.DRAM_MEMORY_CONFIG
         )
+        if (
+            rows > 32
+            and os.environ.get("QWEN4_FAST_HC_PREFILL", "0").strip() == "1"
+            and rows % 32 == 0
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and mc == ttnn.DRAM_MEMORY_CONFIG
+        ):
+            return hc_prefill_combine(hyper_x, block_out, inj_raw)
         inj_sig = ttnn.sigmoid(inj_raw, memory_config=mc)
         inj_2 = ttnn.multiply(inj_sig, 2.0, memory_config=mc)
         ttnn.deallocate(inj_sig)
