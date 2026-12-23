@@ -340,6 +340,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         self.mesh_device = mesh_device
         self.mtp = mtp
         self.vision_encoder = vision_encoder
+        if vision_encoder is not None and model is not None:
+            vision_encoder.before_device_encode = model.release_traces
         self.max_batch_size = int(max_batch_size)
         self._active_l1_slot: int | None = None
         self._active_l1_dirty: bool = False
@@ -725,6 +727,36 @@ class Qwen4ForCausalLM(SupportsMultiModal):
     def warmup_model_prefill(self, kv_cache=None, enable_trace: bool = False, *args, **kwargs):
         pass
 
+    def _warm_requests_before_capture(self) -> None:
+        """Run every prefill bucket once more now that all persistent buffers exist, so no request builds a program.
+
+        ttnn picks some matmul layouts by the L1 that is free, which the first pass had more of, and prompts shorter
+        than their bucket run masking ops a full bucket skips. A program built later costs time in a request, and with
+        decode traces live it allocates memory the traces do not know of."""
+        model = self.model[0]
+        limit = model.args.max_seq_len
+        if self.max_batch_size > 1 and self.mtp is not None:
+            model.warm_b2_mtp(self.mtp)  # first: it allocates buffers that stay
+        for qsa in (False, True) if model._qsa_scratch is not None else (False,):
+            for bucket in (64, 128, 256, 512, 1024, 1280, 1536, 1792, 2048):
+                for tokens in (bucket, bucket - 1, 2048 + bucket - 1):  # full, padded, padded second chunk
+                    if tokens <= limit:
+                        model.reset()
+                        if self.mtp is not None:
+                            self.mtp.reset()
+                        model.prefill(torch.ones((1, tokens), dtype=torch.long), mtp=self.mtp, force_qsa_index=qsa)
+        model.reset()
+        if self.mtp is not None:
+            self.mtp.reset()
+        if self.max_batch_size > 1:  # slot switches, with zero states
+            model.save_active_to_slot(0)
+            model.load_slot_to_active(0)
+            for _ in range(2):  # reversed twice: back in place
+                model.remap_batched_slots(torch.arange(self.max_batch_size - 1, -1, -1))
+            model.reset()
+        ttnn.synchronize_device(model.device)
+        logger.info("[Qwen4 vLLM] Prefill buckets warmed again with all persistent buffers in place")
+
     def warmup_model_decode(self, *args, **kwargs):
         enable_trace = kwargs.get("enable_trace", True)
         model = self.model[0]
@@ -778,10 +810,13 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     _ = model.decode_batched([0] * _b, [-1] * _b, _pt, use_trace=False, bucket=_b)
             logger.info(f"[Qwen4 vLLM] Batched decode kernels compiled (max_batch_size={self.max_batch_size})")
         if enable_trace:
+            four_tokens = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
             model.reset()
-            _ = model.prefill(torch.tensor([[1, 2, 3, 4]], dtype=torch.long), mtp=None)
+            _ = model.prefill(four_tokens, mtp=None)
             # Step 1 warms unified M=1 body eagerly and allocates all M=1 persistent buffers.
             _ = model.decode_step(1, use_trace=True, return_token_only=False)
+            self._warm_requests_before_capture()
+            _ = model.prefill(four_tokens, mtp=None)
             # Phase 2: Capture traces (all persistent buffers already allocated).
             _ = model.decode_step(2, use_trace=True, return_token_only=False)
             model.reset()

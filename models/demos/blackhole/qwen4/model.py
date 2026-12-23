@@ -18,6 +18,7 @@ from models.demos.blackhole.qwen4.layer import Qwen4DecoderLayer
 from models.demos.blackhole.qwen4.lm_head import Qwen4FastLMHead
 from models.demos.blackhole.qwen4.ple import HostNGramTable
 from models.demos.blackhole.qwen4.qsa_indexer import Qwen4QSASharedScratch
+from models.demos.blackhole.qwen4.row_window import row_window
 from models.demos.blackhole.qwen4.weight_mapping import LazyQwen4MoeStateDict
 
 
@@ -1101,16 +1102,7 @@ class Qwen4Transformer:
         logits = None
         if is_last:
             # Slice the last valid token [T - 1] across all 4 streams -> [1, 4, 1, 2048]
-            last_hyper = ttnn.slice(
-                hyper_x,
-                [0, 0, T - 1, 0],
-                [1, self.args.hc_count, T, self.args.dim],
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-            if getattr(self, "_last_prefill_hyper", None) is not None:
-                ttnn.deallocate(self._last_prefill_hyper)
-            self._last_prefill_hyper = ttnn.clone(last_hyper, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            last_hyper = row_window(hyper_x, T - 1, 1, ttnn.DRAM_MEMORY_CONFIG)
             h_last, _ = self.final_mixer.mix(last_hyper)
             ttnn.deallocate(last_hyper)
 
@@ -1153,12 +1145,7 @@ class Qwen4Transformer:
             )
             ttnn.deallocate(mtp_emb_tt)
             if is_last:
-                last_mtp_h = ttnn.slice(
-                    mtp_h,
-                    [0, 0, T - 1, 0],
-                    [1, 1, T, self.args.dim],
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
-                )
+                last_mtp_h = row_window(mtp_h, T - 1, 1, ttnn.L1_MEMORY_CONFIG)
                 ttnn.deallocate(mtp_h)
                 draft_logits_tt = self.lm_head.forward_draft_logits_device(last_mtp_h, num_chunks=3)
                 draft_logits_cpu = ttnn.to_torch(draft_logits_tt)[0, 0, 0, :].contiguous()
@@ -3031,6 +3018,29 @@ class Qwen4Transformer:
         rm = ttnn.to_layout(draft_logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
         ttnn.deallocate(draft_logits)
         return rm
+
+    def warm_b2_mtp(self, mtp) -> None:
+        """Build the dense programs of ``verify_batched_b2_mtp1`` before trace capture; the sparse QSA variant is still
+        built in the request that first needs it, after all traces are released. The staging buffers start at position
+        -1 (no KV write), and slots 0 and 1 are zeroed again afterwards."""
+        from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
+
+        bufs = self._ensure_b2_mtp_bufs()
+        qsa_key = self._qsa_depth_bucket(1) if self._qsa_enabled else (False, 0)
+        self._bind_batched_gdn_states(True)
+        try:
+            for tensor in (*self._run_b2_mtp_verify_body(bufs, qsa_key), self._run_b2_mtp_draft_body(bufs, mtp, qsa_key)):
+                ttnn.deallocate(tensor)
+            for rows in ([0], [0, 1]):
+                for (_layer, rec, conv), (shadow_rec, shadow_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                    copy_state_rows(rec, shadow_rec, rows, rows)
+                    copy_state_rows(conv, shadow_conv, rows, rows)
+                    copy_state_rows(shadow_rec, rec, rows, rows)
+                    copy_state_rows(shadow_conv, conv, rows, rows)
+        finally:
+            self._bind_batched_gdn_states(False)
+        for slot in (0, 1):
+            self.reset_slot(slot)
 
     def verify_batched_b2_mtp1(
         self,

@@ -16,6 +16,7 @@ import ttnn
 from models.common.modules.moe.tt_moe_local import decode_program_config
 from models.demos.blackhole.qwen4.hc_kernels import hc_rmsnorm_pack, ple_conv_add, ple_conv_add_batched, ple_gate, ple_ring_commit
 from models.demos.blackhole.qwen4.hyper_connection import group_rms_norm_4
+from models.demos.blackhole.qwen4.row_window import row_window
 
 
 class HostNGramTable:
@@ -671,13 +672,9 @@ class Qwen4PLELayer:
         ttnn.deallocate(out_fp32)
 
         # Update 9-row device history at exact valid_len + sync tiny 9-row tail (147 KB) to decode ring
-        new_hist_9 = ttnn.slice(
-            full_rm, [0, 0, valid_len, 0], [1, self.hc_count, valid_len + self.state_len, self.hidden_size],
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        # (in place: a new history buffer per prefill could land in memory a live decode trace writes).
+        row_window(full_rm, valid_len, self.state_len, out=self._conv_hist_9)
         ttnn.deallocate(full_rm)
-        ttnn.deallocate(self._conv_hist_9)
-        self._conv_hist_9 = new_hist_9
 
         tail_cpu = ttnn.to_torch(self._conv_hist_9)[0, :, : self.state_len, :].permute(1, 0, 2).contiguous()  # [9, 4, 2048]
         self._conv_hist_cpu.copy_(tail_cpu.float())
