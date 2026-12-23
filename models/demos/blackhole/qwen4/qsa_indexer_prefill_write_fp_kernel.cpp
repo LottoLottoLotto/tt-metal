@@ -11,13 +11,11 @@
 //   [1] = max_pages
 //   + TensorAccessorArgs for: k_tile, k_norm_w, cos_dev, sin_dev, page_table, paged_idx_k_cache, raw_k_ring
 //
-// Common runtime args (shared across all workers):
+// Runtime args per worker:
 //   [0] = k_tile_addr, [1] = w_addr, [2] = cos_addr, [3] = sin_addr,
 //   [4] = pt_addr, [5] = cache_addr, [6] = ring_addr,
-//   [7] = n_groups_total (T_actual / 4), [8] = chunk_start_pos, [9] = T_actual, [10] = slot_id
-//
-// Per-worker runtime args:
-//   [0] = g_start, [1] = g_end, [2] = worker_id
+//   [7] = g_start, [8] = g_end, [9] = n_groups_total (T_actual / 4),
+//   [10] = chunk_start_pos, [11] = T_actual, [12] = slot_id, [13] = worker_id
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -74,21 +72,20 @@ void kernel_main() {
     constexpr auto cache_args = TensorAccessorArgs<pt_args.next_compile_time_args_offset()>();
     constexpr auto ring_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
 
-    const uint32_t k_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t cos_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t sin_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t pt_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t cache_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t ring_addr = get_common_arg_val<uint32_t>(6);
-    const uint32_t n_groups_total = get_common_arg_val<uint32_t>(7);
-    const uint32_t chunk_start_pos = get_common_arg_val<uint32_t>(8);
-    const uint32_t T_actual = get_common_arg_val<uint32_t>(9);
-    const uint32_t slot_id = get_common_arg_val<uint32_t>(10);
-
-    const uint32_t g_start = get_arg_val<uint32_t>(0);
-    const uint32_t g_end = get_arg_val<uint32_t>(1);
-    const uint32_t worker_id = get_arg_val<uint32_t>(2);
+    const uint32_t k_addr = get_arg_val<uint32_t>(0);
+    const uint32_t w_addr = get_arg_val<uint32_t>(1);
+    const uint32_t cos_addr = get_arg_val<uint32_t>(2);
+    const uint32_t sin_addr = get_arg_val<uint32_t>(3);
+    const uint32_t pt_addr = get_arg_val<uint32_t>(4);
+    const uint32_t cache_addr = get_arg_val<uint32_t>(5);
+    const uint32_t ring_addr = get_arg_val<uint32_t>(6);
+    const uint32_t g_start = get_arg_val<uint32_t>(7);
+    const uint32_t g_end = get_arg_val<uint32_t>(8);
+    const uint32_t n_groups_total = get_arg_val<uint32_t>(9);
+    const uint32_t chunk_start_pos = get_arg_val<uint32_t>(10);
+    const uint32_t T_actual = get_arg_val<uint32_t>(11);
+    const uint32_t slot_id = get_arg_val<uint32_t>(12);
+    const uint32_t worker_id = get_arg_val<uint32_t>(13);
 
     const auto k_acc = TensorAccessor(k_args, k_addr);
     const auto w_acc = TensorAccessor(w_args, w_addr);

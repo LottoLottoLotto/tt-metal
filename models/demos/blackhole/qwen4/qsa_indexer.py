@@ -323,73 +323,56 @@ class Qwen4QSAIndexer:
             ttnn.deallocate(k_tile)
             return
 
-        # Exact 220-worker dual-RISC soft-float kernel with common_runtime_args + cached ProgramDescriptor
-        # (zero Python per-core loop, zero TensorAccessorArgs/Descriptor rebuild per chunk; bit-identical math).
-        used = max(1, min(grid.x * grid.y, max(1, (n_groups + 1) // 2)))
-        ckey = (used, n_groups, max_pages)
-        pf_cache = getattr(self, "_pf_fp_cache", None)
-        if pf_cache is None:
-            pf_cache = self._pf_fp_cache = {}
-        prog_desc = pf_cache.get(ckey)
-        if prog_desc is None:
-            coords = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-            num_workers = used * 2
-            if used == grid.x * grid.y:
-                cset = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-            else:
-                cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords[:used]])
-            in_bytes = 256 + 8192 + 512 + 512 + 512 + 256 + 1024 + max_pages * 4 + 256
-            cb0 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, in_bytes)])
-            cb1 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, in_bytes)])
-            acc_ct = []
-            for t in (k_tile, self.k_norm_w, cos_dev, sin_dev, page_table, self.paged_idx_k_cache, self.raw_k_ring):
-                acc_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-            ct_br = [0, max_pages] + acc_ct
-            ct_nc = [1, max_pages] + acc_ct
+        coords = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+        used = max(1, min(len(coords), max(1, (n_groups + 1) // 2)))
+        num_workers = used * 2
+        cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords[:used]])
 
-            rt_br, rt_nc = [], []
-            base = n_groups // num_workers
-            rem = n_groups % num_workers
-            cur = 0
-            for i in range(used):
-                w_br = i * 2
-                cnt_br = base + (1 if w_br < rem else 0)
-                rt_br.append((coords[i], [cur, cur + cnt_br, w_br]))
-                cur += cnt_br
-                w_nc = i * 2 + 1
-                cnt_nc = base + (1 if w_nc < rem else 0)
-                rt_nc.append((coords[i], [cur, cur + cnt_nc, w_nc]))
-                cur += cnt_nc
+        in_bytes = 256 + 8192 + 512 + 512 + 512 + 256 + 1024 + max_pages * 4 + 256
+        cb0 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, in_bytes)])
+        cb1 = ttnn.CBDescriptor(total_size=in_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, in_bytes)])
+        acc_ct = []
+        for t in (k_tile, self.k_norm_w, cos_dev, sin_dev, page_table, self.paged_idx_k_cache, self.raw_k_ring):
+            acc_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_br = [0, max_pages] + acc_ct
+        ct_nc = [1, max_pages] + acc_ct
 
-            k_br = ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=cset, compile_time_args=ct_br, runtime_args=rt_br,
-                common_runtime_args=[0] * 11,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            k_nc = ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=cset, compile_time_args=ct_nc, runtime_args=rt_nc,
-                common_runtime_args=[0] * 11,
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog_desc = ttnn.ProgramDescriptor(kernels=[k_br, k_nc], semaphores=[], cbs=[cb0, cb1])
-            pf_cache[ckey] = prog_desc
-
-        common_rt = [
+        rt_br, rt_nc = [], []
+        base = n_groups // num_workers
+        rem = n_groups % num_workers
+        cur = 0
+        addrs = [
             k_tile.buffer_address(), self.k_norm_w.buffer_address(),
             cos_dev.buffer_address(), sin_dev.buffer_address(),
             page_table.buffer_address(), self.paged_idx_k_cache.buffer_address(),
             self.raw_k_ring.buffer_address(),
-            n_groups, chunk_start_pos, T_actual, slot_id,
         ]
-        prog_desc.kernels[0].common_runtime_args = common_rt
-        prog_desc.kernels[1].common_runtime_args = common_rt
+        for i in range(used):
+            w_br = i * 2
+            cnt_br = base + (1 if w_br < rem else 0)
+            rt_br.append((coords[i], addrs + [cur, cur + cnt_br, n_groups, chunk_start_pos, T_actual, slot_id, w_br]))
+            cur += cnt_br
+
+            w_nc = i * 2 + 1
+            cnt_nc = base + (1 if w_nc < rem else 0)
+            rt_nc.append((coords[i], addrs + [cur, cur + cnt_nc, n_groups, chunk_start_pos, T_actual, slot_id, w_nc]))
+            cur += cnt_nc
+
+        k_br = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cset, compile_time_args=ct_br, runtime_args=rt_br,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_nc = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "qsa_indexer_prefill_write_fp_kernel.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cset, compile_time_args=ct_nc, runtime_args=rt_nc,
+            config=ttnn.WriterConfigDescriptor(),
+        )
         ttnn.generic_op(
             [k_tile, self.k_norm_w, cos_dev, sin_dev, page_table, self.paged_idx_k_cache, self.raw_k_ring],
-            prog_desc,
+            ttnn.ProgramDescriptor(kernels=[k_br, k_nc], semaphores=[], cbs=[cb0, cb1]),
         )
         ttnn.deallocate(k_tile)
 
