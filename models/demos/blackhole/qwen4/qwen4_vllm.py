@@ -661,19 +661,13 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     v2w.add(_sp_key)
                     if self.sampled_mtp_available():
                         from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec
-                        w_spec = SamplingSpec(temperature=0.7, top_k=20, top_p=0.95, seed=0)
                         q_ids_w = torch.tensor([draft0], dtype=torch.int64)
                         q_probs_w = torch.ones(1, dtype=torch.float32)
-                        model.seq_pos = int(model._qsa_threshold)
-                        model.verify_two_step_sampled(tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False)
-                        v2gw = getattr(model, "_v2g_warmed_keys", None)
-                        if v2gw is None:
-                            v2gw = model._v2g_warmed_keys = set()
-                        v2gw.add(_sp_key)
-                        v2sw = getattr(model, "_v2s_warmed_keys", None)
-                        if v2sw is None:
-                            v2sw = model._v2s_warmed_keys = set()
-                        v2sw.add(_sp_key)
+                        # Requests without top_k (or above 60) use the host sampler. Each sampler marks the size it compiled itself.
+                        for top_k in (20, 0):
+                            w_spec = SamplingSpec(temperature=0.7, top_k=top_k, top_p=0.95, seed=0)
+                            model.seq_pos = int(model._qsa_threshold)
+                            model.verify_two_step_sampled(tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False)
                 model.reset()
                 self.mtp.reset()
             self._mtp_compiled = True
