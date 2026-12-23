@@ -174,6 +174,8 @@ class Qwen4Transformer:
         # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
         self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
         self._sparse_prefill_fits = None
+        self._qsa_index_upto = 0             # tokens covered by index keys that PREFILL wrote; -1 = no index from token 0
+        self._qsa_write_index = False        # this prefill writes index keys (decode only does so when _qsa_active())
         self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
         self._qsa_scratch = None
         self._cos_dev = None
@@ -635,6 +637,7 @@ class Qwen4Transformer:
             for layer, rec, conv in self._native_gdn_states:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
+        self._qsa_index_upto = 0
         if self._qsa_enabled:
             self._qsa_index_active = (not self._qsa_lazy)
             z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
@@ -669,7 +672,7 @@ class Qwen4Transformer:
         if ple_ctx is not None:
             nbytes += int(ple_ctx.numel() * ple_ctx.element_size())
         qsa_rings = None
-        if self._qsa_enabled and self._qsa_active():
+        if self._qsa_enabled and self._qsa_index_complete(self.seq_pos):
             qsa_rings = []
             for layer in self.layers:
                 if getattr(layer, "qsa_indexer", None) is not None:
@@ -729,6 +732,7 @@ class Qwen4Transformer:
                 layer.attention.set_external_state(rec, conv)
         if self._qsa_enabled:
             self._qsa_index_active = (not self._qsa_lazy) or (payload.get("qsa_rings") is not None)
+            self._qsa_index_upto = int(start_pos) if self._qsa_index_active else -1
             if payload.get("qsa_rings") is not None:
                 r_idx = 0
                 for layer in self.layers:
@@ -750,6 +754,11 @@ class Qwen4Transformer:
 
     def _qsa_active(self) -> bool:
         return bool(self._qsa_enabled and (self._qsa_index_active or not self._qsa_lazy))
+
+    def _qsa_index_complete(self, pos: int) -> bool:
+        """True if index keys exist for all complete groups before pos. Decode below the switch writes none, so after
+        such a decode only the part that prefill wrote counts."""
+        return self._qsa_active() or bool(self._qsa_enabled and self._qsa_write_index and self._qsa_index_upto >= pos)
 
     def _qsa_depth_bucket(self, pos: int) -> tuple[bool, int]:
         if not self._qsa_active() or pos < self._qsa_threshold:
@@ -812,17 +821,17 @@ class Qwen4Transformer:
             ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
             self._sparse_prefill_fits = ok
             print(f"[Qwen4] sparse prefill {'on' if ok else 'OFF, not enough memory'}: free L1 {l1} B/core, DRAM {dram} B/bank", flush=True)
-        # Sparse prefill needs the index from token 0. A prompt that starts short can be resumed beyond the threshold later
-        # and must then match a cold run, so the index is written for every prompt.
-        index_from = 0 if (self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits) else self._qsa_threshold
+        sparse_on = bool(self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits)
+        # With sparse prefill every prompt writes its index from token 0, so that a chat that starts short and is resumed
+        # beyond the threshold takes the same path as a cold run. Decode keeps its own rule (_qsa_index_active).
+        have_index = start_pos == 0 or self._qsa_active() or (sparse_on and self._qsa_index_upto >= start_pos)
         if force_qsa_index and self._qsa_enabled:
             self._qsa_index_active = True
         elif self._qsa_lazy:
-            if start_pos == 0:
-                self._qsa_index_active = (T >= index_from)
-            else:
-                self._qsa_index_active = bool(self._qsa_index_active and (T >= index_from))
-        if self._qsa_active():
+            self._qsa_index_active = bool(have_index and (T >= self._qsa_threshold))
+        self._qsa_write_index = bool(self._qsa_enabled and (self._qsa_active() or (sparse_on and have_index)))
+        self._qsa_index_upto = start_pos if self._qsa_write_index else -1
+        if self._qsa_write_index:
             # Hard error instead of lazy allocation: persistent QSA buffers must be allocated
             # during startup warmup strictly BEFORE any decode trace capture.
             if self._qsa_scratch is None or any(
@@ -852,7 +861,9 @@ class Qwen4Transformer:
                 _bucket_key = ((_tail_rem + self.kv_block_size - 1) // self.kv_block_size) * self.kv_block_size
         else:
             _bucket_key = ((_tail_rem + 31) // 32) * 32
-        _bucket_entry = (_bucket_key, bool(self._qsa_active()))
+        # The tail chunk of a sparse prompt compiles other programs than a dense one of the same size.
+        _tail_sparse = bool(self._qsa_write_index and sparse_on and T > self._sparse_prefill_threshold)
+        _bucket_entry = (_bucket_key, bool(self._qsa_write_index)) + (("sparse",) if _tail_sparse else ())
         _unseen_bucket = _bucket_entry not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
         self._v2g_pen_state = None
@@ -1080,7 +1091,7 @@ class Qwen4Transformer:
             chunk_start_tt = None
 
         qsa_pctx = None
-        if self._qsa_active() and self.use_paged_attention:
+        if self._qsa_write_index and self.use_paged_attention:
             self._ensure_cos_sin_dev()
             qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch)
 
@@ -1211,6 +1222,8 @@ class Qwen4Transformer:
                         layer.attention.past_value = v_trim
 
         self.seq_pos += T
+        if self._qsa_write_index:
+            self._qsa_index_upto = self.seq_pos
         return logits
 
     def _init_trace_buffers(self):

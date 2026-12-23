@@ -175,6 +175,10 @@ def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0, retur
     cbs = [ttnn.CBDescriptor(total_size=pg * cnt, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(i, f, pg)]) for i, f, pg, cnt in (
         (0, ttnn.bfloat16, _T16, 32), (1, ttnn.bfloat16, _T16, BAND * 4), (2, ttnn.float32, 4096, 2 * BAND), (3, ttnn.bfloat16, _T16, BAND), (4, ttnn.uint32, pt_bytes, 1))]
     U = bands * B
+    sc_acc = _acc(sc)
+    if len(sc_acc) != 2 or sc_acc[1] != bands * BAND * 64:
+        raise RuntimeError(f"select_groups: unexpected accessor arguments {sc_acc}")
+    sc_acc[1] = 0      # page size: run-time argument
     rt = [(c, [U * i // n, U * (i + 1) // n - U * i // n]) for i, c in enumerate(cores)]
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
@@ -184,7 +188,7 @@ def select_groups(iq, idx_k_cache, page_table, pos0: int, pt_row: int = 0, retur
     ttnn.generic_op([iq, idx_k_cache, page_table, sc, fp], ttnn.ProgramDescriptor(kernels=[
         kd("qsa_sparse_prefill_score_reader.cpp", [BAND, B] + _acc(iq, idx_k_cache, page_table),
            [iq.buffer_address(), idx_k_cache.buffer_address(), page_table.buffer_address(), pt_row, active, blocks], ttnn.ReaderConfigDescriptor()),
-        kd("qsa_sparse_prefill_score_writer.cpp", [BAND, B] + _acc(sc, fp), [sc.buffer_address(), pos0, fp.buffer_address(), bands * BAND], ttnn.WriterConfigDescriptor()),
+        kd("qsa_sparse_prefill_score_writer.cpp", [BAND, B] + sc_acc + _acc(fp), [sc.buffer_address(), pos0, fp.buffer_address(), bands * BAND, bands * BAND * 64], ttnn.WriterConfigDescriptor()),
         kd("qsa_sparse_prefill_score_compute.cpp", [BAND, B], [], ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False)),
     ], semaphores=[], cbs=cbs))

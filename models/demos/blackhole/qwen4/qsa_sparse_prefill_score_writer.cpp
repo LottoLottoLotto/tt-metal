@@ -10,7 +10,8 @@ void kernel_main() {
     constexpr auto f_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr uint32_t COLS = BAND * 32, SEG = COLS * 2;
     const uint32_t start = get_arg_val<uint32_t>(0), count = get_arg_val<uint32_t>(1);
-    const auto sa = TensorAccessor(s_args, get_common_arg_val<uint32_t>(0));
+    // The row size grows with the prompt: passed at run time so that one program serves every depth.
+    const auto sa = TensorAccessor(s_args, get_common_arg_val<uint32_t>(0), get_common_arg_val<uint32_t>(4));
     const uint32_t pos0 = get_common_arg_val<uint32_t>(1), wt = get_common_arg_val<uint32_t>(3);
     const auto fa = TensorAccessor(f_args, get_common_arg_val<uint32_t>(2));
     const uint32_t acc = get_write_ptr(2);
