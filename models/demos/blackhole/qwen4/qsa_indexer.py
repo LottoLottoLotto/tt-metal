@@ -124,6 +124,8 @@ class Qwen4QSAIndexer:
             packer_l1_acc=True,
         )
         self.paged_idx_k_cache = None
+        self.q_norm_w_tile = None          # only with QWEN4_SPARSE_PREFILL_THRESHOLD > 0
+        self._keys_chunk = None            # (start, tokens) of the last prefill_write
         self.num_blocks = 0
         self._device_materialized = False
 
@@ -175,6 +177,11 @@ class Qwen4QSAIndexer:
             (1.0 + w_kn.float()).to(torch.bfloat16).reshape(1, 1, 1, 128).expand(1, 1, 32, 128).contiguous(),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
         )
+        if int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) > 0:
+            self.q_norm_w_tile = ttnn.from_torch(
+                (1.0 + w_qn.float()).to(torch.bfloat16).reshape(128).contiguous(),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
+            )
         self.raw_k_ring = ttnn.from_torch(
             torch.zeros((self.max_slots * 4, 128), dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM,
@@ -243,6 +250,7 @@ class Qwen4QSAIndexer:
         """Project indexer K for a prefill chunk and write exact FP8-E4M3fn-quantized groups to paged_idx_k_cache."""
         assert self.paged_idx_k_cache is not None, "paged_idx_k_cache not allocated"
         assert chunk_start_pos % 4 == 0, f"chunk_start_pos={chunk_start_pos} must be 4-aligned"
+        self._keys_chunk = (int(chunk_start_pos), int(T_actual))
         k_tile = ttnn.matmul(
             normed_x, self.w_k_tt,
             dtype=ttnn.bfloat16,
@@ -375,6 +383,35 @@ class Qwen4QSAIndexer:
             ttnn.ProgramDescriptor(kernels=[k_br, k_nc], semaphores=[], cbs=[cb0, cb1]),
         )
         ttnn.deallocate(k_tile)
+
+    def prefill_index_queries(self, normed_x, cos, sin):
+        """Indexer queries of a prefill chunk: [1, 4, T, 128] BF16 (projection, RMS norm, RoPE on the first 64 dims)."""
+        T = int(normed_x.shape[-2])
+        qk = ttnn.matmul(normed_x, self.w_qk_tt, dtype=ttnn.bfloat16, compute_kernel_config=self.ckc_hifi4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        q = ttnn.reshape(ttnn.slice(qk, [0, 0, 0, 0], [1, 1, T, 512]), [1, T, 4, 128])
+        ttnn.deallocate(qk)
+        q = ttnn.transpose(ttnn.rms_norm(q, weight=self.q_norm_w_tile, epsilon=1e-6), 1, 2)
+        cos, sin = (ttnn.unsqueeze(t, 1) if len(t.shape) < 4 else t for t in (cos, sin))
+        x0, x1, rest = q[..., :32], q[..., 32:64], q[..., 64:]
+        rot = ttnn.add(ttnn.multiply(q[..., :64], cos), ttnn.multiply(ttnn.concat([ttnn.neg(x1), x0], dim=-1), sin))
+        return ttnn.concat([rot, rest], dim=-1)
+
+    def sparse_prefill_attention(self, q, k_cache, v_cache, normed_x, cos, sin, page_table, pos0: int, T_valid: int):
+        """Exact top-512 selection + sparse attention for one prefill chunk; None if this chunk must run dense."""
+        from models.demos.blackhole.qwen4 import qsa_sparse_prefill as sp
+
+        if self._keys_chunk != (int(pos0), int(T_valid)):
+            raise RuntimeError(f"sparse prefill: index keys of chunk ({pos0}, {T_valid}) were not written (last: {self._keys_chunk})")
+        why = sp.why_dense(q, k_cache, v_cache, page_table, pos0) if self.q_norm_w_tile is not None else "indexer query norm not allocated"
+        sp.note(why)
+        if why is not None:
+            return None
+        iq = self.prefill_index_queries(normed_x, cos, sin)
+        groups = sp.select_groups(iq, self.paged_idx_k_cache, page_table, pos0)
+        ttnn.deallocate(iq)
+        out = sp.sparse_prefill_sdpa(q, k_cache, v_cache, page_table, [groups], pos0)
+        ttnn.deallocate(groups)
+        return out
 
     def decode_step_update(
         self,

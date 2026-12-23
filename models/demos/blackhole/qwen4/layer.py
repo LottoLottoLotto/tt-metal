@@ -181,6 +181,7 @@ class Qwen4DecoderLayer:
         skip_ple: bool = False,
         qsa_prefill_ctx=None,
         qsa_decode_ctx=None,
+        qsa_prefill_sparse=False,
         premixed: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
         next_attn_hc: Qwen4HyperConnection | None = None,
     ) -> ttnn.Tensor | tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor] | None]:
@@ -211,8 +212,12 @@ class Qwen4DecoderLayer:
         # 3. Attention (GDN or Full Attention)
         if self.is_full_attention:
             qsa_hook = None
+            prefill_hook = None
             if self.qsa_indexer is not None and qsa_prefill_ctx is not None:
                 self.qsa_indexer.prefill_write(attn_in_4d, *qsa_prefill_ctx)
+                if qsa_prefill_sparse:
+                    def prefill_hook(q, kc, vc, _x=attn_in_4d, _ctx=qsa_prefill_ctx):
+                        return self.qsa_indexer.sparse_prefill_attention(q, kc, vc, _x, cos, sin, _ctx[2], _ctx[3], _ctx[4])
             elif self.qsa_indexer is not None and qsa_decode_ctx is not None:
                 cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids = qsa_decode_ctx
                 self.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
@@ -231,6 +236,7 @@ class Qwen4DecoderLayer:
                 chunk_start_idx=chunk_start_idx,
                 chunk_start_idx_tensor=chunk_start_idx_tensor,
                 qsa_sparse_hook=qsa_hook,
+                prefill_sdpa_hook=prefill_hook,
             )
         else:
             deltanet_mode = "chunk" if mode == "prefill" else "recurrent"

@@ -171,6 +171,8 @@ class Qwen4Transformer:
             and self._qsa_threshold > 2052
             and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"
         )
+        # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
+        self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
         self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
         self._qsa_scratch = None
         self._cos_dev = None
@@ -803,13 +805,16 @@ class Qwen4Transformer:
             raise ValueError(f"Invalid start_pos={start_pos} for T={T}")
         if start_pos > 0 and (start_pos % chunk_size != 0):
             raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
+        index_from = self._qsa_threshold
+        if self._sparse_prefill_threshold > 0:
+            index_from = min(index_from, self._sparse_prefill_threshold + 1)
         if force_qsa_index and self._qsa_enabled:
             self._qsa_index_active = True
         elif self._qsa_lazy:
             if start_pos == 0:
-                self._qsa_index_active = (T >= self._qsa_threshold)
+                self._qsa_index_active = (T >= index_from)
             else:
-                self._qsa_index_active = bool(self._qsa_index_active and (T >= self._qsa_threshold))
+                self._qsa_index_active = bool(self._qsa_index_active and (T >= index_from))
         if self._qsa_active():
             # Hard error instead of lazy allocation: persistent QSA buffers must be allocated
             # during startup warmup strictly BEFORE any decode trace capture.
@@ -1072,6 +1077,14 @@ class Qwen4Transformer:
             self._ensure_cos_sin_dev()
             qsa_pctx = (self._cos_dev, self._sin_dev, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch)
 
+        # The index keys are rotated with plain text positions, so chunks of M-RoPE requests stay dense.
+        qsa_sparse = bool(
+            qsa_pctx is not None
+            and 0 < self._sparse_prefill_threshold < self.seq_pos + T
+            and getattr(self.rope, "_req_cos", None) is None
+            and int(getattr(self.rope, "rope_delta", 0)) == 0
+        )
+
         premixed = None
         fuse_layers = hc_stream_enabled()
         for idx, layer in enumerate(self.layers):
@@ -1092,6 +1105,7 @@ class Qwen4Transformer:
                 qsa_prefill_ctx=qsa_pctx,
                 premixed=premixed,
                 next_attn_hc=next_attn_hc,
+                qsa_prefill_sparse=qsa_sparse,
             )
             hyper_x, premixed = out if next_attn_hc is not None else (out, None)
             if diag_norms is not None:
@@ -1150,6 +1164,7 @@ class Qwen4Transformer:
                 chunk_start_idx=chunk_start_arg,
                 chunk_start_idx_tensor=chunk_start_tt,
                 qsa_prefill_ctx=qsa_pctx,
+                qsa_prefill_sparse=qsa_sparse,
             )
             ttnn.deallocate(mtp_emb_tt)
             if is_last:

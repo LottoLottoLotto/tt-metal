@@ -30,6 +30,28 @@ def supported(device, q, k_cache, v_cache, page_table) -> bool:
     )
 
 
+L1_NEED = 1_010_000        # bytes per core: circular buffers of the largest program here, rounded up
+COUNTS = {}                # per layer and chunk: "sparse", or the reason for running dense
+
+
+def note(why):
+    COUNTS[why or "sparse"] = COUNTS.get(why or "sparse", 0) + 1
+
+
+def why_dense(q, k_cache, v_cache, page_table, pos0: int):
+    """None if this chunk can run sparse, else the reason. Checked before anything is allocated."""
+    dev, T = q.device(), int(q.shape[2])
+    if not supported(dev, q, k_cache, v_cache, page_table):
+        return "unsupported shape, dtype, memory or grid"
+    if pos0 < 4096 or pos0 % 64:
+        return "too few complete groups before the chunk"
+    if pos0 + T > int(page_table.shape[-1]) * 64 or (pos0 + T) // 4 > MAX_GROUPS:
+        return "chunk ends beyond the page table or the group limit"
+    if ttnn.device.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank < L1_NEED:
+        return "not enough contiguous L1"
+    return None
+
+
 def _acc(*ts):
     out = []
     for t in ts:
