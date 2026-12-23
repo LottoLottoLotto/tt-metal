@@ -332,7 +332,9 @@ class Qwen4QSAIndexer:
             return
 
         coords = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-        used = max(1, min(len(coords), max(1, (n_groups + 1) // 2)))
+        # Always the full grid: the core set is part of the program, and a program per tail length could be compiled beside
+        # a live decode trace. Workers without groups return at once.
+        used = len(coords)
         num_workers = used * 2
         cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords[:used]])
 
