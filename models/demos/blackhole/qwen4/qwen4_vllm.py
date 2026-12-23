@@ -346,6 +346,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         self._active_l1_slot: int | None = None
         self._active_l1_dirty: bool = False
         self._slot_prefill_pos: dict[int, tuple] = {}  # slot -> (position, request id, digest of the tokens before it)
+        self._slot_index_flags: dict[int, tuple] = {}     # model.qsa_index_flags() of a slot between its prefill chunks
         self._last_prefill_drafts: dict[int, tuple[int | None, torch.Tensor | None]] = {}
         self._per_req_draft_dist: dict[str, tuple[torch.Tensor, torch.Tensor] | None] = {}
         self._mtp_compiled = False
@@ -760,6 +761,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
     def warmup_model_decode(self, *args, **kwargs):
         enable_trace = kwargs.get("enable_trace", True)
         model = self.model[0]
+        model._sparse_prefill_defer = True
         # Phase 1: ALL eager warmups and persistent buffer allocations MUST complete
         # BEFORE any begin_trace_capture(), otherwise persistent L1/DRAM buffers (e.g.
         # GDN M=1 native_frontend/fused_output inboxes and _dec_* staging buffers) are
@@ -823,6 +825,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             logger.info("[Qwen4 vLLM] Plain M=1 unified trace warmed up (return_token_only=False)")
             if self.mtp_available():
                 self.mtp_warmup(capture=True)
+        model.decide_sparse_prefill()
         try:
             mv = ttnn.get_memory_view(model.device, ttnn.BufferType.DRAM)
             nb = int(mv.num_banks)
@@ -1000,6 +1003,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 model.seq_pos = spos
                 model.rope.rope_delta = model._slot_rope_deltas.get(slot, 0)
                 model.rope.set_request_table(model._slot_req_rope.get(slot))
+                model.set_qsa_index_flags(self._slot_index_flags[slot])
             elif REGISTRY.active:
                 snap = REGISTRY.take(full_ids_1d, spos, request_id=req_id, mm=mm_u)
                 model.restore_resume_state(snap, start_pos=spos)
@@ -1085,6 +1089,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                     )
             else:
                 self._slot_prefill_pos[slot] = (plen, req_id, token_key(full_ids_1d, plen, mm=mm_u))
+                self._slot_index_flags[slot] = model.qsa_index_flags()
             out_logits.append(lg_u.reshape(1, -1))
 
         out = torch.stack(out_logits, dim=0)  # [N, 1, vocab_size]
@@ -1106,6 +1111,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             for dst, src in enumerate(remap_list)
             if int(src) in old_pp
         }
+        old_if = dict(self._slot_index_flags)
+        self._slot_index_flags = {dst: old_if[int(src)] for dst, src in enumerate(remap_list) if int(src) in old_if}
         old_pd = dict(self._last_prefill_drafts)
         self._last_prefill_drafts = {
             dst: old_pd[int(src)]
@@ -1131,6 +1138,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         for rid in req_ids:
             self._per_req_draft_dist.pop(rid, None)
         self._slot_prefill_pos = {s: e for s, e in self._slot_prefill_pos.items() if e[1] not in req_ids}
+        self._slot_index_flags = {s: f for s, f in self._slot_index_flags.items() if s in self._slot_prefill_pos}
 
     def mtp_first_drafts(
         self,

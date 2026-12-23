@@ -172,6 +172,13 @@ class Qwen4Transformer:
             and self._qsa_threshold > 2052
             and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"
         )
+        # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
+        self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
+        self._sparse_prefill_fits = None
+        self._sparse_prefill_defer = False   # serving: decide at the end of warm-up, not in its first prefill
+        self._first_mm_pos = 0               # position of the first image or video token of the prompt in prefill()
+        self._qsa_index_upto = 0             # tokens covered by index keys that PREFILL wrote; -1 = no index from token 0
+        self._qsa_write_index = False        # this prefill writes index keys (decode only does so when _qsa_active())
         self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
         self._qsa_scratch = None
         self._cos_dev = None
@@ -633,6 +640,7 @@ class Qwen4Transformer:
             for layer, rec, conv in self._native_gdn_states:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
+        self._qsa_index_upto = 0
         if self._qsa_enabled:
             self._qsa_index_active = (not self._qsa_lazy)
             z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
@@ -667,7 +675,7 @@ class Qwen4Transformer:
         if ple_ctx is not None:
             nbytes += int(ple_ctx.numel() * ple_ctx.element_size())
         qsa_rings = None
-        if self._qsa_enabled and self._qsa_active():
+        if self._qsa_enabled and self._qsa_index_complete(self.seq_pos):
             qsa_rings = []
             for layer in self.layers:
                 if getattr(layer, "qsa_indexer", None) is not None:
@@ -726,6 +734,7 @@ class Qwen4Transformer:
                 layer.attention.set_external_state(rec, conv)
         if self._qsa_enabled:
             self._qsa_index_active = (not self._qsa_lazy) or (payload.get("qsa_rings") is not None)
+            self._qsa_index_upto = int(start_pos) if self._qsa_index_active else -1
             if payload.get("qsa_rings") is not None:
                 r_idx = 0
                 for layer in self.layers:
@@ -747,6 +756,46 @@ class Qwen4Transformer:
 
     def _qsa_active(self) -> bool:
         return bool(self._qsa_enabled and (self._qsa_index_active or not self._qsa_lazy))
+
+    def decide_sparse_prefill(self) -> None:
+        """Check once per process whether sparse prefill fits, so that every prompt, cold or resumed, takes the same path.
+        Serving calls this at the end of warm-up, when all persistent buffers exist; scripts get it on the first prefill."""
+        if self._sparse_prefill_threshold <= 0 or (self._qsa_lazy and self._qsa_scratch is None):
+            return
+        from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
+        ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
+        self._sparse_prefill_fits, self._sparse_prefill_defer = ok, False
+        room = f"free L1 {l1} B/core, DRAM {dram} B/bank"
+        if ok:
+            print(f"[Qwen4] sparse prefill on: {room}", flush=True)
+        else:
+            from loguru import logger
+            logger.warning(f"[Qwen4] SPARSE_PREFILL_OFF: not enough memory, all prompts run dense ({room})")
+
+    def _chunk_is_sparse(self, pos0: int, pos1: int) -> bool:
+        """The one rule for sparse chunks; also keys the compiled prefill buckets. Chunks from the first image or video token
+        on stay dense: their index keys are right, but sparse prefill was only validated on text. Deciding by that
+        position, not per request, keeps a prompt that resumes from its text part equal to a cold run."""
+        from models.demos.blackhole.qwen4.qsa_sparse_prefill import MIN_START
+        return bool(
+            self._qsa_write_index
+            and self._sparse_prefill_fits
+            and 0 < self._sparse_prefill_threshold < pos1
+            and pos0 >= MIN_START
+            and pos1 <= self._first_mm_pos
+        )
+
+    def qsa_index_flags(self) -> tuple:
+        """Index state of the live sequence, kept per slot when chunks of several requests interleave."""
+        return self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto
+
+    def set_qsa_index_flags(self, flags: tuple) -> None:
+        self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto = flags
+
+    def _qsa_index_complete(self, pos: int) -> bool:
+        """True if index keys exist for all complete groups before pos. Decode below the switch writes none, so after
+        such a decode only the part that prefill wrote counts."""
+        return self._qsa_active() or bool(self._qsa_enabled and self._qsa_write_index and self._qsa_index_upto >= pos)
 
     def _qsa_depth_bucket(self, pos: int) -> tuple[bool, int]:
         if not self._qsa_active() or pos < self._qsa_threshold:
@@ -803,14 +852,19 @@ class Qwen4Transformer:
             raise ValueError(f"Invalid start_pos={start_pos} for T={T}")
         if start_pos > 0 and (start_pos % chunk_size != 0):
             raise ValueError(f"start_pos={start_pos} must be a multiple of chunk_size={chunk_size}")
+        if self._sparse_prefill_fits is None and not self._sparse_prefill_defer:
+            self.decide_sparse_prefill()
+        sparse_on = bool(self._sparse_prefill_threshold > 0 and self._sparse_prefill_fits)
+        # With sparse prefill every prompt writes its index from token 0, so that a chat that starts short and is resumed
+        # beyond the threshold takes the same path as a cold run. Decode keeps its own rule (_qsa_index_active).
+        have_index = start_pos == 0 or self._qsa_active() or (sparse_on and self._qsa_index_upto >= start_pos)
         if force_qsa_index and self._qsa_enabled:
             self._qsa_index_active = True
         elif self._qsa_lazy:
-            if start_pos == 0:
-                self._qsa_index_active = (T >= self._qsa_threshold)
-            else:
-                self._qsa_index_active = bool(self._qsa_index_active and (T >= self._qsa_threshold))
-        if self._qsa_active():
+            self._qsa_index_active = bool(have_index and (T >= self._qsa_threshold))
+        self._qsa_write_index = bool(self._qsa_enabled and (self._qsa_active() or (sparse_on and have_index)))
+        self._qsa_index_upto = start_pos if self._qsa_write_index else -1
+        if self._qsa_write_index:
             # Hard error instead of lazy allocation: persistent QSA buffers must be allocated
             # during startup warmup strictly BEFORE any decode trace capture.
             if self._qsa_scratch is None or any(
@@ -840,7 +894,11 @@ class Qwen4Transformer:
                 _bucket_key = ((_tail_rem + self.kv_block_size - 1) // self.kv_block_size) * self.kv_block_size
         else:
             _bucket_key = ((_tail_rem + 31) // 32) * 32
-        _bucket_entry = (_bucket_key, bool(self._qsa_active()))
+        # A sparse tail chunk compiles other programs than a dense one of the same size.
+        if self._qsa_write_index:
+            mm = (input_ids[0] == int(getattr(self.args, "image_token_id", 248056))) | (input_ids[0] == int(getattr(self.args, "video_token_id", 248057)))
+            self._first_mm_pos = int(mm.nonzero()[0]) if bool(mm.any()) else T
+        _bucket_entry = (_bucket_key, bool(self._qsa_write_index)) + (("sparse",) if self._chunk_is_sparse(T - _tail_rem, T) else ())
         _unseen_bucket = _bucket_entry not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
         self._v2g_pen_state = None
@@ -1068,7 +1126,7 @@ class Qwen4Transformer:
             chunk_start_tt = None
 
         qsa_pctx = None
-        if self._qsa_active() and self.use_paged_attention:
+        if self._qsa_write_index and self.use_paged_attention:
             self._ensure_cos_sin_dev()
             # Index keys use the same RoPE rows as this chunk's attention; K/V and index addresses keep cache positions.
             qsa_cos, qsa_sin, rope_row0 = self._cos_dev, self._sin_dev, int(self.seq_pos)
@@ -1081,6 +1139,8 @@ class Qwen4Transformer:
             elif int(getattr(self.rope, "rope_delta", 0)) != 0:
                 rope_row0 = max(0, self.seq_pos + int(self.rope.rope_delta))
             qsa_pctx = (qsa_cos, qsa_sin, self._page_table, int(self.seq_pos), int(T), 0, self._qsa_scratch, rope_row0)
+
+        qsa_sparse = qsa_pctx is not None and self._chunk_is_sparse(self.seq_pos, self.seq_pos + T)
 
         premixed = None
         fuse_layers = hc_stream_enabled()
@@ -1102,6 +1162,7 @@ class Qwen4Transformer:
                 qsa_prefill_ctx=qsa_pctx,
                 premixed=premixed,
                 next_attn_hc=next_attn_hc,
+                qsa_prefill_sparse=qsa_sparse,
             )
             hyper_x, premixed = out if next_attn_hc is not None else (out, None)
             if diag_norms is not None:
@@ -1151,6 +1212,7 @@ class Qwen4Transformer:
                 chunk_start_idx=chunk_start_arg,
                 chunk_start_idx_tensor=chunk_start_tt,
                 qsa_prefill_ctx=qsa_pctx,
+                qsa_prefill_sparse=qsa_sparse,
             )
             ttnn.deallocate(mtp_emb_tt)
             if is_last:
@@ -1184,6 +1246,8 @@ class Qwen4Transformer:
                         layer.attention.past_value = v_trim
 
         self.seq_pos += T
+        if self._qsa_write_index:
+            self._qsa_index_upto = self.seq_pos
         return logits
 
     def _init_trace_buffers(self):

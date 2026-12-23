@@ -26,6 +26,7 @@ def prefill_forward(
     past_key=None,
     past_value=None,
     use_paged_attention=False,
+    prefill_sdpa_hook=None,
 ):
     """Dispatch prefill to paged (Branch A) or concat (Branch C) path."""
     if use_paged_attention and chunk_page_table is not None:
@@ -55,6 +56,7 @@ def prefill_forward(
             chunk_page_table=chunk_page_table,
             chunk_start_idx=chunk_start_idx,
             chunk_start_idx_tensor=chunk_start_idx_tensor,
+            prefill_sdpa_hook=prefill_sdpa_hook,
             qkv_fused_weight=weights.qkv_fused if weights.q_proj is None else None,
             qkv_fused_q_dim=2 * config.num_heads * config.head_dim,
             qkv_fused_k_dim=config.num_kv_heads * config.head_dim,

@@ -92,6 +92,7 @@ class Qwen36GatedAttention:
         chunk_start_idx=None,
         chunk_start_idx_tensor=None,
         qsa_sparse_hook=None,
+        prefill_sdpa_hook=None,
     ):
         T = x.shape[1]
         mc = ttnn.DRAM_MEMORY_CONFIG if self.optimized_27b else (ttnn.L1_MEMORY_CONFIG if T == 1 else None)
@@ -135,6 +136,7 @@ class Qwen36GatedAttention:
                 chunk_start_idx=chunk_start_idx,
                 chunk_start_idx_tensor=chunk_start_idx_tensor,
                 use_paged_attention=True,
+                prefill_sdpa_hook=prefill_sdpa_hook,
             )
         else:
             # Branch C — concat prefill

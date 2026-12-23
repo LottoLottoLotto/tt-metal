@@ -316,6 +316,7 @@ def gated_attention_forward_ttnn(
     verify_many=False,
     tree_fork_position=0,
     qsa_sparse_hook=None,
+    prefill_sdpa_hook=None,  # (query, k_cache, v_cache) -> output, or None to use the dense chunked SDPA
 ):
     """
     TTNN forward pass for Gated Attention with KV cache support.
@@ -739,7 +740,12 @@ def gated_attention_forward_ttnn(
         ttnn.deallocate(key_states)
         ttnn.deallocate(value_states)
 
-        if chunk_start_idx_tensor is not None:
+        attn_output = (
+            prefill_sdpa_hook(query_states, paged_kv_cache_key, paged_kv_cache_value) if prefill_sdpa_hook is not None else None
+        )
+        if attn_output is not None:
+            pass
+        elif chunk_start_idx_tensor is not None:
             # Flexible chunked SDPA: chunk_start_idx is a runtime device tensor and the
             # program config is fixed (q/k_chunk=64), so a single captured trace replays
             # for every chunk position (chunk-outer per-chunk prefill).

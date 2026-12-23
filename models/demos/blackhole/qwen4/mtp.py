@@ -271,6 +271,7 @@ class Qwen4MTPDrafter:
         chunk_start_idx_tensor=None,
         return_hyper: bool = False,
         qsa_prefill_ctx=None,
+        qsa_prefill_sparse=False,
         qsa_decode_ctx=None,
     ):
         """next_token_emb: [1, 1, rows, 2048], prev_hidden: [1, 4, rows, 2048] (or [1, 1, rows, 2048])."""
@@ -319,6 +320,7 @@ class Qwen4MTPDrafter:
             chunk_start_idx=chunk_start_idx,
             chunk_start_idx_tensor=chunk_start_idx_tensor,
             qsa_prefill_ctx=qsa_prefill_ctx,
+            qsa_prefill_sparse=qsa_prefill_sparse,
             qsa_decode_ctx=qsa_decode_ctx,
         )
         draft_h, _ = self.final_mixer.mix(hyper_out)
