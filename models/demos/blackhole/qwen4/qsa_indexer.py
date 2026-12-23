@@ -212,6 +212,8 @@ class Qwen4QSAIndexer:
         )
 
     def copy_ring_slot(self, src_slot: int, dst_slot: int):
+        if not self._device_materialized or self.raw_k_ring is None:
+            return
         full = ttnn.to_torch(self.raw_k_ring)
         full[dst_slot * 4 : dst_slot * 4 + 4] = full[src_slot * 4 : src_slot * 4 + 4].clone()
         ttnn.copy_host_to_device_tensor(
@@ -220,6 +222,8 @@ class Qwen4QSAIndexer:
         )
 
     def remap_batched_rings(self, indices: list[int]):
+        if not self._device_materialized or self.raw_k_ring is None:
+            return
         full = ttnn.to_torch(self.raw_k_ring)
         orig = full.clone()
         for dst, src in enumerate(indices):

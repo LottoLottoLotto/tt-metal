@@ -383,6 +383,7 @@ class Qwen4VisionEncoder:
         self.tower = Qwen4VisionTower.from_checkpoint(checkpoint_dir, dtype=torch.bfloat16)
         self.spatial_merge_size = self.tower.spatial_merge_size
         self._tt_tower = None
+        self.before_device_encode = None  # set by the server: releases the decode traces
         if tower_mode in ("tt_bf16", "tt_bfp8"):
             if device is None:
                 raise ValueError(f"tower_mode={tower_mode!r} requires mesh_device via device=...")
@@ -476,7 +477,7 @@ class Qwen4VisionEncoder:
                     raise RuntimeError(f"Missing pixel_values for uncached image idx={idx} (off={off}, skip_before={skip_before})")
                 ts = time.perf_counter()
                 if self._tt_tower is not None:
-                    emb = self._tt_tower.encode(pv.to(dtype=torch.bfloat16, device="cpu"), g_1).contiguous()
+                    emb = self._encode_on_device(pv, g_1)
                 else:
                     emb = self.tower(pv.to(dtype=torch.bfloat16, device="cpu"), g_1).contiguous()
                 dt_ms = (time.perf_counter() - ts) * 1000.0
@@ -493,6 +494,12 @@ class Qwen4VisionEncoder:
 
         all_grid = torch.cat(grids_all, dim=0) if grids_all else None
         return embeds_by_span, all_grid
+
+    def _encode_on_device(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        # A new image size builds programs, and those must not meet live decode traces.
+        if self.before_device_encode is not None:
+            self.before_device_encode()
+        return self._tt_tower.encode(pixel_values.to(dtype=torch.bfloat16, device="cpu"), grid_thw).contiguous()
 
     def encode_request_mm(
         self,
@@ -563,7 +570,7 @@ class Qwen4VisionEncoder:
                     )
                 ts = time.perf_counter()
                 if self._tt_tower is not None:
-                    emb = self._tt_tower.encode(pv.to(dtype=torch.bfloat16, device="cpu"), g_1).contiguous()
+                    emb = self._encode_on_device(pv, g_1)
                 else:
                     emb = self.tower(pv.to(dtype=torch.bfloat16, device="cpu"), g_1).contiguous()
                 dt_ms = (time.perf_counter() - ts) * 1000.0
