@@ -36,7 +36,10 @@ def _tile_cb(idx: int, num_tiles: int, cs, dtype=ttnn.bfloat16) -> ttnn.CBDescri
 
 
 def gdn_prefill_head_gate(normalized: ttnn.Tensor, gate: ttnn.Tensor, use_silu: bool = False) -> ttnn.Tensor:
-    """Fused permute([1,32,T,128]->[1,1,T,4096]) * act(gate) on 110 cores in DRAM TILE layout."""
+    """Fused permute([1,32,T,128]->[1,1,T,4096]) * act(gate) on 110 cores, TILE layout; inputs in DRAM or L1, output in DRAM."""
+    memory = gate.memory_config()
+    if normalized.memory_config() != memory:
+        raise ValueError("head_gate reads both inputs from the same interleaved memory")
     device = normalized.device()
     rows = int(normalized.shape[-2])
     rows_tiles = rows // 32
@@ -52,6 +55,7 @@ def gdn_prefill_head_gate(normalized: ttnn.Tensor, gate: ttnn.Tensor, use_silu: 
     defines = [
         ("GDN_GATE_USE_SILU", "1" if use_silu else "0"),
         ("GDN_NORM_FP32", "1" if is_fp32 else "0"),
+        ("GDN_IN_DRAM", "true" if memory.buffer_type == ttnn.BufferType.DRAM else "false"),
     ]
     kernel = UnifiedKernelDescriptor(
         kernel_source=str(_DIR / "gdn_prefill_head_gate_kernel.cpp"),

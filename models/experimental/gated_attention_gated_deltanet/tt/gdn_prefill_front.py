@@ -4,6 +4,7 @@
 QWEN4_GDN_MM_CFG=1      explicit program configs for the qkv, gate and output projections
 QWEN4_GDN_FIR_DIRECT=1  causal convolution straight from the projection output and the live L1 history
 QWEN4_GDN_FAST_RULE=1   decay/beta, chunk preparation and chunk scan, reading and writing the live L1 state
+QWEN4_GDN_L1=1          short-lived activations in interleaved L1 (needs the three flags above)
 """
 from functools import lru_cache
 import os
@@ -72,13 +73,39 @@ def projection_config(x, weight, compute_config):
     """Program config for one prefill projection, or None (automatic config) outside the case where K blocking cannot
     change bits: FLOAT32 partials that are reloaded into a 32-bit DEST and no packer accumulation."""
     if (
-        x.dtype != ttnn.bfloat16 or weight.dtype != ttnn.bfloat8_b or x.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+        x.dtype != ttnn.bfloat16 or weight.dtype != ttnn.bfloat8_b or x.is_sharded()
         or weight.memory_config() != ttnn.DRAM_MEMORY_CONFIG or compute_config is None
         or not compute_config.fp32_dest_acc_en or compute_config.packer_l1_acc or not on_grid(x.device())
         or x.layout != ttnn.TILE_LAYOUT or int(x.shape[-2]) % 32 or int(x.shape[-1]) % 128 or int(weight.shape[-1]) < 1024
     ):
         return None
     return _matmul_config(int(x.shape[-2]) // 32, int(x.shape[-1]) // 32, int(weight.shape[-1]) // 32)
+
+
+# Per core at 2,048 tokens: the qkv projection's 8,192 BF16 columns beside its own matmul buffers, the largest step.
+_L1_NEED = -(-64 * 256 // 110) * _TILE + 2 * 8 * (7 * _TILE + 8 * 1088) + 7 * 8 * 6144
+# Left free when L1 is first chosen: a server allocates more L1 after its warm-up (35 KB measured with one sequence), and
+# a later change of placement would build new programs while serving.
+_L1_RESERVE = 64 * 1024
+_PLACEMENT = {}  # token count -> True for L1
+
+
+def activation_memory(device, tokens):
+    """Interleaved L1 when enabled and it fits next to what is resident, else DRAM; chosen once per token count."""
+    if not all(enabled(f) for f in ("QWEN4_GDN_L1", "QWEN4_GDN_MM_CFG", "QWEN4_GDN_FIR_DIRECT", "QWEN4_GDN_FAST_RULE")):
+        return ttnn.DRAM_MEMORY_CONFIG
+    if not on_grid(device):
+        return ttnn.DRAM_MEMORY_CONFIG
+    free = l1_free(device)
+    if tokens not in _PLACEMENT:
+        _PLACEMENT[tokens] = free >= _L1_NEED + _L1_RESERVE
+    elif _PLACEMENT[tokens] and free < _L1_NEED:
+        _PLACEMENT[tokens] = False
+    return ttnn.L1_MEMORY_CONFIG if _PLACEMENT[tokens] else ttnn.DRAM_MEMORY_CONFIG
+
+
+def l1_free(device):
+    return ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
 
 
 def _core_set():
@@ -138,7 +165,7 @@ def fir_direct_supported(qkv, taps, bias, history, tokens):
         return False
     if tuple(qkv.shape)[:2] != (1, tokens) or int(qkv.shape[2]) != 8192:
         return False
-    if any(t.memory_config() != ttnn.DRAM_MEMORY_CONFIG for t in (qkv, *taps)):
+    if qkv.is_sharded() or any(t.memory_config() != ttnn.DRAM_MEMORY_CONFIG for t in taps):
         return False
     if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or tuple(t.shape) != (1, 1, 8192) for t in taps):
         return False
@@ -157,15 +184,16 @@ def fir_direct(qkv, taps, history, tokens, valid_len):
         ttnn.corerange_to_cores(history.memory_config().shard_spec.grid, row_wise=True)[0])
     cores = _core_set()
     rows = tokens // 32
+    dram = int(qkv.memory_config().buffer_type == ttnn.BufferType.DRAM)
     kernels = _kernels(
-        "gdn_prefill_fir_kernel.cpp", rows,
+        "gdn_prefill_fir_kernel.cpp", (rows, dram),
         [int(qkv.buffer_address()), *(int(t.buffer_address()) for t in taps), int(history.buffer_address()), owner.x,
          owner.y, int(valid_len), int(qkv.padded_shape[-1]) // 32],
         [int(t.buffer_address()) for t in (q, k, v)],
-        lambda: (cores, [("rows", rows)], _split(256 * rows), _compute(ttnn.MathFidelity.HiFi4, False, (0, 1)), []))
+        lambda: (cores, [("rows", rows), ("input_dram", dram)], _split(256 * rows), _compute(ttnn.MathFidelity.HiFi4, False), []))
     program = ttnn.ProgramDescriptor(
         kernels=kernels, semaphores=[],
-        cbs=[_cb(0, 2, cores), _cb(1, 1, cores), _cb(2, 6, cores), _cb(3, 3, cores), _cb(6, 2, cores), _cb(16, 4, cores)])
+        cbs=[_cb(0, 8, cores), _cb(1, 4, cores), _cb(6, 2, cores), _cb(16, 4, cores)])
     ttnn.generic_op([qkv, *taps, history, q, k, v], program)
     return q, k, v
 
@@ -189,9 +217,9 @@ def _rule_cbs():
     cbs = [_cb(i, n * _DEPTH, _core_set(), f32) for i, n in ((25, 4), (26, 4), (27, 4), (28, 1), (29, 4), (30, 1), (31, 1))]
     b = _BATCH
     cbs += [_cb(i, 4 * b, prep) for i in (0, 1, 2)] + [_cb(i, b, prep, f32) for i in (3, 4)]
-    cbs += [_cb(i, 1, prep, f32) for i in (5, 6, 7, 8, 9)] + [_cb(16, 3, prep)]
-    cbs += [_cb(i, 4 * b, prep, f32) for i in (10, 13, 14, 15)]
-    cbs += [_cb(i, b, prep, f32) for i in (11, 12, 17, 18, 19, 20, 21, 22, 23, 24)]
+    cbs += [_cb(i, 1, prep, f32) for i in (5, 6, 7, 8, 9)] + [_cb(16, b, prep, f32), _cb(32, 3, prep)]
+    cbs += [_cb(i, 4 * b, prep, f32) for i in (13, 14, 15)] + [_cb(10, 8 * b, prep, f32)]
+    cbs += [_cb(i, 2 * b, prep, f32) for i in (11, 12)] + [_cb(i, b, prep, f32) for i in (17, 18, 19, 20, 21, 22, 23, 24)]
     cbs += [_cb(0, 16, scan), _cb(11, 16, scan), _cb(16, 8, scan, f32)]
     cbs += [_cb(i, 4, scan, f32) for i in (3, 4, 5, 6, 7)] + [_cb(i, 16, scan, f32) for i in (1, 8, 9)]
     state = _cb(2, 16, scan, f32)  # shared with 10, its full-precision view
@@ -222,7 +250,7 @@ def rule_supported(device, state, ab_weight, scale, bias, heads, tokens, valid_l
         raise RuntimeError("QWEN4_GDN_FAST_RULE=1 must be set when the weights are loaded: the [a | b] projection is missing")
     prep, scan, cbs = _rule_cbs()
     need = max(sum(cb.total_size for cb in cbs if cb.core_ranges != other) for other in (prep, scan))
-    free = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    free = l1_free(device)
     if free < need:
         print(f"[GDN] fused prefill rule skipped: {free} B of L1 free per core, {need} B needed", flush=True)
         return False
