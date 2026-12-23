@@ -165,15 +165,22 @@ class Qwen4Transformer:
         self.kv_dtype = kv_dtype
         self._paged_kv_caches = []
         self._page_table = None
-        self._qsa_enabled = (os.environ.get("QWEN4_QSA_DECODE") == "1")
+        _qsa_on = os.environ.get("QWEN4_QSA_DECODE") == "1"
         self._qsa_threshold = int(os.environ.get("QWEN4_QSA_THRESHOLD", "2052"))
+        # With the switch at or above the context length no decode step may run sparse or touch the index.
+        self._qsa_decode_reachable = _qsa_on and self._qsa_threshold < int(args.max_seq_len)
+        # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
+        self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0"))
+        if self._sparse_prefill_threshold > 0 and not _qsa_on:
+            self._sparse_prefill_off("QWEN4_QSA_DECODE is not 1, so there is no index")
+        elif self._sparse_prefill_threshold >= int(args.max_seq_len):
+            self._sparse_prefill_off(f"the threshold is not below the context length {int(args.max_seq_len)}")
+        self._qsa_enabled = self._qsa_decode_reachable or self._sparse_prefill_threshold > 0
         self._qsa_lazy = (
             self._qsa_enabled
             and self._qsa_threshold > 2052
             and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"
         )
-        # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
-        self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
         self._sparse_prefill_fits = None
         self._sparse_prefill_defer = False   # serving: decide at the end of warm-up, not in its first prefill
         self._first_mm_pos = 0               # position of the first image or video token of the prompt in prefill()
@@ -757,21 +764,31 @@ class Qwen4Transformer:
     def _qsa_active(self) -> bool:
         return bool(self._qsa_enabled and (self._qsa_index_active or not self._qsa_lazy))
 
+    def _sparse_prefill_off(self, reason: str) -> None:
+        """The flag is set but sparse prefill does not run: always say so. The server smoke looks for the marker."""
+        from loguru import logger
+
+        logger.warning(f"[Qwen4] SPARSE_PREFILL_OFF: {reason}; all prompts run dense")
+        self._sparse_prefill_threshold = 0
+
     def decide_sparse_prefill(self) -> None:
         """Check once per process whether sparse prefill fits, so that every prompt, cold or resumed, takes the same path.
         Serving calls this in warm-up, when all persistent buffers exist and before the traces are captured (memory_ok keeps
         room for those); scripts get it on the first prefill."""
-        if self._sparse_prefill_threshold <= 0 or (self._qsa_lazy and self._qsa_scratch is None):
+        if self._sparse_prefill_threshold <= 0:
+            return
+        self._sparse_prefill_defer = False
+        if self._qsa_scratch is None:
+            self._sparse_prefill_fits = False
+            self._sparse_prefill_off("the index buffers are not allocated")
             return
         from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
-        ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
-        self._sparse_prefill_fits, self._sparse_prefill_defer = ok, False
+        self._sparse_prefill_fits, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
         room = f"free L1 {l1} B/core, DRAM {dram} B/bank"
-        if ok:
+        if self._sparse_prefill_fits:
             print(f"[Qwen4] sparse prefill on: {room}", flush=True)
         else:
-            from loguru import logger
-            logger.warning(f"[Qwen4] SPARSE_PREFILL_OFF: not enough memory, all prompts run dense ({room})")
+            self._sparse_prefill_off(f"not enough memory ({room})")
 
     def warm_sparse_prefill(self, mtp=None) -> bool:
         """Build the programs of every sparse prefill bucket (full and padded), main layers and MTP, so that no request does.
@@ -823,7 +840,7 @@ class Qwen4Transformer:
         return self._qsa_active() or bool(self._qsa_enabled and self._qsa_write_index and self._qsa_index_upto >= pos)
 
     def _qsa_depth_bucket(self, pos: int) -> tuple[bool, int]:
-        if not self._qsa_active() or pos < self._qsa_threshold:
+        if not self._qsa_decode_reachable or not self._qsa_active() or pos < self._qsa_threshold:
             return False, 0
         vis_g = (pos + 1) // 4
         for b in (2048, 8192, 16384, 32768, 65536, 131072):
@@ -886,7 +903,7 @@ class Qwen4Transformer:
         if force_qsa_index and self._qsa_enabled:
             self._qsa_index_active = True
         elif self._qsa_lazy:
-            self._qsa_index_active = bool(have_index and (T >= self._qsa_threshold))
+            self._qsa_index_active = bool(have_index and self._qsa_decode_reachable and (T >= self._qsa_threshold))
         self._qsa_write_index = bool(self._qsa_enabled and (self._qsa_active() or (sparse_on and have_index)))
         self._qsa_index_upto = start_pos if self._qsa_write_index else -1
         if self._qsa_write_index:
@@ -2801,7 +2818,7 @@ class Qwen4Transformer:
             hx = hx_ple
 
         qsa_dctx = None
-        if self._qsa_enabled:
+        if self._qsa_decode_reachable:
             use_sp, max_vg = qsa_key
             pt_groups = [(r, 1 << r) for r in range(bucket)]
             qsa_dctx = (
@@ -3060,7 +3077,7 @@ class Qwen4Transformer:
             ttnn.deallocate(hx)
             hx = hx_ple
         qsa_dctx = None
-        if self._qsa_enabled:
+        if self._qsa_decode_reachable:
             use_sp, max_vg = qsa_key
             qsa_dctx = (
                 self._cos_dev, self._sin_dev, bufs["pt4"], bufs["pos4"], bufs["pos4_u32"],
@@ -3099,7 +3116,7 @@ class Qwen4Transformer:
         cos2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
         sin2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
         qsa_dctx_m = None
-        if self._qsa_enabled and getattr(mtp.layer, "qsa_indexer", None) is not None:
+        if self._qsa_decode_reachable and getattr(mtp.layer, "qsa_indexer", None) is not None:
             use_sp, max_vg = qsa_key
             qsa_dctx_m = (
                 self._cos_dev, self._sin_dev, bufs["d_pt2"], bufs["d_pos2"], bufs["d_pos2_u32"],
