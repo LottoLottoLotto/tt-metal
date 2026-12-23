@@ -570,6 +570,15 @@ def gated_deltanet_forward_ttnn(
     ckc = compute_kernel_config
     _decode_pcs = (decode_program_configs or {}) if (T == 1 and B == 1 and not verifying) else {}
 
+    # The caller hands over the live L1 row-major state only when the fused rule is enabled and supported.
+    fast_rule = (
+        mode == "chunk" and T > 1 and B == 1 and recurrent_state is not None
+        and recurrent_state.layout == ttnn.ROW_MAJOR_LAYOUT
+    )
+    # Home of the fused path's short-lived activations; the other paths keep mc.
+    act_mc = prefill_front.activation_memory(device, T) if fast_rule and mc is None else mc
+    act_l1 = act_mc is not mc and act_mc == ttnn.L1_MEMORY_CONFIG
+
     def prefill_config(x, weight):
         if mode == "chunk" and B == 1 and T > 1 and prefill_front.enabled("QWEN4_GDN_MM_CFG"):
             return prefill_front.projection_config(x, weight, ckc)
@@ -846,7 +855,7 @@ def gated_deltanet_forward_ttnn(
         new_conv_v = None
         _mega_extracted = False
     elif qkv_proj_weight is not None and q_dim is not None:
-        qkv = ttnn.linear(hidden_states, qkv_proj_weight, memory_config=mc, compute_kernel_config=ckc,
+        qkv = ttnn.linear(hidden_states, qkv_proj_weight, memory_config=act_mc, compute_kernel_config=ckc,
                           program_config=prefill_config(hidden_states, qkv_proj_weight))
         # Fused conv prefill on concatenated QKV
         if verify_two:
@@ -1054,11 +1063,6 @@ def gated_deltanet_forward_ttnn(
         )
 
     chunk_prefill = mode == "chunk" and T > 1
-    # The caller hands over the live L1 row-major state only when the fused rule is enabled and supported.
-    fast_rule = (
-        chunk_prefill and B == 1 and recurrent_state is not None
-        and recurrent_state.layout == ttnn.ROW_MAJOR_LAYOUT
-    )
     if not native_frontend_preexpanded and not chunk_prefill:
         # Decode keeps its head layout; prefill splits flat Q/K/V inside the adapter.
         q = ttnn.reshape(q, [B, T, num_heads, head_k_dim], memory_config=mc)
@@ -1268,7 +1272,13 @@ def gated_deltanet_forward_ttnn(
             o = native_output_runner(o, gate_raw, o_norm_weight, gate_column_offset)
         elif chunk_prefill and not _GENERIC_BASELINE:
             # Normalize in head-major layout, then fuse head->token tile permute + gate on 110 cores.
-            normalized = rms_norm_ttnn(o, o_norm_weight, eps=norm_eps, memory_config=mc)
+            gate = None
+            if act_l1:  # before the norm, whose output leaves too little L1 for the projection's buffers
+                gate = ttnn.linear(
+                    hidden_states, g_proj_weight, memory_config=act_mc, compute_kernel_config=ckc,
+                    program_config=prefill_config(hidden_states, g_proj_weight),
+                )
+            normalized = rms_norm_ttnn(o, o_norm_weight, eps=norm_eps, memory_config=act_mc)
             ttnn.deallocate(o)
             if (
                 B == 1
@@ -1282,10 +1292,11 @@ def gated_deltanet_forward_ttnn(
             ):
                 from models.experimental.gated_attention_gated_deltanet.tt.gdn_prefill_kernels import gdn_prefill_head_gate
 
-                gate = gate_raw if _mega_extracted else ttnn.linear(
-                    hidden_states, g_proj_weight, memory_config=mc, compute_kernel_config=ckc,
-                    program_config=prefill_config(hidden_states, g_proj_weight),
-                )
+                if gate is None:
+                    gate = gate_raw if _mega_extracted else ttnn.linear(
+                        hidden_states, g_proj_weight, memory_config=mc, compute_kernel_config=ckc,
+                        program_config=prefill_config(hidden_states, g_proj_weight),
+                    )
                 o = gdn_prefill_head_gate(normalized, gate, use_silu=(output_gate_type in ("swish", "silu")))
                 ttnn.deallocate(normalized)
                 if not _mega_extracted:

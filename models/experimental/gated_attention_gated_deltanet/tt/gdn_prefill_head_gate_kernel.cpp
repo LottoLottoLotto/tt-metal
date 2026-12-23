@@ -34,9 +34,9 @@ void kernel_main() {
 #if defined(COMPILE_FOR_NCRISC)
     const uint32_t head_stride = get_common_arg_val<uint32_t>(2);  // rows_tiles * 4
     const auto o_in = TensorAccessor(
-        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(0), kOTileBytes);
+        tensor_accessor::make_interleaved_dspec<GDN_IN_DRAM>(), get_common_arg_val<uint32_t>(0), kOTileBytes);
     const auto g_in = TensorAccessor(
-        tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(1), kTileBytes);
+        tensor_accessor::make_interleaved_dspec<GDN_IN_DRAM>(), get_common_arg_val<uint32_t>(1), kTileBytes);
     for (uint32_t item = begin; item < end; ++item) {
         const uint32_t tile_row = item >> 7;      // item / 128
         const uint32_t col_tile = item & 127u;    // item % 128

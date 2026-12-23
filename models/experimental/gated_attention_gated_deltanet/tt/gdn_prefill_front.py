@@ -4,6 +4,7 @@
 QWEN4_GDN_MM_CFG=1      explicit program configs for the qkv, gate and output projections
 QWEN4_GDN_FIR_DIRECT=1  causal convolution straight from the projection output and the live L1 history
 QWEN4_GDN_FAST_RULE=1   decay/beta, chunk preparation and chunk scan, reading and writing the live L1 state
+QWEN4_GDN_L1=1          short-lived activations in interleaved L1 (needs the three flags above)
 """
 from functools import lru_cache
 import os
@@ -72,13 +73,35 @@ def projection_config(x, weight, compute_config):
     """Program config for one prefill projection, or None (automatic config) outside the case where K blocking cannot
     change bits: FLOAT32 partials that are reloaded into a 32-bit DEST and no packer accumulation."""
     if (
-        x.dtype != ttnn.bfloat16 or weight.dtype != ttnn.bfloat8_b or x.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+        x.dtype != ttnn.bfloat16 or weight.dtype != ttnn.bfloat8_b or x.is_sharded()
         or weight.memory_config() != ttnn.DRAM_MEMORY_CONFIG or compute_config is None
         or not compute_config.fp32_dest_acc_en or compute_config.packer_l1_acc or not on_grid(x.device())
         or x.layout != ttnn.TILE_LAYOUT or int(x.shape[-2]) % 32 or int(x.shape[-1]) % 128 or int(weight.shape[-1]) < 1024
     ):
         return None
     return _matmul_config(int(x.shape[-2]) // 32, int(x.shape[-1]) // 32, int(weight.shape[-1]) // 32)
+
+
+# Per core at 2,048 tokens: the qkv projection's 8,192 BF16 columns beside its own matmul buffers, the largest step.
+_L1_NEED = 2048 * 8192 * 2 // 110 + 2 * 8 * (7 * _TILE + 8 * 1088) + 7 * 8 * 6144
+# Left free when L1 is first chosen: a server allocates more L1 after its warm-up (35 KB measured with one sequence), and
+# a later change of placement would build new programs while serving.
+_L1_RESERVE = 64 * 1024
+_PLACEMENT = {}  # token count -> True for L1
+
+
+def activation_memory(device, tokens):
+    """Interleaved L1 when enabled and it fits next to what is resident, else DRAM; chosen once per token count."""
+    if not all(enabled(f) for f in ("QWEN4_GDN_L1", "QWEN4_GDN_MM_CFG", "QWEN4_GDN_FIR_DIRECT", "QWEN4_GDN_FAST_RULE")):
+        return ttnn.DRAM_MEMORY_CONFIG
+    if not on_grid(device):
+        return ttnn.DRAM_MEMORY_CONFIG
+    free = l1_free(device)
+    if tokens not in _PLACEMENT:
+        _PLACEMENT[tokens] = free >= _L1_NEED + _L1_RESERVE
+    elif _PLACEMENT[tokens] and free < _L1_NEED:
+        _PLACEMENT[tokens] = False
+    return ttnn.L1_MEMORY_CONFIG if _PLACEMENT[tokens] else ttnn.DRAM_MEMORY_CONFIG
 
 
 def l1_free(device):
@@ -142,7 +165,7 @@ def fir_direct_supported(qkv, taps, bias, history, tokens):
         return False
     if tuple(qkv.shape)[:2] != (1, tokens) or int(qkv.shape[2]) != 8192:
         return False
-    if any(t.memory_config() != ttnn.DRAM_MEMORY_CONFIG for t in (qkv, *taps)):
+    if qkv.is_sharded() or any(t.memory_config() != ttnn.DRAM_MEMORY_CONFIG for t in taps):
         return False
     if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or tuple(t.shape) != (1, 1, 8192) for t in taps):
         return False
