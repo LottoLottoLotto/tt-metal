@@ -12,6 +12,7 @@ routing and grouping entirely: they cost no expert work and combine to zero rows
 from __future__ import annotations
 
 from pathlib import Path
+import os
 
 import torch
 import ttnn
@@ -23,6 +24,67 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
 )
 
 _KERNELS = Path(__file__).resolve().parent / "kernels"
+
+
+def qwen4_fast_routing() -> bool:
+    """QWEN4_FAST_ROUTING: dual-RISC batched routing + L1-resident double-buffered prefix (0 default off)."""
+    return os.environ.get("QWEN4_FAST_ROUTING", "0").strip() == "1"
+
+
+def _fast_route_program(tensors, num_experts, top_k, shared_slot, tokens, count_stride, masked, cores, core_set, extra=()):
+    args = []
+    for tensor in tensors:
+        args.extend(_accessor_args(tensor))
+    addresses = [tensor.buffer_address() for tensor in tensors]
+    runtime = [(core, addresses + [i, len(cores), *extra]) for i, core in enumerate(cores)]
+    named = [
+        ("num_logits", num_experts), ("top_k", top_k), ("shared_slot", shared_slot),
+        ("tokens", tokens), ("count_stride", count_stride), ("masked", int(masked)),
+    ]
+    kernel = UnifiedKernelDescriptor(
+        kernel_source=str(_KERNELS / "grouped_routing_fast.cpp"),
+        core_ranges=core_set,
+        brisc_compile_time_args=args,
+        ncrisc_compile_time_args=args,
+        brisc_named_compile_time_args=named,
+        ncrisc_named_compile_time_args=named,
+        per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(brisc_args=runtime, ncrisc_args=runtime),
+    )
+    scratch_bytes = (num_experts // 32 + 1) * 2048 + (num_experts + 32) * 2 + 16 * 128 + count_stride * 4 + 256
+    pages = (scratch_bytes + 2047) // 2048
+    return ttnn.ProgramDescriptor(
+        kernels=kernel.get_kernel_descriptors().kernels,
+        cbs=[_cb(0, pages, core_set), _cb(1, pages, core_set)],
+        semaphores=[],
+    )
+
+
+def _fast_scatter_program(tensors, num_experts, top_k, shared_slot, tokens, count_stride, masked, cores, core_set, extra=()):
+    args = []
+    for tensor in tensors:
+        args.extend(_accessor_args(tensor))
+    addresses = [tensor.buffer_address() for tensor in tensors]
+    runtime = [(core, addresses + [i, len(cores), *extra]) for i, core in enumerate(cores)]
+    named = [
+        ("num_logits", num_experts), ("top_k", top_k), ("shared_slot", shared_slot),
+        ("tokens", tokens), ("count_stride", count_stride), ("masked", int(masked)),
+    ]
+    kernel = UnifiedKernelDescriptor(
+        kernel_source=str(_KERNELS / "grouped_routing_scatter_fast.cpp"),
+        core_ranges=core_set,
+        brisc_compile_time_args=args,
+        ncrisc_compile_time_args=args,
+        brisc_named_compile_time_args=named,
+        ncrisc_named_compile_time_args=named,
+        per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(brisc_args=runtime, ncrisc_args=runtime),
+    )
+    brisc_bytes = 2 * count_stride * 4 + 2 * 4096 + 256
+    ncrisc_bytes = count_stride * 4 + 2 * 4096 + 2 * 16 * 256 + 256
+    return ttnn.ProgramDescriptor(
+        kernels=kernel.get_kernel_descriptors().kernels,
+        cbs=[_cb(0, (brisc_bytes + 2047) // 2048, core_set), _cb(1, (ncrisc_bytes + 2047) // 2048, core_set)],
+        semaphores=[],
+    )
 
 
 def _workers(device, work):
@@ -150,6 +212,7 @@ class GroupedRouting:
             # Logical tails sharing the same padded shape still change loop bounds.
             self._route = {False: _CachedProgram(), True: _CachedProgram()}
             self._prefix = {False: _CachedProgram(), True: _CachedProgram()}
+            self._scatter = {False: _CachedProgram(), True: _CachedProgram()}
             self._pack = _CachedProgram()
             self._shape = (tokens, hidden)
         # At small M there cannot be more groups than route records; the shared
@@ -171,18 +234,44 @@ class GroupedRouting:
         # variants keep one accessor layout; the masked one reserves room for the page.
         mask = [valid_rows] if masked else []
         extra = [valid_rows.buffer_address()] if masked else []
-        cores, cs = _workers(self.device, (tokens + 31) // 32)
-        route_tensors = [logits, routes]
-        self._route[masked].run([logits, *mask, routes], lambda: _data_program(
-            "grouped_routing.cpp", route_tensors,
-            [self.num_experts, self.top_k, self.shared_slot, tokens, int(masked)], cores, cs,
-            (self.num_experts // 32 + 1) * 2048 + (self.num_experts + 32) * 2 + 256, extra))
-        cores, cs = _workers(self.device, 1)
-        prefix_tensors = [routes, group_map, experts, inverse]
-        self._prefix[masked].run([routes, *mask, group_map, experts, inverse], lambda: _data_program(
-            "grouped_routing_prefix.cpp", prefix_tensors,
-            [self.num_experts, self.top_k, self.shared_slot, tokens, expert_width, int(masked)], cores, cs,
-            (self.num_experts + 1) * (256 + 3 * 4) + 2 * 4096 + 128 + 192, extra))
+        n_tiles = (tokens + 31) // 32
+        fast = qwen4_fast_routing() and tokens <= 4096 and n_tiles >= 2
+        if fast:
+            count_stride = ((self.num_experts + 1 + 31) // 32) * 32
+            local_counts = _empty(self.device, [1, 1, n_tiles * 2, count_stride], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            tile_offsets = _empty(self.device, [1, 1, n_tiles + 1, count_stride], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            cores, cs = _workers(self.device, n_tiles)
+            route_tensors = [logits, routes, local_counts]
+            self._route[masked].run([logits, *mask, routes, local_counts], lambda: _fast_route_program(
+                route_tensors, self.num_experts, self.top_k, self.shared_slot, tokens, count_stride, masked, cores, cs, extra))
+            cores1, cs1 = _workers(self.device, 1)
+            scan_tensors = [local_counts, tile_offsets, experts]
+            scan_bytes = (n_tiles * 2 + 3) * count_stride * 4 + 512
+            self._prefix[masked].run(scan_tensors, lambda: _data_program(
+                "grouped_routing_scan_fast.cpp", scan_tensors,
+                [self.num_experts, self.shared_slot, n_tiles, expert_width, count_stride], cores1, cs1,
+                scan_bytes, ()))
+            # Scatter: >= 32 cores (<= 9 experts/core in NCRISC) and <= 110 cores
+            scatter_workers = max(n_tiles, (self.num_experts + 1 + 15) // 16)
+            cores_s, cs_s = _workers(self.device, max(scatter_workers, 64))
+            scatter_tensors = [routes, tile_offsets, group_map, inverse]
+            self._scatter[masked].run([routes, *mask, tile_offsets, group_map, inverse], lambda: _fast_scatter_program(
+                scatter_tensors, self.num_experts, self.top_k, self.shared_slot, tokens, count_stride, masked, cores_s, cs_s, extra))
+            ttnn.deallocate(local_counts)
+            ttnn.deallocate(tile_offsets)
+        else:
+            cores, cs = _workers(self.device, n_tiles)
+            route_tensors = [logits, routes]
+            self._route[masked].run([logits, *mask, routes], lambda: _data_program(
+                "grouped_routing.cpp", route_tensors,
+                [self.num_experts, self.top_k, self.shared_slot, tokens, int(masked)], cores, cs,
+                (self.num_experts // 32 + 1) * 2048 + (self.num_experts + 32) * 2 + 256, extra))
+            cores, cs = _workers(self.device, 1)
+            prefix_tensors = [routes, group_map, experts, inverse]
+            self._prefix[masked].run([routes, *mask, group_map, experts, inverse], lambda: _data_program(
+                "grouped_routing_prefix.cpp", prefix_tensors,
+                [self.num_experts, self.top_k, self.shared_slot, tokens, expert_width, int(masked)], cores, cs,
+                (self.num_experts + 1) * (256 + 3 * 4) + 2 * 4096 + 128 + 192, extra))
         # Row-major tokens: the pack reads one contiguous row per token and tilizes on device.
         rows = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         pack_tensors = [rows, group_map, experts, packed, weights]
