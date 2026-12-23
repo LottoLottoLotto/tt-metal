@@ -83,7 +83,7 @@ def projection_config(x, weight, compute_config):
 
 
 # Per core at 2,048 tokens: the qkv projection's 8,192 BF16 columns beside its own matmul buffers, the largest step.
-_L1_NEED = 2048 * 8192 * 2 // 110 + 2 * 8 * (7 * _TILE + 8 * 1088) + 7 * 8 * 6144
+_L1_NEED = -(-64 * 256 // 110) * _TILE + 2 * 8 * (7 * _TILE + 8 * 1088) + 7 * 8 * 6144
 # Left free when L1 is first chosen: a server allocates more L1 after its warm-up (35 KB measured with one sequence), and
 # a later change of placement would build new programs while serving.
 _L1_RESERVE = 64 * 1024
