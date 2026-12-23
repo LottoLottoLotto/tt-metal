@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -747,6 +748,11 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                             self.mtp.reset()
                         model.prefill(torch.ones((1, tokens), dtype=torch.long), mtp=self.mtp, force_qsa_index=qsa)
         model.reset()
+        # The sparse decision is taken here, with room left for the traces, and never changes afterwards.
+        model.decide_sparse_prefill()
+        t0 = time.time()
+        if model.warm_sparse_prefill(self.mtp):
+            logger.info(f"[Qwen4 vLLM] Sparse prefill buckets warmed before trace capture in {time.time() - t0:.1f}s")
         if self.mtp is not None:
             self.mtp.reset()
         if self.max_batch_size > 1:  # slot switches, with zero states
@@ -825,7 +831,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             logger.info("[Qwen4 vLLM] Plain M=1 unified trace warmed up (return_token_only=False)")
             if self.mtp_available():
                 self.mtp_warmup(capture=True)
-        model.decide_sparse_prefill()
+        if model._sparse_prefill_fits is None:  # no trace capture, so not decided yet
+            model.decide_sparse_prefill()
         try:
             mv = ttnn.get_memory_view(model.device, ttnn.BufferType.DRAM)
             nb = int(mv.num_banks)

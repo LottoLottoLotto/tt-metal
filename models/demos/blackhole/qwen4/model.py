@@ -759,7 +759,8 @@ class Qwen4Transformer:
 
     def decide_sparse_prefill(self) -> None:
         """Check once per process whether sparse prefill fits, so that every prompt, cold or resumed, takes the same path.
-        Serving calls this at the end of warm-up, when all persistent buffers exist; scripts get it on the first prefill."""
+        Serving calls this in warm-up, when all persistent buffers exist and before the traces are captured (memory_ok keeps
+        room for those); scripts get it on the first prefill."""
         if self._sparse_prefill_threshold <= 0 or (self._qsa_lazy and self._qsa_scratch is None):
             return
         from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
@@ -771,6 +772,30 @@ class Qwen4Transformer:
         else:
             from loguru import logger
             logger.warning(f"[Qwen4] SPARSE_PREFILL_OFF: not enough memory, all prompts run dense ({room})")
+
+    def warm_sparse_prefill(self, mtp=None) -> bool:
+        """Build the programs of every sparse prefill bucket (full and padded), main layers and MTP, so that no request does.
+        Runs one chunk of dummy tokens per case at the first position that may be sparse, on whatever keys the blocks hold."""
+        if not self._sparse_prefill_fits:
+            return False
+        from models.demos.blackhole.qwen4.qsa_sparse_prefill import MIN_START
+
+        threshold, self._sparse_prefill_threshold = self._sparse_prefill_threshold, MIN_START
+        try:
+            for bucket in (128, 256, 512, 1024, 1280, 1536, 1792, 2048):
+                for tokens in (bucket, bucket - 1):
+                    if MIN_START + tokens > self.args.max_seq_len:
+                        continue
+                    self.reset()
+                    if mtp is not None:
+                        mtp.reset()
+                    self.seq_pos = self._qsa_index_upto = MIN_START
+                    self.prefill(torch.ones((1, MIN_START + tokens), dtype=torch.long), mtp=mtp, start_pos=MIN_START)
+            ttnn.synchronize_device(self.device)
+        finally:
+            self._sparse_prefill_threshold = threshold
+            self.reset()
+        return True
 
     def _chunk_is_sparse(self, pos0: int, pos1: int) -> bool:
         """The one rule for sparse chunks; also keys the compiled prefill buckets. Chunks from the first image or video token

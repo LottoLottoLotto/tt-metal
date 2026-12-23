@@ -31,7 +31,7 @@ def supported(device, q, k_cache, v_cache, page_table) -> bool:
 
 
 MIN_START = 4096           # tokens before the first sparse chunk: 1,024 complete groups for the candidate topk
-L1_NEED = 1_010_000        # bytes per core: circular buffers of the largest program here, rounded up
+L1_NEED = 990_000          # bytes per core: circular buffers of the largest program here (988,160), rounded up
 COUNTS = {}                # per layer and chunk: "sparse", or the reason for running dense
 
 
@@ -53,11 +53,12 @@ def why_dense(q, k_cache, v_cache, page_table, pos0: int):
 
 
 def memory_ok(device, max_tokens: int):
-    """Startup check, after all persistent buffers exist: (fits, L1 bytes free per core, DRAM bytes free per bank)."""
+    """Startup check, after the persistent buffers exist: (fits, L1 bytes free per core, DRAM bytes free per bank)."""
     free = [ttnn.device.get_memory_view(device, t).largest_contiguous_bytes_free_per_bank for t in (ttnn.BufferType.L1, ttnn.BufferType.DRAM)]
     cols = ((max_tokens // 4 + 511) // 512) * 512
     need_dram = 2048 * cols * 6 // 8 + (16 << 20)       # FP32 + BF16 scores, plus candidates, unions and states
-    return free[0] >= L1_NEED and free[1] >= need_dram, free[0], free[1]
+    # Decided before the decode traces are captured: 64 KB of L1 per core and 64 MB of DRAM stay free for their buffers.
+    return free[0] >= L1_NEED + (64 << 10) and free[1] >= need_dram + (8 << 20), free[0], free[1]
 
 
 def _acc(*ts):
