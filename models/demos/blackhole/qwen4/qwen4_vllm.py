@@ -670,6 +670,17 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                             model.verify_two_step_sampled(tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False)
                 model.reset()
                 self.mtp.reset()
+            if self.sampled_mtp_available():
+                from models.demos.blackhole.qwen4.sampled_mtp import SamplingSpec
+
+                # The host sampler at the dense size. Last in this phase, so that no buffer above moves.
+                w_spec = SamplingSpec(temperature=0.7, top_k=0, top_p=0.95, seed=0)
+                q_ids_w = torch.tensor([draft0], dtype=torch.int64)
+                q_probs_w = torch.ones(1, dtype=torch.float32)
+                _ = model.prefill(dummy_ids, mtp=self.mtp)
+                model.verify_two_step_sampled(tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False)
+                model.reset()
+                self.mtp.reset()
             self._mtp_compiled = True
             logger.info("[Qwen4 vLLM] MTP-1 Phase-1 eager + prefill buckets compiled")
 
