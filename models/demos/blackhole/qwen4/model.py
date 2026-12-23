@@ -175,7 +175,7 @@ class Qwen4Transformer:
         self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0")) if self._qsa_enabled else 0
         self._sparse_prefill_fits = None
         self._sparse_prefill_defer = False   # serving: decide at the end of warm-up, not in its first prefill
-        self._prefill_text = True
+        self._first_mm_pos = 0               # position of the first image or video token of the prompt in prefill()
         self._qsa_index_upto = 0             # tokens covered by index keys that PREFILL wrote; -1 = no index from token 0
         self._qsa_write_index = False        # this prefill writes index keys (decode only does so when _qsa_active())
         self._qsa_index_active = (self._qsa_enabled and not self._qsa_lazy)
@@ -640,7 +640,6 @@ class Qwen4Transformer:
                 ttnn.copy_host_to_device_tensor(z_rec, rec)
                 layer.attention.set_external_state(rec, conv)
         self._qsa_index_upto = 0
-        self._prefill_text = True
         if self._qsa_enabled:
             self._qsa_index_active = (not self._qsa_lazy)
             z_ring = torch.zeros((4, 128), dtype=torch.bfloat16)
@@ -686,7 +685,6 @@ class Qwen4Transformer:
             "gdn_rec": gdn_rec,
             "gdn_conv": conv_cpu,
             "ple_snap": ple_snap,
-            "prefill_text": self._prefill_text,
             "ple_ctx": ple_ctx,
             "rope_delta": int(getattr(self.rope, "rope_delta", 0)),
             "qsa_rings": qsa_rings,
@@ -699,7 +697,6 @@ class Qwen4Transformer:
         self.rope._req_cos = None
         self.rope._req_sin = None
         self.rope.rope_delta = int(payload.get("rope_delta", 0))
-        self._prefill_text = bool(payload.get("prefill_text", True))
         if self.ple_table is not None and payload.get("ple_ctx") is not None:
             self.ple_table.set_context(payload["ple_ctx"], slot=0)
         for layer in self.layers:
@@ -771,22 +768,24 @@ class Qwen4Transformer:
         print(f"[Qwen4] sparse prefill {'on' if ok else 'OFF, not enough memory'}: free L1 {l1} B/core, DRAM {dram} B/bank", flush=True)
 
     def _chunk_is_sparse(self, pos0: int, pos1: int) -> bool:
-        """The one rule for sparse chunks; also keys the compiled prefill buckets. _prefill_text is set by prefill()."""
+        """The one rule for sparse chunks; also keys the compiled prefill buckets. Index keys use plain text positions, which hold
+        up to the first image or video token. Deciding by that position, not per request, keeps a prompt that resumes from
+        its text part equal to a cold run."""
         from models.demos.blackhole.qwen4.qsa_sparse_prefill import MIN_START
         return bool(
             self._qsa_write_index
             and self._sparse_prefill_fits
             and 0 < self._sparse_prefill_threshold < pos1
             and pos0 >= MIN_START
-            and self._prefill_text       # index keys use plain text positions, so M-RoPE requests stay dense
+            and pos1 <= self._first_mm_pos
         )
 
     def qsa_index_flags(self) -> tuple:
         """Index state of the live sequence, kept per slot when chunks of several requests interleave."""
-        return self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto, self._prefill_text
+        return self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto
 
     def set_qsa_index_flags(self, flags: tuple) -> None:
-        self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto, self._prefill_text = flags
+        self._qsa_index_active, self._qsa_write_index, self._qsa_index_upto = flags
 
     def _qsa_index_complete(self, pos: int) -> bool:
         """True if index keys exist for all complete groups before pos. Decode below the switch writes none, so after
@@ -891,15 +890,9 @@ class Qwen4Transformer:
         else:
             _bucket_key = ((_tail_rem + 31) // 32) * 32
         # A sparse tail chunk compiles other programs than a dense one of the same size.
-        if start_pos == 0 and not keep_staged_rope:
-            self._prefill_text = image_grid_thw is None and video_grid_thw is None
-        else:
-            # The sequence so far counts too: an image can leave rope_delta at 0.
-            self._prefill_text = bool(
-                self._prefill_text
-                and getattr(self.rope, "_req_cos", None) is None
-                and int(getattr(self.rope, "rope_delta", 0)) == 0
-            )
+        if self._qsa_write_index:
+            mm = (input_ids[0] == int(getattr(self.args, "image_token_id", 248056))) | (input_ids[0] == int(getattr(self.args, "video_token_id", 248057)))
+            self._first_mm_pos = int(mm.nonzero()[0]) if bool(mm.any()) else T
         _bucket_entry = (_bucket_key, bool(self._qsa_write_index)) + (("sparse",) if self._chunk_is_sparse(T - _tail_rem, T) else ())
         _unseen_bucket = _bucket_entry not in _seen_buckets
         _has_b2_mtp = getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None
