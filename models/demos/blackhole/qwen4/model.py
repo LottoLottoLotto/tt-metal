@@ -765,7 +765,12 @@ class Qwen4Transformer:
         from models.demos.blackhole.qwen4.qsa_sparse_prefill import memory_ok
         ok, l1, dram = memory_ok(self.device, int(self.args.max_seq_len))
         self._sparse_prefill_fits, self._sparse_prefill_defer = ok, False
-        print(f"[Qwen4] sparse prefill {'on' if ok else 'OFF, not enough memory'}: free L1 {l1} B/core, DRAM {dram} B/bank", flush=True)
+        room = f"free L1 {l1} B/core, DRAM {dram} B/bank"
+        if ok:
+            print(f"[Qwen4] sparse prefill on: {room}", flush=True)
+        else:
+            from loguru import logger
+            logger.warning(f"[Qwen4] SPARSE_PREFILL_OFF: not enough memory, all prompts run dense ({room})")
 
     def _chunk_is_sparse(self, pos0: int, pos1: int) -> bool:
         """The one rule for sparse chunks; also keys the compiled prefill buckets. Index keys use plain text positions, which hold
