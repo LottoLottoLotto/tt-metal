@@ -367,8 +367,8 @@ class Qwen4MTPDrafter:
         attn_in_4d, attn_inj = self.layer.attn_hc.mix(hyper_x)
         qsa_hook = None
         if getattr(self.layer, "qsa_indexer", None) is not None and qsa_decode_ctx is not None:
-            cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
-            self.layer.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
+            cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
+            self.layer.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
             if use_sparse:
                 def _qsa_hook(kc, vc, _idx=self.layer.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
                     _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)

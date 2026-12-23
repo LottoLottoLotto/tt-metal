@@ -243,8 +243,11 @@ class Qwen4QSAIndexer:
         T_actual: int,
         slot_id: int = 0,
         shared: Qwen4QSASharedScratch | None = None,
+        rope_row0: int | None = None,
     ):
-        """Project indexer K for a prefill chunk and write exact FP8-E4M3fn-quantized groups to paged_idx_k_cache."""
+        """Project indexer K for a prefill chunk and write exact FP8-E4M3fn-quantized groups to paged_idx_k_cache.
+        rope_row0: row of cos_dev/sin_dev for the chunk's first token; None = chunk_start_pos (plain text)."""
+        rope_row0 = chunk_start_pos if rope_row0 is None else int(rope_row0)
         assert self.paged_idx_k_cache is not None, "paged_idx_k_cache not allocated"
         assert chunk_start_pos % 4 == 0, f"chunk_start_pos={chunk_start_pos} must be 4-aligned"
         k_tile = ttnn.matmul(
@@ -260,7 +263,7 @@ class Qwen4QSAIndexer:
 
         # Exact 220-worker dual-RISC soft-float kernel is default (512.0/512 top-512 vs CPU ref);
         # TRISC-FPU path failed the top-512 overlap check (506.3/498 at 126K) so keep disabled by default.
-        if shared is not None and n_groups >= 8 and os.environ.get("QWEN4_QSA_PF_FPU", "0") == "1":
+        if shared is not None and n_groups >= 8 and rope_row0 == chunk_start_pos and os.environ.get("QWEN4_QSA_PF_FPU", "0") == "1":
             n_tr = (n_groups + 7) // 8
             used = max(1, min(grid.x * grid.y, n_tr))
             ckey = (used, max_pages)
@@ -354,12 +357,12 @@ class Qwen4QSAIndexer:
         for i in range(used):
             w_br = i * 2
             cnt_br = base + (1 if w_br < rem else 0)
-            rt_br.append((coords[i], addrs + [cur, cur + cnt_br, n_groups, chunk_start_pos, T_actual, slot_id, w_br]))
+            rt_br.append((coords[i], addrs + [cur, cur + cnt_br, n_groups, chunk_start_pos, T_actual, slot_id, w_br, rope_row0]))
             cur += cnt_br
 
             w_nc = i * 2 + 1
             cnt_nc = base + (1 if w_nc < rem else 0)
-            rt_nc.append((coords[i], addrs + [cur, cur + cnt_nc, n_groups, chunk_start_pos, T_actual, slot_id, w_nc]))
+            rt_nc.append((coords[i], addrs + [cur, cur + cnt_nc, n_groups, chunk_start_pos, T_actual, slot_id, w_nc, rope_row0]))
             cur += cnt_nc
 
         k_br = ttnn.KernelDescriptor(
@@ -387,12 +390,14 @@ class Qwen4QSAIndexer:
         sin_dev: ttnn.Tensor,
         page_table: ttnn.Tensor,
         pos_tensor: ttnn.Tensor,
+        rope_pos_tensor: ttnn.Tensor,
         shared: Qwen4QSASharedScratch,
         M: int = 1,
         slot_ids: ttnn.Tensor | None = None,
         compute_q: bool = True,
     ):
         """Compute Q_idx (when compute_q=True), update raw_k_ring, and write completed 4-tok group.
+        pos_tensor: cache positions (addresses, ring, visibility); rope_pos_tensor: the same rows + the request's M-RoPE delta.
         When compute_q=False (bypass mode < threshold): uses 5x smaller w_k_tt + 1 core (~20 us/layer!)."""
         if compute_q:
             qk = ttnn.matmul(
@@ -421,13 +426,13 @@ class Qwen4QSAIndexer:
         grid = self.device.compute_with_storage_grid_size()
         coords = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][: len(roles)]
         cset = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
-        work_bytes = 256 + 64 * 3 + 128 * 2 + 512 + 256 + 1024 + max_pages * 4 + 512
+        work_bytes = 256 + 64 * 4 + 128 * 2 + 512 + 256 + 1024 + max_pages * 4 + 512
         cb0 = ttnn.CBDescriptor(total_size=work_bytes, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, work_bytes)])
         cb1 = ttnn.CBDescriptor(total_size=4 * 2048, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.bfloat16, 2048)])
         tensors = [
             qk, self.q_norm_w, self.k_norm_w, cos_dev, sin_dev,
             page_table, pos_tensor, slots_tt, shared.q_idx_tile,
-            self.raw_k_ring, self.paged_idx_k_cache, spos_tt,
+            self.raw_k_ring, self.paged_idx_k_cache, spos_tt, rope_pos_tensor,
         ]
         ct = [0, 1, M, max_pages, k_tile_base]
         for t in tensors:

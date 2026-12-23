@@ -71,6 +71,7 @@ void kernel_main() {
     constexpr auto ring_args = TensorAccessorArgs<qout_args.next_compile_time_args_offset()>();
     constexpr auto cache_args = TensorAccessorArgs<ring_args.next_compile_time_args_offset()>();
     constexpr auto spos_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
+    constexpr auto rpos_args = TensorAccessorArgs<spos_args.next_compile_time_args_offset()>();
 
     const auto qk_acc = TensorAccessor(qk_args, get_arg_val<uint32_t>(0));
     const auto qw_acc = TensorAccessor(qw_args, get_arg_val<uint32_t>(1));
@@ -84,14 +85,16 @@ void kernel_main() {
     const auto ring_acc = TensorAccessor(ring_args, get_arg_val<uint32_t>(9));
     const auto cache_acc = TensorAccessor(cache_args, get_arg_val<uint32_t>(10));
     const auto spos_acc = TensorAccessor(spos_args, get_arg_val<uint32_t>(11));
-    const uint32_t role_id = get_arg_val<uint32_t>(12); // 0 .. M*4-1 = Q head (r=role/4, h=role%4); M*4 = K ring
+    const auto rpos_acc = TensorAccessor(rpos_args, get_arg_val<uint32_t>(12));
+    const uint32_t role_id = get_arg_val<uint32_t>(13); // 0 .. M*4-1 = Q head (r=role/4, h=role%4); M*4 = K ring
 
     uint32_t w_l1 = get_write_ptr(cb_work);
     uint32_t normw_l1 = w_l1;                  // 256 B
     uint32_t pos_l1 = normw_l1 + 256u;         // 64 B
     uint32_t slot_l1 = pos_l1 + 64u;           // 64 B
     uint32_t spos_l1 = slot_l1 + 64u;          // 64 B
-    uint32_t cos_l1 = spos_l1 + 64u;           // 128 B
+    uint32_t rpos_l1 = spos_l1 + 64u;          // 64 B: RoPE position per row (cache position + the request's M-RoPE delta)
+    uint32_t cos_l1 = rpos_l1 + 64u;           // 128 B
     uint32_t sin_l1 = cos_l1 + 128u;           // 128 B
     uint32_t lut_l1 = sin_l1 + 128u;           // 512 B
     uint32_t row_out_l1 = lut_l1 + 512u;       // 256 B (128 BF16)
@@ -110,6 +113,7 @@ void kernel_main() {
 
         noc_async_read_page(0, qw_acc, normw_l1);
         noc_async_read_page(0, pos_acc, pos_l1);
+        noc_async_read_page(0, rpos_acc, rpos_l1);
         for (uint32_t dt = 0; dt < 4u; ++dt) {
             noc_async_read_page(h * 4u + dt, qk_acc, tiles_l1 + dt * 2048u);
         }
@@ -117,9 +121,9 @@ void kernel_main() {
 
         const int32_t pos_i = reinterpret_cast<const int32_t*>(pos_l1)[r];
         if (pos_i < 0) return;
-        const uint32_t pos = static_cast<uint32_t>(pos_i);
-        noc_async_read_page(pos, cos_acc, cos_l1);
-        noc_async_read_page(pos, sin_acc, sin_l1);
+        const uint32_t rpos = reinterpret_cast<const uint32_t*>(rpos_l1)[r];
+        noc_async_read_page(rpos, cos_acc, cos_l1);
+        noc_async_read_page(rpos, sin_acc, sin_l1);
         noc_async_read_barrier();
 
         uint16_t q_raw[128];
@@ -173,6 +177,7 @@ void kernel_main() {
     // ---- K-ring + scratch_pos worker (role_id == M*4) ----
     noc_async_read_page(0, kw_acc, normw_l1);
     noc_async_read_page(0, pos_acc, pos_l1);
+    noc_async_read_page(0, rpos_acc, rpos_l1);
     noc_async_read_page(0, slot_acc, slot_l1);
     for (uint32_t dt = 0; dt < 4u; ++dt) {
         noc_async_read_page(k_tile_base + dt, qk_acc, tiles_l1 + dt * 2048u);
@@ -181,6 +186,7 @@ void kernel_main() {
 
     const uint16_t* kw_u16 = reinterpret_cast<const uint16_t*>(normw_l1);
     const int32_t* pos_ptr = reinterpret_cast<const int32_t*>(pos_l1);
+    const uint32_t* rpos_ptr = reinterpret_cast<const uint32_t*>(rpos_l1);
     const int32_t* slot_ptr = reinterpret_cast<const int32_t*>(slot_l1);
     int32_t* spos_ptr = reinterpret_cast<int32_t*>(spos_l1);
 
@@ -196,7 +202,8 @@ void kernel_main() {
         uint32_t pos = static_cast<uint32_t>(pos_i);
         uint32_t slot = static_cast<uint32_t>(slot_ptr[r]);
         uint32_t tail = (pos + 1u) & 3u;
-        spos_ptr[r] = (pos >= 2052u) ? static_cast<int32_t>(2048u + tail - 1u) : pos_i;
+        // From 2051 on there are more than 512 complete groups: the gather holds 512 groups + the 0..3 tail tokens.
+        spos_ptr[r] = (pos >= 2051u) ? static_cast<int32_t>(2048u + tail - 1u) : pos_i;
 
         extract_tile_row_128(tiles_l1, r, k_row_out);
         uint32_t ring_idx = pos & 3u;
@@ -208,8 +215,10 @@ void kernel_main() {
             noc_async_read_page(slot * 4u + 1u, ring_acc, ring_l1 + 256u);
             noc_async_read_page(slot * 4u + 2u, ring_acc, ring_l1 + 512u);
             noc_async_read_page(slot * 4u + 3u, ring_acc, ring_l1 + 768u);
-            noc_async_read_page(pos - 3u, cos_acc, cos_l1);
-            noc_async_read_page(pos - 3u, sin_acc, sin_l1);
+            // The group's first token is text (a chat prompt ends with 3+ text tokens), so its row is 3 below this one.
+            const uint32_t k_row = rpos_ptr[r] >= 3u ? rpos_ptr[r] - 3u : 0u;  // never wrap into a wild DRAM read
+            noc_async_read_page(k_row, cos_acc, cos_l1);
+            noc_async_read_page(k_row, sin_acc, sin_l1);
             read_pt_row_chunked(r, pt_acc, pt_l1, max_pages);
             noc_async_read_barrier();
 
