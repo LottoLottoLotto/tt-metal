@@ -163,19 +163,19 @@ class GroupedMoE:
         slices = -(-(self.num_experts + 1) // slice_experts)
         table = slices * slice_experts * 4
         columns = self.num_experts // 32 + 1
-        shared = (32 * 64 + 4 * table + (tile_rows + 1) * slice_experts * 4 + 32 * self.selected * 16
-                  + int(meta.shape[-1]) * 4)
-        tiles = columns * (2048 + 64)
+        # Same layout as in route.cpp: records, row buffers, flags, tables, gathered slices, map cells, meta page.
+        shared = (32 * 64 + 5 * columns * 64 + 64 + 4 * table + (tile_rows + 1) * slice_experts * 4
+                  + 32 * self.selected * 16 + int(meta.shape[-1]) * 4)
         scratch = lambda index, size: lambda cs: _scratch_cb(cs, index, (size + 63) // 64 * 64)
         addresses = [t.buffer_address() for t in (logits, group_map, meta)]
         physical = [self.device.worker_core_from_logical_core(c) for c in routers]
         args = lambda i: [*addresses, i]
         kernels, cbs = self._program(
-            "route.cpp", routers, [scratch(0, shared), scratch(1, tiles), scratch(2, tiles), scratch(3, 64)],
+            "route.cpp", routers, [scratch(0, shared), self._tile_cb(1, ttnn.bfloat16, _BF16, columns)],
             (logits, group_map, meta),
             [("num_logits", self.num_experts), ("top_k", self.top_k), ("shared_slot", self.shared_slot),
              ("tokens", tokens), ("slice", slice_experts), ("meta_words", int(meta.shape[-1]))],
-            ncrisc=args, brisc=args, common=[int(c.x) | (int(c.y) << 16) for c in physical])
+            ncrisc=args, brisc=args, trisc=args, common=[int(c.x) | (int(c.y) << 16) for c in physical])
         route_set = _row_ranges(routers)
         args = lambda i: [x.buffer_address(), rows.buffer_address(), i, len(spare)]
         untilize, untilize_cbs = self._program(

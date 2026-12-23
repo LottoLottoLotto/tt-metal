@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: © 2026 Lottolabs
 // SPDX-License-Identifier: Apache-2.0
 // Prefill routing in one program: token top-k, expert histogram, group prefix sum and group map.
-// Core t owns tile row t. NCRISC routes its rows 16..31, BRISC rows 0..15 and everything after:
+// Core t owns tile row t. Its five RISC-Vs share the 32 token rows, then BRISC does everything else:
 //   1. BRISC histograms the 32 rows and sends slice s of the histogram to core s (`slice` experts each).
 //   2. Core s turns its slice into per-tile-row cursors (sent back) and expert totals (sent to core 0).
 //   3. Core 0 derives the first group of every expert, writes the meta page and sends the starts to all.
@@ -11,74 +11,114 @@
 // grouped_routing_prefix.cpp; page formats are in batches.hpp.
 #include <cstdint>
 #include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
-#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
+#if defined(COMPILE_FOR_TRISC)
+#include "api/compute/common.h"
+#include "api/compute/cb_api.h"
+#else
 #include "api/dataflow/dataflow_api.h"
-#include "models/common/modules/moe/kernels/routing_math.hpp"
 #endif
+#include "models/common/modules/moe/kernels/routing_math.hpp"
+
+constexpr uint32_t num_logits = get_named_compile_time_arg_val("num_logits");
+constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
+constexpr uint32_t shared_slot = get_named_compile_time_arg_val("shared_slot");
+constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
+constexpr uint32_t slice = get_named_compile_time_arg_val("slice");  // experts per slice, multiple of 4
+constexpr uint32_t meta_words = get_named_compile_time_arg_val("meta_words");
+constexpr uint32_t columns = num_logits / 32 + 1;
+constexpr uint32_t experts = num_logits + 1;  // the shared expert is the last one
+constexpr uint32_t slices = (experts + slice - 1) / slice;
+constexpr uint32_t selected = top_k + 1;
+constexpr uint32_t cores = (tokens + 31) / 32;
+static_assert(slice % 4 == 0 && slices <= cores && selected <= 16 && tokens <= 4096);
+constexpr uint32_t cb_shared = 0, cb_logits = 1;
+
+// Shared scratch: [32][16] record words (expert | weight << 16), then one row buffer and one done flag per helper.
+constexpr uint32_t records_bytes = 32 * 64, row_bytes = columns * 64, workers = 5;
+constexpr uint32_t flags_offset = records_bytes + workers * row_bytes;
+constexpr uint32_t tables_offset = flags_offset + 64;
+
+// BRISC has the rest of the work to do and takes fewer rows; helpers 0..3 are NCRISC and the three TRISCs.
+constexpr uint32_t brisc_rows = 4;
+constexpr uint32_t owner_of(uint32_t r) { return r < brisc_rows ? workers - 1 : (r - brisc_rows) % (workers - 1); }
+
+inline void route_rows(uint32_t id, uint32_t logits, uint32_t scratch, uint32_t valid) {
+    const uint32_t row_addr = scratch + records_bytes + id * row_bytes;
+    auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(logits);
+    auto* row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
+    for (uint32_t r = 0; r < valid; ++r) {
+        if (owner_of(r) != id) continue;
+        for (uint32_t c = 0; c < columns; ++c) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t src = c * 512 + (r / 16) * 256 + h * 128 + (r % 16) * 8;
+                for (uint32_t j = 0; j < 8; ++j) row[c * 16 + h * 8 + j] = tile[src + j];
+            }
+        }
+        uint32_t ids[top_k];
+        uint16_t weights[top_k];
+        uint16_t shared_weight = 0;
+        route<num_logits, top_k, true>(row_addr, ids, weights, shared_weight);
+        auto* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + r * 64);
+        for (uint32_t k = 0; k < top_k; ++k) rec[k] = ids[k] | (uint32_t(weights[k]) << 16);
+        rec[top_k] = num_logits | (uint32_t(shared_weight) << 16);
+        (void)rec[top_k];
+    }
+    if (id + 1 < workers) {
+        auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + flags_offset) + id;
+        *flag = 1;
+        (void)*flag;
+    }
+}
 
 void kernel_main() {
-#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
-    constexpr uint32_t num_logits = get_named_compile_time_arg_val("num_logits");
-    constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
-    constexpr uint32_t shared_slot = get_named_compile_time_arg_val("shared_slot");
-    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
-    constexpr uint32_t slice = get_named_compile_time_arg_val("slice");  // experts per slice, multiple of 4
-    constexpr uint32_t meta_words = get_named_compile_time_arg_val("meta_words");
-    constexpr uint32_t columns = num_logits / 32 + 1;
-    constexpr uint32_t experts = num_logits + 1;  // the shared expert is the last one
-    constexpr uint32_t slices = (experts + slice - 1) / slice;
-    constexpr uint32_t selected = top_k + 1;
-    constexpr uint32_t cores = (tokens + 31) / 32;
-    static_assert(slice % 4 == 0 && slices <= cores && selected <= 16 && tokens <= 4096);
-    constexpr uint32_t cb_shared = 0, cb_half = 3;
-
+    const uint32_t me = get_arg_val<uint32_t>(3);
+    const uint32_t valid = tokens - me * 32 < 32 ? tokens - me * 32 : 32;
+#if defined(COMPILE_FOR_TRISC)
+#if defined(TRISC_UNPACK)
+    cb_wait_front(cb_logits, columns);
+    const uint32_t logits = get_local_cb_interface(cb_logits).fifo_rd_ptr << 4;
+    const uint32_t scratch = get_local_cb_interface(cb_shared).fifo_rd_ptr << 4;
+    for (const auto thread : {ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
+        ckernel::mailbox_write(thread, logits);
+        ckernel::mailbox_write(thread, scratch);
+    }
+    constexpr uint32_t id = 1;
+#else
+    const uint32_t logits = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+    const uint32_t scratch = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+#if defined(TRISC_MATH)
+    constexpr uint32_t id = 2;
+#else
+    constexpr uint32_t id = 3;
+#endif
+#endif
+    invalidate_l1_cache();
+    route_rows(id, logits, scratch, valid);
+#elif defined(COMPILE_FOR_NCRISC)
+    cb_wait_front(cb_logits, columns);
+    invalidate_l1_cache();
+    route_rows(0, get_read_ptr(cb_logits), get_write_ptr(cb_shared), valid);
+#else
     constexpr auto logits_args = TensorAccessorArgs<0>();
     constexpr auto map_args = TensorAccessorArgs<logits_args.next_compile_time_args_offset()>();
     constexpr auto meta_args = TensorAccessorArgs<map_args.next_compile_time_args_offset()>();
-    const auto logits = TensorAccessor(logits_args, get_arg_val<uint32_t>(0), 2048);
-    const uint32_t me = get_arg_val<uint32_t>(3);
-
-    const uint32_t valid = tokens - me * 32 < 32 ? tokens - me * 32 : 32;
-    const uint32_t rec_base = get_write_ptr(cb_shared);  // [32][16] words: expert | weight << 16
-#if defined(COMPILE_FOR_BRISC)
-    constexpr uint32_t cb_tiles = 1, r_begin = 0, r_limit = 16;
-#else
-    constexpr uint32_t cb_tiles = 2, r_begin = 16, r_limit = 32;
-#endif
-    const uint32_t r_end = valid < r_limit ? valid : r_limit;
+    const uint32_t rec_base = get_write_ptr(cb_shared);
+    auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_base + flags_offset);
+    for (uint32_t i = 0; i + 1 < workers; ++i) done[i] = 0;  // before the helpers can see the logits
+    (void)done[workers - 2];
     {
-        const uint32_t scratch = get_write_ptr(cb_tiles);
-        const uint32_t row_addr = scratch + columns * 2048;
-        auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-        auto* row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
-        if (r_begin < r_end) {
-            for (uint32_t c = 0; c < columns; ++c) {
-                noc_async_read(get_noc_addr(me * columns + c, logits), scratch + c * 2048, 2048);
-            }
-            noc_async_read_barrier();
+        const auto logits = TensorAccessor(logits_args, get_arg_val<uint32_t>(0), 2048);
+        cb_reserve_back(cb_logits, columns);
+        const uint32_t dst = get_write_ptr(cb_logits);
+        for (uint32_t c = 0; c < columns; ++c) {
+            noc_async_read(get_noc_addr(me * columns + c, logits), dst + c * 2048, 2048);
         }
-        for (uint32_t r = r_begin; r < r_end; ++r) {
-            for (uint32_t c = 0; c < columns; ++c) {
-                for (uint32_t h = 0; h < 2; ++h) {
-                    const uint32_t src = c * 512 + (r / 16) * 256 + h * 128 + (r % 16) * 8;
-                    for (uint32_t j = 0; j < 8; ++j) row[c * 16 + h * 8 + j] = tile[src + j];
-                }
-            }
-            uint32_t ids[top_k];
-            uint16_t weights[top_k];
-            uint16_t shared_weight = 0;
-            route<num_logits, top_k, true>(row_addr, ids, weights, shared_weight);
-            auto* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_base + r * 64);
-            for (uint32_t k = 0; k < top_k; ++k) rec[k] = ids[k] | (uint32_t(weights[k]) << 16);
-            rec[top_k] = num_logits | (uint32_t(shared_weight) << 16);
-        }
+        noc_async_read_barrier();
+        cb_push_back(cb_logits, columns);
+        route_rows(workers - 1, dst, rec_base, valid);
     }
-#if defined(COMPILE_FOR_NCRISC)
-    cb_reserve_back(cb_half, 1);
-    cb_push_back(cb_half, 1);
-#else
     constexpr uint32_t table_bytes = slices * slice * 4, slice_bytes = slice * 4;
-    const uint32_t hist_base = rec_base + 32 * 64;
+    const uint32_t hist_base = rec_base + tables_offset;
     const uint32_t cursor_base = hist_base + table_bytes;    // filled by the slice owners
     const uint32_t starts_base = cursor_base + table_bytes;  // filled by core 0
     const uint32_t gather_base = starts_base + table_bytes;  // slice owner: [cores][slice]
@@ -102,7 +142,7 @@ void kernel_main() {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(semaphore), value);
     };
 
-    cb_wait_front(cb_half, 1);
+    for (uint32_t i = 0; i + 1 < workers; ++i) wait_for(rec_base + flags_offset + i * 4, 1);
     invalidate_l1_cache();
 
     // 1. Histogram, sliced over the owners.
@@ -184,6 +224,5 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
-#endif
 #endif
 }
