@@ -104,3 +104,54 @@ def _make_program(device_key, tokens, placements, addresses):
             "worker", [(core, i) for i, core in enumerate(core_list)], 1)],
     )
     return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
+
+
+def fir_mac_silu_split(x_padded, tokens, taps, memory_config=None):
+    """Fused K=4 FIR + SiLU + Q(2048)/K(2048)/V(4096) split on 110 cores (eliminates silu + 3x slice)."""
+    if not supports(x_padded, tokens, taps):
+        raise ValueError("unsupported fused FIR shape/layout/dtype")
+    mc = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
+    if x_padded.layout != ttnn.TILE_LAYOUT:
+        x_padded = ttnn.to_layout(x_padded, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    dev = x_padded.device()
+    q_out = ttnn.empty((1, tokens, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
+    k_out = ttnn.empty((1, tokens, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
+    v_out = ttnn.empty((1, tokens, 4096), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
+    tensors = [x_padded, *taps, q_out, k_out, v_out]
+    placements = tuple(int(t.memory_config().buffer_type == ttnn.BufferType.DRAM) for t in tensors[:6])
+    addresses = tuple(int(t.buffer_address()) for t in tensors)
+    program = _make_split_silu_program(id(dev), tokens, placements, addresses)
+    ttnn.generic_op(tensors, program)
+    return q_out, k_out, v_out
+
+
+@lru_cache(maxsize=128)
+def _make_split_silu_program(device_key, tokens, placements, addresses):
+    workers = 110
+    core_list = [ttnn.CoreCoord(i % 11, i // 11) for i in range(workers)]
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))})
+    tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+    cbs = [ttnn.CBDescriptor(total_size=count * 2048, core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(index, ttnn.bfloat16, 2048, tile)])
+           for index, count in ((0, 1), (1, 1), (2, 3), (3, 3), (4, 1), (6, 1), (16, 4))]
+    compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False, fp32_dest_acc_en=False, dst_full_sync_en=False)
+    unpack = [ttnn.UnpackToDestMode.Default] * 64
+    unpack[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    unpack[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute.unpack_to_dest_mode.extend(unpack)
+    common = [("rows", tokens // 32), ("workers", workers)]
+    kernel = UnifiedKernelDescriptor(
+        kernel_source=_KERNEL, core_ranges=cores,
+        defines=[("FIR_SPLIT_SILU", "1")],
+        ncrisc_named_compile_time_args=common + [("input_dram", placements[0])]
+            + [(f"weight{k}_dram", placements[k + 1]) for k in range(4)],
+        brisc_named_compile_time_args=common + [("output_dram", placements[5])],
+        trisc_named_compile_time_args=common,
+        ncrisc_common_runtime_args=list(addresses[:5]),
+        brisc_common_runtime_args=list(addresses[5:8]),
+        trisc_compute_config=compute,
+        per_core_compile_time_descriptors=[PerCoreCompileTimeDescriptor(
+            "worker", [(core, i) for i, core in enumerate(core_list)], 1)],
+    )
+    return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])

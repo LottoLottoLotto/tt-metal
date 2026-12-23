@@ -864,40 +864,88 @@ def gated_deltanet_forward_ttnn(
         # Fused conv prefill on concatenated QKV
         elif T > 1 and fused_conv_weight_taps is not None:
             qkv = ttnn.to_layout(qkv, ttnn.TILE_LAYOUT)
-            qkv, new_fused_conv_state_raw = _causal_conv1d_fir(
-                qkv,
-                None,
-                None,
-                conv_kernel_size,
-                device,
-                memory_config=mc,
-                conv_state=fused_conv_state,
-                weight_taps=fused_conv_weight_taps,
-                bias_dev=fused_conv_bias_dev,
-                valid_len=valid_len,
-            )
-            # Split after conv
-            q = qkv[:, :, :q_dim]
-            k = qkv[:, :, q_dim : q_dim + k_dim]
-            v = qkv[:, :, q_dim + k_dim :]
-            q = ttnn.to_layout(q, ttnn.TILE_LAYOUT)
-            k = ttnn.to_layout(k, ttnn.TILE_LAYOUT)
-            v = ttnn.to_layout(v, ttnn.TILE_LAYOUT)
-            ttnn.deallocate(qkv)
-            # Per-stream conv states from fused state
-            D_total = (
-                q_dim + k_dim + (qkv_proj_weight.shape[-1] - q_dim - k_dim)
-                if hasattr(qkv_proj_weight, "shape")
-                else None
-            )
-            new_conv_q = new_fused_conv_state_raw[:, :, :q_dim]
-            new_conv_q = ttnn.to_layout(new_conv_q, ttnn.TILE_LAYOUT)
-            new_conv_k = new_fused_conv_state_raw[:, :, q_dim : q_dim + k_dim]
-            new_conv_k = ttnn.to_layout(new_conv_k, ttnn.TILE_LAYOUT)
-            new_conv_v = new_fused_conv_state_raw[:, :, q_dim + k_dim :]
-            new_conv_v = ttnn.to_layout(new_conv_v, ttnn.TILE_LAYOUT)
-            new_fused_conv_state = new_fused_conv_state_raw
-            _mega_extracted = False
+            if (
+                os.environ.get("QWEN4_FAST_GDN_FIR", "0").strip() == "1"
+                and fused_conv_bias_dev is None
+                and q_dim == 2048
+                and k_dim == 2048
+                and int(qkv.shape[-1]) == 8192
+                and T % 32 == 0
+                and 32 <= T <= 2048
+                and B == 1
+            ):
+                from .fused_fir import fir_mac_silu_split, supports as fir_supports
+                if fused_conv_state is not None:
+                    history_rows = ttnn.to_memory_config(fused_conv_state, ttnn.DRAM_MEMORY_CONFIG) if fused_conv_state.is_sharded() else fused_conv_state
+                    history = ttnn.to_layout(history_rows, qkv.layout, memory_config=mc)
+                    x_padded = ttnn.concat([history, qkv], dim=1, memory_config=mc)
+                    if history is not history_rows:
+                        ttnn.deallocate(history)
+                    if history_rows is not fused_conv_state:
+                        ttnn.deallocate(history_rows)
+                else:
+                    pad = ttnn.zeros([B, conv_kernel_size - 1, 8192], device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=mc)
+                    x_padded = ttnn.concat([pad, qkv], dim=1, memory_config=mc)
+                    ttnn.deallocate(pad)
+                ttnn.deallocate(qkv)
+                total_len = (conv_kernel_size - 1) + T
+                if valid_len is None:
+                    new_fused_conv_state_raw = x_padded[:, total_len - (conv_kernel_size - 1) :, :]
+                    new_fused_conv_state_raw = ttnn.to_layout(new_fused_conv_state_raw, ttnn.TILE_LAYOUT)
+                    new_fused_conv_state_raw = ttnn.to_memory_config(new_fused_conv_state_raw, ttnn.DRAM_MEMORY_CONFIG)
+                    fir_input = x_padded
+                else:
+                    sel = torch.zeros(B, conv_kernel_size - 1, total_len, dtype=torch.float32)
+                    for j in range(conv_kernel_size - 1):
+                        sel[:, j, valid_len + j] = 1.0
+                    sel_tt = ttnn.from_torch(sel, dtype=x_padded.dtype, layout=ttnn.TILE_LAYOUT, device=device)
+                    fir_input = ttnn.to_layout(x_padded, ttnn.TILE_LAYOUT)
+                    new_fused_conv_state_raw = ttnn.matmul(sel_tt, fir_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(sel_tt)
+                q, k, v = fir_mac_silu_split(fir_input, T, fused_conv_weight_taps, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(x_padded)
+                if fir_input is not x_padded:
+                    ttnn.deallocate(fir_input)
+                new_conv_q = None
+                new_conv_k = None
+                new_conv_v = None
+                new_fused_conv_state = new_fused_conv_state_raw
+                _mega_extracted = False
+            else:
+                qkv, new_fused_conv_state_raw = _causal_conv1d_fir(
+                    qkv,
+                    None,
+                    None,
+                    conv_kernel_size,
+                    device,
+                    memory_config=mc,
+                    conv_state=fused_conv_state,
+                    weight_taps=fused_conv_weight_taps,
+                    bias_dev=fused_conv_bias_dev,
+                    valid_len=valid_len,
+                )
+                # Split after conv
+                q = qkv[:, :, :q_dim]
+                k = qkv[:, :, q_dim : q_dim + k_dim]
+                v = qkv[:, :, q_dim + k_dim :]
+                q = ttnn.to_layout(q, ttnn.TILE_LAYOUT)
+                k = ttnn.to_layout(k, ttnn.TILE_LAYOUT)
+                v = ttnn.to_layout(v, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(qkv)
+                # Per-stream conv states from fused state
+                D_total = (
+                    q_dim + k_dim + (qkv_proj_weight.shape[-1] - q_dim - k_dim)
+                    if hasattr(qkv_proj_weight, "shape")
+                    else None
+                )
+                new_conv_q = new_fused_conv_state_raw[:, :, :q_dim]
+                new_conv_q = ttnn.to_layout(new_conv_q, ttnn.TILE_LAYOUT)
+                new_conv_k = new_fused_conv_state_raw[:, :, q_dim : q_dim + k_dim]
+                new_conv_k = ttnn.to_layout(new_conv_k, ttnn.TILE_LAYOUT)
+                new_conv_v = new_fused_conv_state_raw[:, :, q_dim + k_dim :]
+                new_conv_v = ttnn.to_layout(new_conv_v, ttnn.TILE_LAYOUT)
+                new_fused_conv_state = new_fused_conv_state_raw
+                _mega_extracted = False
         else:
             q = qkv[:, :, :q_dim]
             k = qkv[:, :, q_dim : q_dim + k_dim]

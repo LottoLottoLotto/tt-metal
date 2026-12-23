@@ -110,6 +110,31 @@ void kernel_main() {
         }
     }
 #elif defined(COMPILE_FOR_BRISC)
+#if defined(FIR_SPLIT_SILU) && FIR_SPLIT_SILU
+    const auto q_out = TensorAccessor(tensor_accessor::make_interleaved_dspec<
+        get_named_compile_time_arg_val("output_dram") == 1>(), get_common_arg_val<uint32_t>(0), bytes);
+    const auto k_out = TensorAccessor(tensor_accessor::make_interleaved_dspec<
+        get_named_compile_time_arg_val("output_dram") == 1>(), get_common_arg_val<uint32_t>(1), bytes);
+    const auto v_out = TensorAccessor(tensor_accessor::make_interleaved_dspec<
+        get_named_compile_time_arg_val("output_dram") == 1>(), get_common_arg_val<uint32_t>(2), bytes);
+    for (uint32_t col = worker; col < cols; col += workers) {
+        for (uint32_t row = 0; row < rows; ++row) {
+            cb_wait_front(out, 1);
+            uint64_t dst_addr;
+            if (col < 64u) {
+                dst_addr = q_out.get_noc_addr(row * 64u + col);
+            } else if (col < 128u) {
+                dst_addr = k_out.get_noc_addr(row * 64u + (col - 64u));
+            } else {
+                dst_addr = v_out.get_noc_addr(row * 128u + (col - 128u));
+            }
+            noc_async_write(get_read_ptr(out), dst_addr, bytes);
+            noc_async_writes_flushed();
+            cb_pop_front(out, 1);
+        }
+    }
+    noc_async_write_barrier();
+#else
     const auto output = TensorAccessor(tensor_accessor::make_interleaved_dspec<
         get_named_compile_time_arg_val("output_dram") == 1>(), get_common_arg_val<uint32_t>(0), bytes);
     for (uint32_t col = worker; col < cols; col += workers) {
@@ -120,6 +145,7 @@ void kernel_main() {
             cb_pop_front(out, 1);
         }
     }
+#endif
 #elif defined(COMPILE_FOR_TRISC)
     for (uint32_t col = worker; col < cols; col += workers) {
         cb_wait_front(wt0, 1);
@@ -148,6 +174,12 @@ void kernel_main() {
                 copy_tile(weights, tap, 2);
                 addcmul_tile_init();
                 addcmul_tile<DataFormat::Float16_b>(0, 1, 2, 0, 0x3f800000u);
+#if defined(FIR_SPLIT_SILU) && FIR_SPLIT_SILU
+                if (tap == 2) {
+                    silu_tile_init();
+                    silu_tile(0);
+                }
+#endif
                 // Consume the old BF16 accumulator before reserving its slot.
                 tile_regs_commit();
                 tile_regs_wait();
