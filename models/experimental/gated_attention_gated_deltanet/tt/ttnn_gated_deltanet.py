@@ -870,6 +870,18 @@ def gated_deltanet_forward_ttnn(
             new_conv_k = None
             new_conv_v = None
             _mega_extracted = False
+        elif (
+            mode == "chunk" and use_inplace_state and prefill_front.enabled("QWEN4_GDN_FIR_DIRECT")
+            and (q_dim, k_dim) == (2048, 2048)
+            and prefill_front.fir_direct_supported(
+                qkv, fused_conv_weight_taps, fused_conv_bias_dev, fused_conv_state, T)
+        ):
+            q, k, v = prefill_front.fir_direct(
+                qkv, fused_conv_weight_taps, fused_conv_state, T, T if valid_len is None else valid_len)
+            ttnn.deallocate(qkv)
+            new_conv_q = new_conv_k = new_conv_v = None
+            new_fused_conv_state = fused_conv_state  # already advanced in place
+            _mega_extracted = False
         # Fused conv prefill on concatenated QKV
         elif T > 1 and fused_conv_weight_taps is not None:
             qkv = ttnn.to_layout(qkv, ttnn.TILE_LAYOUT)
