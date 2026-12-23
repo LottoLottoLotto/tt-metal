@@ -833,6 +833,14 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 self.mtp_warmup(capture=True)
         if model._sparse_prefill_fits is None:  # no trace capture, so not decided yet
             model.decide_sparse_prefill()
+        if model._sparse_prefill_fits:
+            from models.demos.blackhole.qwen4.qsa_sparse_prefill import l1_need
+
+            l1 = int(ttnn.get_memory_view(model.device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
+            need = l1_need(int(model.args.max_seq_len))
+            (logger.info if l1 >= need else logger.warning)(
+                f"[Qwen4 vLLM] {'Sparse prefill L1 after trace capture' if l1 >= need else 'SPARSE_PREFILL_L1_SHORT'}: free {l1}, need {need} B/core"
+            )
         try:
             mv = ttnn.get_memory_view(model.device, ttnn.BufferType.DRAM)
             nb = int(mv.num_banks)
