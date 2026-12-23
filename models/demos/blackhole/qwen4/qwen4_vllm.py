@@ -668,6 +668,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                             w_spec = SamplingSpec(temperature=0.7, top_k=top_k, top_p=0.95, seed=0)
                             model.seq_pos = int(model._qsa_threshold)
                             model.verify_two_step_sampled(tok0, draft0, self.mtp, w_spec, q_ids_w, q_probs_w, use_trace=False)
+                    # Requests MTP does not serve (logprobs, logit_bias, structured output, ...) use the plain step.
+                    self._warm_plain_sparse_decode()
                 model.reset()
                 self.mtp.reset()
             if self.sampled_mtp_available():
@@ -734,6 +736,16 @@ class Qwen4ForCausalLM(SupportsMultiModal):
 
     def warmup_model_prefill(self, kv_cache=None, enable_trace: bool = False, *args, **kwargs):
         pass
+
+    def _warm_plain_sparse_decode(self) -> None:
+        """Run the trace body of the plain decode step once at the sparse switch, without capturing it, so that a later
+        capture finds its programs. use_trace=False takes another path that builds none of them. A second call would
+        capture, so a mode that already ran is left alone (vLLM runs the warm-up twice). The caller resets the model."""
+        model = self.model[0]
+        model._qsa_index_active = True
+        model.seq_pos = int(model._qsa_threshold)
+        if (False, model._qsa_trace_key(model.seq_pos)) not in (getattr(model, "_trace_warmed_modes", None) or ()):
+            model.decode_step(1, use_trace=True, return_token_only=False)
 
     def _warm_requests_before_capture(self) -> None:
         """Run every prefill bucket once more now that all persistent buffers exist, so no request builds a program.
@@ -806,14 +818,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                         ttnn.synchronize_device(model.device)
                 model.reset()
                 if model._qsa_decode_reachable:
-                    model._qsa_index_active = True
-                    model.seq_pos = int(model._qsa_threshold)
-                    _sp_key = model._qsa_trace_key(model.seq_pos)
-                    _ = model.decode_step(1, use_trace=False, return_token_only=False)
-                    tw = getattr(model, "_trace_warmed_modes", None)
-                    if tw is None:
-                        tw = model._trace_warmed_modes = set()
-                    tw.add((False, _sp_key))
+                    self._warm_plain_sparse_decode()
                 model.reset()
             logger.info("[Qwen4 vLLM] Plain prefill buckets warmed up before decode trace capture")
         if self.max_batch_size > 1:
