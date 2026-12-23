@@ -11,6 +11,7 @@ from models.common.modules.moe.tt_moe_local import TTLocalMoEDecode, TTLocalMoEG
 from models.common.modules.moe.batched_experts import BatchedExperts
 from models.common.modules.moe.selected_experts import BatchedTopKRouting
 from models.common.modules.moe.grouped_experts import GroupedExperts
+from models.common.modules.moe.grouped_moe import GroupedMoE, qwen4_fast_moe_prefill
 from models.common.modules.moe.grouped_routing import GroupedRouting, grouped_combine, prefill_valid_rows  # noqa: F401
 from models.demos.blackhole.qwen36.tt.weight_mapping import prepare_qwen35_moe_layer
 
@@ -90,6 +91,11 @@ class Qwen36MoE:
             hidden=self.experts.hidden_size, intermediate=self.experts.intermediate_size,
             stored_experts=self.experts.num_experts + 1,
         )
+        self._grouped_moe = GroupedMoE(
+            mesh_device, self.experts.gate_up, self.experts.down,
+            hidden=self.experts.hidden_size, intermediate=self.experts.intermediate_size,
+            num_experts=self.gate.num_experts, top_k=self.gate.top_k, shared_slot=self.experts.shared_slot,
+        )
         self._prefill_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True,
@@ -103,6 +109,15 @@ class Qwen36MoE:
             packed_input, self.gate.router, compute_kernel_config=self._prefill_compute,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        plan = None
+        if valid_rows is None and qwen4_fast_moe_prefill():
+            plan = self._grouped_moe.plan(packed_input, logits)
+        if plan is not None:
+            output = self._grouped_moe(packed_input, logits, plan)
+            if packed_input is not x:
+                ttnn.deallocate(packed_input)
+            ttnn.deallocate(logits)
+            return output
         packed = self._grouped_routing(packed_input, logits, valid_rows)
         if packed_input is not x:
             ttnn.deallocate(packed_input)
