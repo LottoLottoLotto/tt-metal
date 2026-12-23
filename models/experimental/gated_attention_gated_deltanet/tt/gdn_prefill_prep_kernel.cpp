@@ -5,7 +5,16 @@
 //  * each step runs for the whole batch, four tiles per DEST window;
 //  * the two 16x16 Horner inversions share one block-diagonal tile;
 //  * beta and g are read token-major (column h of tile c), so no head permute is needed;
-//  * all seven results of an item are 19 consecutive pages of one FLOAT32 tensor.
+//  * the seven results of an item go straight into the L1 ring of the core that scans its head (see below).
+//
+// Hand-off to gdn_prefill_scan_kernel.cpp. Producer p runs batches p, p + PRODUCERS, ...; batch = chunk * GROUPS + group,
+// so every producer works in chunk order. The seven hand-off CBs have the same address on every core of the program and
+// hold DEPTH chunks on the scan side; chunk c lives in slot c % DEPTH.
+//  * credit (semaphore 0, on the producer): two bits per batch of this producer, counting the scan cores of the batch
+//    that have freed slot c % DEPTH. The first DEPTH chunks need no credit.
+//  * valid (semaphore 1, on the scan core): four bits per slot, counting how often the slot has been filled.
+// Both only ever count up, in separate bit fields, by remote atomics; dispatch zeroes them before every launch.
+// A producer only waits for scan cores that wait for batches with lower numbers, so the chain cannot lock up.
 #include <cstdint>
 #include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_TRISC)
@@ -29,7 +38,10 @@ constexpr uint32_t q = 0, k = 1, v = 2, g = 3, beta = 4, eye = 5, tril = 6, ones
 constexpr uint32_t sq = 10, rs = 11, inv = 12, qn = 13, kn = 14, kbeta = 15, scratch = 16;
 constexpr uint32_t decay = 17, dexp = 18, dfac = 19, drow = 20, t1 = 21, t2 = 22, lmask = 23, nd = 24;
 constexpr uint32_t o_vbeta = 25, o_kd = 26, o_qdecay = 27, o_intra = 28, o_kdect = 29, o_dl = 30, o_tinv = 31;
-constexpr uint32_t kPages = 19;
+constexpr uint32_t kGroups = 32 / kBatch;  // batches per chunk
+constexpr uint32_t kProducers = get_named_compile_time_arg_val("producers");
+constexpr uint32_t kDepth = get_named_compile_time_arg_val("depth");
+constexpr uint32_t kBatches = get_named_compile_time_arg_val("chunks") * kGroups;
 }  // namespace gdn_prep
 
 #if defined(COMPILE_FOR_NCRISC)
@@ -283,12 +295,10 @@ void prep() {
 
 void kernel_main() {
     using namespace gdn_prep;
-    const uint32_t begin = get_arg_val<uint32_t>(0);  // items: value head * chunks + chunk; whole batches
-    const uint32_t end = get_arg_val<uint32_t>(1);
+    const uint32_t producer = get_arg_val<uint32_t>(0);
     [[maybe_unused]] constexpr uint32_t n = kBatch;
 #if defined(COMPILE_FOR_NCRISC)
     constexpr uint32_t bf16 = 2048, fp32 = 4096;
-    constexpr uint32_t chunks = get_named_compile_time_arg_val("chunks");
     const auto dram = tensor_accessor::make_interleaved_dspec<true>();
     const auto q_in = TensorAccessor(dram, get_common_arg_val<uint32_t>(0), bf16);
     const auto k_in = TensorAccessor(dram, get_common_arg_val<uint32_t>(1), bf16);
@@ -306,8 +316,10 @@ void kernel_main() {
     constant(mask_low, [](uint32_t i, uint32_t j) { return i >= 16 && j < 16; });
     cb_reserve_back(scratch, 1);
     const uint32_t g_tiles = get_write_ptr(scratch);
-    const uint32_t b_tiles = g_tiles + kBatch * fp32;
-    for (uint32_t item = begin; item < end; item += kBatch) {
+    const uint32_t b_tiles = g_tiles + fp32;
+    for (uint32_t batch = producer; batch < kBatches; batch += kProducers) {
+        const uint32_t chunk = batch / kGroups, first = chunk * 32;
+        const uint32_t valid = valid_len <= first ? 0 : valid_len - first < 32 ? valid_len - first : 32;
         const uint32_t cbs[3] = {q, k, v};
         uint32_t base[3];
         for (uint32_t s = 0; s < 3; ++s) {
@@ -317,9 +329,9 @@ void kernel_main() {
         cb_reserve_back(g, n);
         cb_reserve_back(beta, n);
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t head = (item + i) / chunks, chunk = (item + i) % chunks;
+            const uint32_t head = (batch % kGroups) * kBatch + i;
             const uint32_t at = i * kW * bf16;
-            if (chunk * 32 >= valid_len) {
+            if (valid == 0) {
                 for (uint32_t s = 0; s < 3; ++s) zero(base[s] + at, kW * bf16);
                 continue;
             }
@@ -328,15 +340,16 @@ void kernel_main() {
                 noc_async_read(k_in.get_noc_addr(chunk * 64 + (head / 2) * kW + c), base[1] + at + c * bf16, bf16);
                 noc_async_read(v_in.get_noc_addr(chunk * 128 + head * kW + c), base[2] + at + c * bf16, bf16);
             }
-            noc_async_read(g_in.get_noc_addr(chunk), g_tiles + i * fp32, fp32);
-            noc_async_read(b_in.get_noc_addr(chunk), b_tiles + i * bf16, bf16);
+        }
+        if (valid != 0) {
+            noc_async_read(g_in.get_noc_addr(chunk), g_tiles, fp32);
+            noc_async_read(b_in.get_noc_addr(chunk), b_tiles, bf16);
         }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t head = (item + i) / chunks, first = ((item + i) % chunks) * 32;
-            const uint32_t valid = valid_len <= first ? 0 : valid_len - first < 32 ? valid_len - first : 32;
-            auto g_src = reinterpret_cast<volatile uint32_t*>(g_tiles + i * fp32);
-            auto b_src = reinterpret_cast<volatile uint16_t*>(b_tiles + i * bf16);
+            const uint32_t head = (batch % kGroups) * kBatch + i;
+            auto g_src = reinterpret_cast<volatile uint32_t*>(g_tiles);
+            auto b_src = reinterpret_cast<volatile uint16_t*>(b_tiles);
             auto g_dst = reinterpret_cast<volatile uint32_t*>(get_write_ptr(g) + i * fp32);
             auto b_dst = reinterpret_cast<volatile uint32_t*>(get_write_ptr(beta) + i * fp32);
             for (uint32_t row = 0; row < 32; ++row) {
@@ -361,22 +374,37 @@ void kernel_main() {
     }
 #elif defined(COMPILE_FOR_BRISC)
     constexpr uint32_t fp32 = 4096;
-    const auto out = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_common_arg_val<uint32_t>(0), fp32);
-    // In the order compute finishes them: cb, tiles per item, first page of the item.
-    constexpr uint32_t order[7][3] = {{o_vbeta, 4, 0}, {o_tinv, 1, 18}, {o_kd, 4, 4}, {o_qdecay, 4, 8},
-                                      {o_intra, 1, 16}, {o_kdect, 4, 12}, {o_dl, 1, 17}};
-    for (uint32_t item = begin; item < end; item += kBatch) {
-        for (const auto& o : order) {
-            cb_wait_front(o[0], n * o[1]);
-            uint32_t src = get_read_ptr(o[0]);
-            for (uint32_t i = 0; i < n; ++i)
-                for (uint32_t t = 0; t < o[1]; ++t, src += fp32)
-                    noc_async_write(src, out.get_noc_addr((item + i) * kPages + o[2] + t), fp32);
-            noc_async_writes_flushed();
-            cb_pop_front(o[0], n * o[1]);
+    static_assert(kBatch < 4 && kDepth <= 8 && kDepth % kBatch == 0 && kBatches <= 16 * kProducers);
+    // In the order compute finishes them: cb, tiles per item.
+    constexpr uint32_t order[7][2] = {{o_vbeta, 4}, {o_tinv, 1}, {o_kd, 4}, {o_qdecay, 4}, {o_intra, 1}, {o_kdect, 4}, {o_dl, 1}};
+    uint32_t ring[7];
+    for (uint32_t o = 0; o < 7; ++o) ring[o] = get_read_ptr(order[o][0]);
+    volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    const uint32_t valid = get_semaphore(1);
+    uint32_t field = 0;
+    for (uint32_t batch = producer; batch < kBatches; batch += kProducers, field += 2) {
+        const uint32_t chunk = batch / kGroups, slot = chunk % kDepth;
+        uint32_t scan[kBatch];  // packed coordinates of the scan cores of these heads
+        for (uint32_t i = 0; i < kBatch; ++i) scan[i] = get_common_arg_val<uint32_t>((batch % kGroups) * kBatch + i);
+        if (chunk >= kDepth) {
+            do {
+                invalidate_l1_cache();
+            } while (((*credit >> field) & 3) != kBatch);
         }
+        for (uint32_t o = 0; o < 7; ++o) {
+            const uint32_t cb = order[o][0], bytes = order[o][1] * fp32;
+            cb_wait_front(cb, kBatch * order[o][1]);
+            const uint32_t src = get_read_ptr(cb);
+            for (uint32_t i = 0; i < kBatch; ++i)
+                noc_async_write(src + i * bytes, get_noc_addr(scan[i] & 0xffff, scan[i] >> 16, ring[o] + slot * bytes), bytes);
+            noc_async_writes_flushed();
+            cb_pop_front(cb, kBatch * order[o][1]);
+        }
+        noc_async_write_barrier();
+        for (uint32_t i = 0; i < kBatch; ++i)
+            noc_semaphore_inc(get_noc_addr(scan[i] & 0xffff, scan[i] >> 16, valid), 1u << (4 * slot));
     }
-    noc_async_write_barrier();
+    noc_async_atomic_barrier();
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(q, k, o_vbeta);
     pack_reconfig_data_format(o_vbeta);  // every packed tile is FLOAT32
@@ -385,6 +413,6 @@ void kernel_main() {
     need(ones, 1);
     need(mask_diag, 1);
     need(mask_low, 1);
-    for (uint32_t item = begin; item < end; item += kBatch) prep();
+    for (uint32_t batch = producer; batch < kBatches; batch += kProducers) prep();
 #endif
 }
