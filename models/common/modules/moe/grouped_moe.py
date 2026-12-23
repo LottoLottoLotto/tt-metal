@@ -35,6 +35,8 @@ _KERNELS = Path(__file__).resolve().parent / "kernels" / "grouped_moe"
 # (output columns per block, phases, SwiGLU output in L1), fastest first. Every phase must read from all banks.
 _PLANS = ((4, 2, True), (4, 2, False), (2, 4, True), (2, 4, False))
 _BATCH = 4  # groups sharing one weight read
+# Weight tiles read over NoC 1: of the 128 of a gate + up column pair, and per output column of 16 (measured best).
+_NOC1_UP, _NOC1_DOWN = 48, 3
 _BF16, _FP32 = 2048, 4096  # tile bytes
 
 
@@ -84,15 +86,13 @@ class GroupedMoE:
 
     def _up_cbs(self, meta_bytes):
         k, h, b = self.latent, self.inter, _BATCH
-        w = (2 * k, self.weight_bytes)
-        # The kernel needs ring 9 (up columns) above ring 2 (gate columns), less than 1 MB away.
-        return {0: (k, _BF16), 1: (b * k, _BF16), 2: w, 9: w, 3: (b, _BF16), 4: (b * h, _BF16),
-                5: (1, 64), 6: (1, 64), 7: (1, meta_bytes), 8: (1, 128)}
+        return {0: (k, _BF16), 1: (b * k, _BF16), 2: (4 * k, self.weight_bytes), 3: (b, _BF16), 4: (b * h, _BF16),
+                5: (1, 64), 6: (1, 64), 7: (1, meta_bytes), 8: (1, 128), 9: (2, 64)}
 
     def _down_cbs(self, meta_bytes, c):
         h, b = self.inter, _BATCH
         return {0: (b * h, _BF16), 1: (2 * c * h, self.weight_bytes), 2: (2 * c, _FP32), 3: (2 * c, _FP32),
-                4: (1, 64), 5: (1, 64), 6: (1, 64), 7: (1, meta_bytes), 8: (1, 2 * 128 * b)}
+                4: (1, 64), 5: (1, 64), 6: (1, 64), 7: (1, meta_bytes), 8: (1, 2 * 128 * b), 9: (2, 64)}
 
     def _l1_need(self, tokens, banks, plan):
         """Largest L1 use per bank over the stages: live tensors plus circular buffers."""
@@ -194,12 +194,12 @@ class GroupedMoE:
             kernels=[*kernels, *untilize], cbs=[*cbs, *untilize_cbs],
             semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=route_set, initial_value=0) for i in range(3)])
 
-    def _expert_named(self, columns, phases):
+    def _expert_named(self, columns, phases, noc1_tiles):
         return [("latent_tiles", self.latent), ("hidden_tiles", self.inter), ("banks", self.banks),
                 ("max_batch_groups", _BATCH), ("num_experts", self.num_experts + 1), ("selected", self.selected),
-                ("cores", len(self.cores)), ("block_columns", columns), ("phases", phases), ("weight_tile_bytes", self.weight_bytes)]
+                ("cores", len(self.cores)), ("block_columns", columns), ("phases", phases), ("weight_tile_bytes", self.weight_bytes), ("noc1_tiles", noc1_tiles)]
 
-    def _build_experts(self, name, weights, tensors, sizes, formats, groups, plan, phase=0):
+    def _build_experts(self, name, weights, tensors, sizes, formats, groups, plan, noc1_tiles, phase=0):
         compute = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False)
         cbs = []
@@ -208,13 +208,15 @@ class GroupedMoE:
                 dtype = formats[index]
                 cbs.append(self._tile_cb(index, dtype, page, pages, self.weight_tile if dtype == weights.dtype else None))
             else:
-                cbs.append(lambda cs, index=index, size=pages * page: _scratch_cb(cs, index, size))
+                cbs.append(lambda cs, index=index, page=page, pages=pages: ttnn.CBDescriptor(
+                    total_size=pages * page, core_ranges=cs,
+                    format_descriptors=[ttnn.CBFormatDescriptor(index, ttnn.bfloat16, page)]))
         addresses = [t.buffer_address() for t in tensors]
         meta_bytes = int(tensors[2].shape[-1]) * 4
         kernels, cbs = self._program(
-            name, self.cores, cbs, tensors, self._expert_named(*plan[:2]),
+            name, self.cores, cbs, tensors, self._expert_named(*plan[:2], noc1_tiles),
             ncrisc=lambda i: [weights.buffer_address(), i, phase],
-            brisc=lambda i: [*addresses, i, len(self.cores), groups, meta_bytes, weights.buffer_address()],
+            brisc=lambda i: [*addresses, i, len(self.cores), groups, meta_bytes, weights.buffer_address(), phase],
             trisc=lambda i: [i], compute=compute, common=self._coordinates(self.cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
 
@@ -256,8 +258,8 @@ class GroupedMoE:
         up = (rows, group_map, meta, middle)
         self._run(("up", tokens, plan), [*up, self.gate_up], lambda: self._build_experts(
             "experts_up.cpp", self.gate_up, up, self._up_cbs(meta_bytes),
-            {0: ttnn.bfloat16, 1: ttnn.bfloat16, 2: self.gate_up.dtype, 9: self.gate_up.dtype, 3: ttnn.bfloat16,
-             4: ttnn.bfloat16}, groups, plan))
+            {0: ttnn.bfloat16, 1: ttnn.bfloat16, 2: self.gate_up.dtype, 3: ttnn.bfloat16, 4: ttnn.bfloat16},
+            groups, plan, _NOC1_UP))
         ttnn.deallocate(rows)
         # One page per (tile row, column block), dealt round-robin to the cores that sum them.
         items, page = self._items_per_core(tokens, plan), self.selected * columns * 1024
@@ -270,7 +272,8 @@ class GroupedMoE:
         for phase in range(phases):
             self._run(("down", tokens, plan, phase), [*down, self.down], lambda: self._build_experts(
                 "experts_down.cpp", self.down, down, self._down_cbs(meta_bytes, columns),
-                {0: ttnn.bfloat16, 1: self.down.dtype, 2: ttnn.float32, 3: ttnn.float32}, groups, plan, phase))
+                {0: ttnn.bfloat16, 1: self.down.dtype, 2: ttnn.float32, 3: ttnn.float32}, groups, plan,
+                _NOC1_DOWN * columns, phase))
             self._run(("reduce", tokens, plan, phase), [reduction, out],
                       lambda: self._build_reduce(reduction, out, plan, phase))
         for tensor in (reduction, middle, group_map, meta):

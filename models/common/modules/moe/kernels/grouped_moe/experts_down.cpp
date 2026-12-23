@@ -6,7 +6,8 @@
 // straight to its place in the reduction buffer, in the L1 of the core that will sum it: item (tile row, block) lies
 // on core item % cores as page item / cores, laid out [slot][row][block columns] FP32.
 // These writes bound the stage, so BRISC and NCRISC share them: output (block step i, group g) goes through
-// cb_y0 to BRISC if i + g is even, else through cb_y1 to NCRISC, which also streams the weights.
+// cb_y0 to BRISC if i + g is even, else through cb_y1 to NCRISC. They share the weight reads too: NCRISC reads each
+// block of columns over NoC 0 except for the last `noc1_tiles` tiles, which BRISC reads over NoC 1 (cb_tail).
 #include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
@@ -22,7 +23,7 @@
 #endif
 
 constexpr uint32_t cb_h = 0, cb_w = 1, cb_y0 = 2, cb_y1 = 3, cb_places = 4, cb_batch_n = 5, cb_batch_t = 6, cb_meta = 7,
-                   cb_map = 8;
+                   cb_map = 8, cb_tail = 9;
 constexpr uint32_t latent = get_named_compile_time_arg_val("latent_tiles");
 constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden_tiles");
 constexpr uint32_t banks = get_named_compile_time_arg_val("banks");
@@ -34,6 +35,19 @@ constexpr uint32_t blocks = latent / block_columns / phases;
 static_assert(block_columns <= 4 && latent == block_columns * phases * blocks && blocks % banks == 0);
 
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
+constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
+constexpr uint32_t block_tiles = block_columns * hidden, noc1_tiles = get_named_compile_time_arg_val("noc1_tiles");
+constexpr uint32_t head_bytes = (block_tiles - noc1_tiles) * tile_bytes;
+static_assert(noc1_tiles > 0 && noc1_tiles < block_tiles);
+
+// The weight columns of one block are contiguous in one bank.
+inline uint64_t block_address(uint32_t weights, uint32_t expert, uint32_t block, uint32_t phase, uint32_t offset) {
+    constexpr uint32_t per_bank = latent / banks;
+    const uint32_t column = (block * phases + phase) * block_columns;
+    return get_noc_addr_from_bank_id<true>(
+        column / per_bank, weights + (expert * per_bank + column % per_bank) * hidden * tile_bytes + offset);
+}
+
 constexpr uint32_t selected = get_named_compile_time_arg_val("selected");
 constexpr uint32_t cores = get_named_compile_time_arg_val("cores");
 constexpr uint32_t segment = block_columns * 32 * 4, page_bytes = selected * 32 * segment;
@@ -93,11 +107,14 @@ void kernel_main() {
     noc_async_read(get_noc_addr(0, meta), meta_l1, meta_bytes);
     noc_async_read_barrier();
     const Scatter scatter;
+    const uint32_t weights = get_arg_val<uint32_t>(8), phase = get_arg_val<uint32_t>(9);
+    uint32_t slot = 0;  // of the two in cb_w
 
     grouped_moe::for_my_batches<cap>(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1), max_groups, worker, workers,
         [&](uint32_t first, uint32_t n, uint32_t expert, volatile tt_l1_ptr uint32_t* groups) {
-            grouped_moe::send_batch(cb_batch_n, n, expert < num_experts ? expert : 0);
+            expert = expert < num_experts ? expert : 0;
+            grouped_moe::send_batch(cb_batch_n, n, expert);
             cb_reserve_back(cb_h, cap * hidden);
             const uint32_t dst = get_write_ptr(cb_h);
             for (uint32_t g = 0; g < n; ++g) {
@@ -127,9 +144,19 @@ void kernel_main() {
             const auto* mine = groups + first;
             uint32_t counts[cap];  // NCRISC frees its page of counts on its own schedule
             for (uint32_t g = 0; g < n; ++g) counts[g] = mine[g] >> 16;
-            for (uint32_t i = 0; i < blocks; ++i) {
+            const auto drain = [&](uint32_t i) {
                 scatter.drain<cb_y0, 0>(i, (i + worker) % blocks, n, counts, places);
+            };
+            for (uint32_t i = 0; i < blocks; ++i, slot ^= 1) {
+                cb_reserve_back(cb_tail, 1);  // TRISC frees the slot in cb_w before this one
+                noc_async_read(block_address(weights, expert, (i + worker) % blocks, phase, head_bytes),
+                               get_write_ptr(cb_w) + slot * block_tiles * tile_bytes + head_bytes,
+                               noc1_tiles * tile_bytes);
+                if (i > 0) drain(i - 1);
+                noc_async_read_barrier();
+                cb_push_back(cb_tail, 1);
             }
+            drain(blocks - 1);
             // NCRISC may still be reading these places; it finishes them before it can feed the next batch.
             const uint32_t used = map_l1;
             map_l1 = other_map_l1;
@@ -140,8 +167,6 @@ void kernel_main() {
     noc_async_write_barrier();
 
 #elif defined(COMPILE_FOR_NCRISC)
-    constexpr uint32_t col_bytes = hidden * get_named_compile_time_arg_val("weight_tile_bytes");
-    constexpr uint32_t per_bank = latent / banks;
     const uint32_t weights = get_arg_val<uint32_t>(0), worker = get_arg_val<uint32_t>(1), phase = get_arg_val<uint32_t>(2);
     const Scatter scatter;
     while (true) {
@@ -161,16 +186,12 @@ void kernel_main() {
             scatter.drain<cb_y1, 1>(i, (i + worker) % blocks, n, rows, places);
         };
         for (uint32_t i = 0; i < blocks; ++i) {
-            // The columns of one block are contiguous in one bank: one read per block. While it is in flight,
-            // write the outputs of the previous block.
-            const uint32_t column = ((i + worker) % blocks * phases + phase) * block_columns;
-            const uint32_t offset = (expert * per_bank + column % per_bank) * col_bytes;
-            cb_reserve_back(cb_w, block_columns * hidden);
-            noc_async_read(get_noc_addr_from_bank_id<true>(column / per_bank, weights + offset), get_write_ptr(cb_w),
-                           block_columns * col_bytes);
+            // While the weights are in flight, write the outputs of the previous block.
+            cb_reserve_back(cb_w, block_tiles);
+            noc_async_read(block_address(weights, expert, (i + worker) % blocks, phase, 0), get_write_ptr(cb_w), head_bytes);
             if (i > 0) drain(i - 1);
             noc_async_read_barrier();
-            cb_push_back(cb_w, block_columns * hidden);
+            cb_push_back(cb_w, block_tiles);
         }
         drain(blocks - 1);
         cb_pop_front(cb_places, 1);
@@ -194,6 +215,7 @@ void kernel_main() {
         cb_wait_front(cb_h, cap * hidden);
         for (uint32_t i = 0; i < blocks; ++i) {
             cb_wait_front(cb_w, block_columns * hidden);
+            cb_wait_front(cb_tail, 1);
             for (uint32_t g = 0; g < n; ++g) {
                 const uint32_t cb_y = (i + g) & 1u ? cb_y1 : cb_y0;
                 cb_reserve_back(cb_y, block_columns);
@@ -208,6 +230,7 @@ void kernel_main() {
                 cb_push_back(cb_y, block_columns);
             }
             cb_pop_front(cb_w, block_columns * hidden);
+            cb_pop_front(cb_tail, 1);
         }
         cb_pop_front(cb_h, cap * hidden);
     }

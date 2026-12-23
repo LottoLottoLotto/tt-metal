@@ -36,12 +36,19 @@ inline void calculate_grouped_swiglu(const uint dst_gate, const uint dst_up, con
 }  // namespace ckernel::sfpu
 #endif
 
-constexpr uint32_t cb_rows = 0, cb_x = 1, cb_w_gate = 2, cb_route = 3, cb_h = 4, cb_batch_n = 5, cb_batch_t = 6, cb_meta = 7,
-                   cb_map = 8, cb_w_up = 9;
+constexpr uint32_t cb_rows = 0, cb_x = 1, cb_w = 2, cb_route = 3, cb_h = 4, cb_batch_n = 5, cb_batch_t = 6, cb_meta = 7,
+                   cb_map = 8, cb_tail = 9;
 constexpr uint32_t latent = get_named_compile_time_arg_val("latent_tiles");
 constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden_tiles");
 constexpr uint32_t banks = get_named_compile_time_arg_val("banks");
 constexpr uint32_t cap = get_named_compile_time_arg_val("max_batch_groups");
+
+// A column pair (gate, up) of weights is one slot of cb_w. NCRISC reads it over NoC 0 except for the last
+// `noc1_tiles` tiles, which BRISC reads over NoC 1 (announced through cb_tail): NoC 0 alone cannot carry the DRAM
+// bandwidth, and NoC 1 is slower because the responses of four banks share one grid column.
+constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
+constexpr uint32_t noc1_tiles = get_named_compile_time_arg_val("noc1_tiles");
+static_assert(noc1_tiles > 0 && noc1_tiles <= latent);
 
 // Neighbouring cores and consecutive columns read from different DRAM banks.
 constexpr uint32_t column_of(uint32_t i, uint32_t worker) { return (i + worker) % banks * (hidden / banks) + i / banks; }
@@ -66,6 +73,7 @@ void kernel_main() {
     noc_async_read_barrier();
     auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(map_l1);
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    uint32_t slot = 0;  // of the two in cb_w
 
     grouped_moe::for_my_batches<cap>(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1), max_groups, worker, workers,
@@ -105,18 +113,17 @@ void kernel_main() {
             }
             cb_push_back(cb_route, cap);
 
-            {  // the up columns; NCRISC reads the gate columns on the other NoC
-                constexpr uint32_t col_bytes = latent * get_named_compile_time_arg_val("weight_tile_bytes");
-                constexpr uint32_t per_bank = hidden / banks;
-                const uint32_t up = get_arg_val<uint32_t>(8) + (expert * 2 + 1) * per_bank * col_bytes;
-                for (uint32_t i = 0; i < hidden; ++i) {
-                    const uint32_t column = column_of(i, worker);
-                    cb_reserve_back(cb_w_up, latent);
-                    noc_async_read(get_noc_addr_from_bank_id<true>(column / per_bank, up + column % per_bank * col_bytes),
-                                   get_write_ptr(cb_w_up), col_bytes);
-                    noc_async_read_barrier();
-                    cb_push_back(cb_w_up, latent);
-                }
+            constexpr uint32_t col_bytes = latent * tile_bytes, per_bank = hidden / banks;
+            const uint32_t up = get_arg_val<uint32_t>(8) + (expert * 2 + 1) * per_bank * col_bytes;
+            for (uint32_t i = 0; i < hidden; ++i, slot ^= 1) {
+                constexpr uint32_t head = (latent - noc1_tiles) * tile_bytes;
+                const uint32_t column = column_of(i, worker);
+                cb_reserve_back(cb_tail, 1);  // TRISC frees the slot in cb_w before this one
+                noc_async_read(
+                    get_noc_addr_from_bank_id<true>(column / per_bank, up + column % per_bank * col_bytes + head),
+                    get_write_ptr(cb_w) + (2 * slot + 1) * col_bytes + head, noc1_tiles * tile_bytes);
+                noc_async_read_barrier();
+                cb_push_back(cb_tail, 1);
             }
 
             cb_wait_front(cb_h, cap * hidden);
@@ -133,7 +140,7 @@ void kernel_main() {
 
 #elif defined(COMPILE_FOR_NCRISC)
     // Resident gate_up per bank and expert: [gate columns of the bank, up columns of the bank].
-    constexpr uint32_t col_bytes = latent * get_named_compile_time_arg_val("weight_tile_bytes");
+    constexpr uint32_t col_bytes = latent * tile_bytes;
     constexpr uint32_t per_bank = hidden / banks;
     const uint32_t address = get_arg_val<uint32_t>(0), worker = get_arg_val<uint32_t>(1);
     while (true) {
@@ -143,13 +150,17 @@ void kernel_main() {
         cb_pop_front(cb_batch_n, 1);
         if (n == 0) break;
         for (uint32_t i = 0; i < hidden; ++i) {
-            cb_reserve_back(cb_w_gate, latent);
+            cb_reserve_back(cb_w, 2 * latent);
             const uint32_t column = column_of(i, worker), bank = column / per_bank, local = column % per_bank;
             const uint32_t gate = address + (expert * 2 * per_bank + local) * col_bytes;
-            const uint32_t dst = get_write_ptr(cb_w_gate);
+            const uint32_t dst = get_write_ptr(cb_w);
             noc_async_read(get_noc_addr_from_bank_id<true>(bank, gate), dst, col_bytes);
+            if constexpr (noc1_tiles < latent) {
+                noc_async_read(get_noc_addr_from_bank_id<true>(bank, gate + per_bank * col_bytes), dst + col_bytes,
+                               col_bytes - noc1_tiles * tile_bytes);
+            }
             noc_async_read_barrier();
-            cb_push_back(cb_w_gate, latent);
+            cb_push_back(cb_w, 2 * latent);
         }
     }
 
@@ -177,17 +188,15 @@ void kernel_main() {
         PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (false)));
         for (uint32_t i = 0; i < hidden; ++i) {
             const uint32_t column = column_of(i, worker);
-            cb_wait_front(cb_w_gate, latent);
-            cb_wait_front(cb_w_up, latent);
+            cb_wait_front(cb_w, 2 * latent);
+            cb_wait_front(cb_tail, 1);
             for (uint32_t g = 0; g < n; ++g) {
-                reconfig_data_format<SrcOrder::Reverse, true>(cb_x, cb_w_gate);
-                matmul_block_init(cb_x, cb_w_gate, 0, 2, 1, latent);
-                // Both weight rings have the same size and move in step, so their distance is constant.
-                UNPACK((grouped_moe::set_in1_step(
-                    get_local_cb_interface(cb_w_up).fifo_rd_ptr - get_local_cb_interface(cb_w_gate).fifo_rd_ptr)));
+                reconfig_data_format<SrcOrder::Reverse, true>(cb_x, cb_w);
+                matmul_block_init(cb_x, cb_w, 0, 2, 1, latent);
+                UNPACK((grouped_moe::set_in1_stride(cb_w, latent)));
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < latent; ++k) {  // gate -> DEST 0, up -> DEST 1
-                    matmul_block(cb_x, cb_w_gate, g * latent + k, k, 0, 0, 2, 1, latent);
+                    matmul_block(cb_x, cb_w, g * latent + k, k, 0, 0, 2, 1, latent);
                 }
                 reconfig_data_format(cb_route, cb_route);
                 copy_tile_init(cb_route);
@@ -203,8 +212,8 @@ void kernel_main() {
                 pack_tile<true>(0, cb_h, g * hidden + column);
                 tile_regs_release();
             }
-            cb_pop_front(cb_w_gate, latent);
-            cb_pop_front(cb_w_up, latent);
+            cb_pop_front(cb_w, 2 * latent);
+            cb_pop_front(cb_tail, 1);
         }
         cb_push_back(cb_h, cap * hidden);
         cb_pop_front(cb_x, cap * latent);
