@@ -45,6 +45,25 @@ void for_my_batches(volatile tt_l1_ptr uint32_t* meta, uint32_t max_groups, uint
     }
 }
 
+// Unicast writes of one fixed size (at most one packet) to L1: only the registers that change are written. The
+// kernel must not use the write command buffer for anything else in between.
+template <uint32_t bytes>
+struct SegmentWriter {
+    static_assert(bytes <= NOC_MAX_BURST_SIZE);
+    SegmentWriter() {
+        ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, get_noc_addr(0), bytes, NOC_UNICAST_WRITE_VC);
+    }
+    FORCE_INLINE void write(uint32_t src, uint32_t xy, uint32_t address) const {
+        while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, src);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, address);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, xy);
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+        noc_nonposted_writes_num_issued[noc_index] += 1;
+        noc_nonposted_writes_acked[noc_index] += 1;
+    }
+};
+
 inline void send_batch(uint32_t cb, uint32_t n, uint32_t expert) {
     cb_reserve_back(cb, 1);
     auto* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb));

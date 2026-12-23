@@ -16,6 +16,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "models/common/modules/moe/kernels/grouped_moe/matmul_columns.hpp"
 #endif
 #include "models/common/modules/moe/kernels/streaming/experts_matmul.hpp"
 
@@ -35,8 +36,8 @@ inline void calculate_grouped_swiglu(const uint dst_gate, const uint dst_up, con
 }  // namespace ckernel::sfpu
 #endif
 
-constexpr uint32_t cb_rows = 0, cb_x = 1, cb_w = 2, cb_route = 3, cb_h = 4, cb_batch_n = 5, cb_batch_t = 6, cb_meta = 7,
-                   cb_map = 8;
+constexpr uint32_t cb_rows = 0, cb_x = 1, cb_w_gate = 2, cb_route = 3, cb_h = 4, cb_batch_n = 5, cb_batch_t = 6, cb_meta = 7,
+                   cb_map = 8, cb_w_up = 9;
 constexpr uint32_t latent = get_named_compile_time_arg_val("latent_tiles");
 constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden_tiles");
 constexpr uint32_t banks = get_named_compile_time_arg_val("banks");
@@ -104,6 +105,20 @@ void kernel_main() {
             }
             cb_push_back(cb_route, cap);
 
+            {  // the up columns; NCRISC reads the gate columns on the other NoC
+                constexpr uint32_t col_bytes = latent * get_named_compile_time_arg_val("weight_tile_bytes");
+                constexpr uint32_t per_bank = hidden / banks;
+                const uint32_t up = get_arg_val<uint32_t>(8) + (expert * 2 + 1) * per_bank * col_bytes;
+                for (uint32_t i = 0; i < hidden; ++i) {
+                    const uint32_t column = column_of(i, worker);
+                    cb_reserve_back(cb_w_up, latent);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(column / per_bank, up + column % per_bank * col_bytes),
+                                   get_write_ptr(cb_w_up), col_bytes);
+                    noc_async_read_barrier();
+                    cb_push_back(cb_w_up, latent);
+                }
+            }
+
             cb_wait_front(cb_h, cap * hidden);
             const uint32_t src = get_read_ptr(cb_h);
             for (uint32_t i = 0; i < n; ++i) {
@@ -128,14 +143,13 @@ void kernel_main() {
         cb_pop_front(cb_batch_n, 1);
         if (n == 0) break;
         for (uint32_t i = 0; i < hidden; ++i) {
-            cb_reserve_back(cb_w, 2 * latent);
+            cb_reserve_back(cb_w_gate, latent);
             const uint32_t column = column_of(i, worker), bank = column / per_bank, local = column % per_bank;
             const uint32_t gate = address + (expert * 2 * per_bank + local) * col_bytes;
-            const uint32_t dst = get_write_ptr(cb_w);
+            const uint32_t dst = get_write_ptr(cb_w_gate);
             noc_async_read(get_noc_addr_from_bank_id<true>(bank, gate), dst, col_bytes);
-            noc_async_read(get_noc_addr_from_bank_id<true>(bank, gate + per_bank * col_bytes), dst + col_bytes, col_bytes);
             noc_async_read_barrier();
-            cb_push_back(cb_w, 2 * latent);
+            cb_push_back(cb_w_gate, latent);
         }
     }
 
@@ -163,13 +177,18 @@ void kernel_main() {
         PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (false)));
         for (uint32_t i = 0; i < hidden; ++i) {
             const uint32_t column = column_of(i, worker);
-            cb_wait_front(cb_w, 2 * latent);
+            cb_wait_front(cb_w_gate, latent);
+            cb_wait_front(cb_w_up, latent);
             for (uint32_t g = 0; g < n; ++g) {
-                reconfig_data_format<SrcOrder::Reverse, true>(cb_x, cb_w);
-                matmul_init(cb_x, cb_w, false);
+                reconfig_data_format<SrcOrder::Reverse, true>(cb_x, cb_w_gate);
+                matmul_block_init(cb_x, cb_w_gate, 0, 2, 1, latent);
+                // Both weight rings have the same size and move in step, so their distance is constant.
+                UNPACK((grouped_moe::set_in1_step(
+                    get_local_cb_interface(cb_w_up).fifo_rd_ptr - get_local_cb_interface(cb_w_gate).fifo_rd_ptr)));
                 tile_regs_acquire();
-                for (uint32_t k = 0; k < latent; ++k) matmul_tiles(cb_x, cb_w, g * latent + k, k, 0);
-                for (uint32_t k = 0; k < latent; ++k) matmul_tiles(cb_x, cb_w, g * latent + k, latent + k, 1);
+                for (uint32_t k = 0; k < latent; ++k) {  // gate -> DEST 0, up -> DEST 1
+                    matmul_block(cb_x, cb_w_gate, g * latent + k, k, 0, 0, 2, 1, latent);
+                }
                 reconfig_data_format(cb_route, cb_route);
                 copy_tile_init(cb_route);
                 copy_tile(cb_route, g, 2);
@@ -184,7 +203,8 @@ void kernel_main() {
                 pack_tile<true>(0, cb_h, g * hidden + column);
                 tile_regs_release();
             }
-            cb_pop_front(cb_w, 2 * latent);
+            cb_pop_front(cb_w_gate, latent);
+            cb_pop_front(cb_w_up, latent);
         }
         cb_push_back(cb_h, cap * hidden);
         cb_pop_front(cb_x, cap * latent);
