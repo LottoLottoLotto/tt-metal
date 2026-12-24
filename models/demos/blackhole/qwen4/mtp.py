@@ -273,6 +273,7 @@ class Qwen4MTPDrafter:
         qsa_prefill_ctx=None,
         qsa_prefill_sparse=False,
         qsa_decode_ctx=None,
+        hc_decode=None,
     ):
         """next_token_emb: [1, 1, rows, 2048], prev_hidden: [1, 4, rows, 2048] (or [1, 1, rows, 2048])."""
         mc = ttnn.L1_MEMORY_CONFIG if mode == "decode" else ttnn.DRAM_MEMORY_CONFIG
@@ -308,6 +309,16 @@ class Qwen4MTPDrafter:
             hyper_x = ttnn.concat([fused] * self.args.hc_count, dim=1, memory_config=mc)
             ttnn.deallocate(fused)
 
+        if mode == "decode" and hc_decode is not None:
+            if return_hyper:
+                raise ValueError("QWEN4_HC_DECODE_FUSED=1 does not support chained drafts yet")
+            stream = hc_decode.load(hyper_x)
+            ttnn.deallocate(hyper_x)
+            _, (draft_h, _) = self.layer.decode_one_fused(
+                stream, cos, sin, position_tensor, page_table, next_attn_hc=self.final_mixer, qsa_decode_ctx=qsa_decode_ctx,
+            )
+            return draft_h
+
         hyper_out = self.layer.forward(
             hyper_x,
             cos=cos,
@@ -339,6 +350,7 @@ class Qwen4MTPDrafter:
         page_table: ttnn.Tensor,
         batch: int = 2,
         qsa_decode_ctx=None,
+        hc_decode=None,
     ) -> ttnn.Tensor:
         """Batched MTP draft pass for B=2 independent sequences (shares 1 weight read, bit-identical to B=1)."""
         mc = ttnn.L1_MEMORY_CONFIG
@@ -363,6 +375,15 @@ class Qwen4MTPDrafter:
             ttnn.deallocate(pe); ttnn.deallocate(ph)
             hyper_x = ttnn.concat([fused] * self.args.hc_count, dim=1, memory_config=mc)
             ttnn.deallocate(fused)
+
+        if hc_decode is not None:
+            stream = hc_decode.load(hyper_x)
+            ttnn.deallocate(hyper_x)
+            _, (draft_h, _) = self.layer.decode_batched(
+                stream, cos, sin, position_tensor, page_table, batch, next_attn_hc=self.final_mixer,
+                qsa_decode_ctx=qsa_decode_ctx,
+            )
+            return draft_h
 
         # Match solo forward_hidden (which uses layer.forward mode='decode': unfused attn_hc.combine + mlp_hc.mix)
         from models.demos.blackhole.qwen36.tt.attention.batched import batched_decode_forward as attn_batched_forward

@@ -13,6 +13,7 @@ from models.demos.blackhole.qwen36.tt.gdn import GDNConfig
 from models.demos.blackhole.qwen36.tt.rope import Qwen36RoPESetup
 from models.demos.blackhole.qwen4.config import Qwen4ModelArgs
 from models.demos.blackhole.qwen4.hc_kernels import v2_select_row
+from models.demos.blackhole.qwen4 import hc_decode_fused
 from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection, hc_stream_enabled
 from models.demos.blackhole.qwen4.layer import Qwen4DecoderLayer
 from models.demos.blackhole.qwen4.lm_head import Qwen4FastLMHead
@@ -151,6 +152,12 @@ class Qwen4Transformer:
             weight_dtype=hc_tt_dtype,
             cache_dir=final_hc_cache,
         )
+
+        self._hc_decode = None
+        if hc_decode_fused.enabled():
+            if not hc_stream_enabled():
+                raise ValueError("QWEN4_HC_DECODE_FUSED=1 needs QWEN4_HC_STREAM=1: the other prefill path has no weights then")
+            self._hc_decode = hc_decode_fused.HCDecode(device)
 
         # LM head: 110-core chunked BFP8 or BFP4+Host-RAM-BF16 (`bfp4:ram`)
         self.lm_head = Qwen4FastLMHead(
@@ -1395,6 +1402,30 @@ class Qwen4Transformer:
             self._qsa_index_upto = self.seq_pos
         return logits
 
+    # Hyper-connection streams of a decode step: a [1, 4, rows, 2048] tensor, or with QWEN4_HC_DECODE_FUSED=1 an HCStream.
+    def _streams_from_embedding(self, emb):
+        if self._hc_decode is not None:
+            return self._hc_decode.load(emb)
+        return ttnn.concat([emb] * self.args.hc_count, dim=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    def _streams_from_tiles(self, hx):
+        if self._hc_decode is None:
+            return hx
+        stream = self._hc_decode.load(hx)
+        ttnn.deallocate(hx)
+        return stream
+
+    @staticmethod
+    def _stream_tiles(hx):
+        return hx.tiles() if isinstance(hx, hc_decode_fused.HCStream) else hx
+
+    def _after_last_layer(self):
+        """The site fused with the last combine: the final mixer for a stream; tensors run it on its own."""
+        return self.final_mixer if self._hc_decode is not None else None
+
+    def _final_mix(self, hx, hn):
+        return hn[0] if self._hc_decode is not None else self.final_mixer.mix(hx)[0]
+
     def _init_trace_buffers(self):
         if getattr(self, "_embed_dev", None) is None:
             self._init_v2_buffers()
@@ -1458,7 +1489,7 @@ class Qwen4Transformer:
         L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         emb_3d = ttnn.embedding(self._dec_tok1, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
         emb_4d = ttnn.reshape(emb_3d, [1, 1, 1, self.args.dim])
-        hx = ttnn.concat([emb_4d] * self.args.hc_count, dim=1, memory_config=L1)
+        hx = self._streams_from_embedding(emb_4d)
         ttnn.deallocate(emb_4d)
 
         pos_u32 = ttnn.typecast(self._dec_rope_pos1, ttnn.uint32)
@@ -1473,9 +1504,10 @@ class Qwen4Transformer:
         )
         # On-device PLE + ring shift (zero host sync!)
         if self.layers[1].ple is not None:
+            hx = self._stream_tiles(hx)
             hx_ple = self.layers[1].ple.forward_traced_v1_ondevice(hx, self._dec_ple_emb1, self._dec_zero_i32)
             ttnn.deallocate(hx)
-            hx = hx_ple
+            hx = self._streams_from_tiles(hx_ple)
 
         # Layers 1..39 with fused combine_and_rmsnorm -> mix_from_hn across layer boundaries
         qsa_dctx = None
@@ -1485,15 +1517,15 @@ class Qwen4Transformer:
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
-            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
+            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else self._after_last_layer()
             hx, hn_next = self.layers[idx].decode_one_fused(
                 hx, cos1, sin1, pos_1d, self._page_table, hn_in=hn_next, next_attn_hc=next_hc,
                 qsa_decode_ctx=qsa_dctx,
             )
         ttnn.deallocate(cos1); ttnn.deallocate(sin1)
 
-        h_last, _ = self.final_mixer.mix(hx)
-        ttnn.deallocate(hx)
+        h_last = self._final_mix(hx, hn_next)
+        hc_decode_fused.free(hx)
         if on_device_argmax:
             tok_dev = self.lm_head.forward_argmax_device(h_last)
             ttnn.deallocate(h_last)
@@ -1610,6 +1642,7 @@ class Qwen4Transformer:
             device=self.device,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
+        hyper_x = self._streams_from_tiles(hyper_x)
 
         rpos_e = max(0, int(self.seq_pos) + int(getattr(self.rope, "rope_delta", 0)))
         cos_t = self.rope.cos_cpu[rpos_e : rpos_e + 1].unsqueeze(0).to(torch.bfloat16).contiguous()
@@ -1640,7 +1673,7 @@ class Qwen4Transformer:
             ttnn.deallocate(pos_tt)
 
         h_last, _ = self.final_mixer.mix(hyper_x)
-        ttnn.deallocate(hyper_x)
+        hc_decode_fused.free(hyper_x)
 
         logits = self._compute_logits_cpu(h_last)
         ttnn.deallocate(h_last)
@@ -1760,7 +1793,7 @@ class Qwen4Transformer:
             # 1. On-device embedding & RoPE lookup (zero CPU tilization!)
             emb2_3d = ttnn.embedding(self._v2_tokens, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
             emb2 = ttnn.reshape(emb2_3d, [1, 1, 2, self.args.dim])
-            hx = ttnn.concat([emb2] * self.args.hc_count, dim=1, memory_config=L1)
+            hx = self._streams_from_embedding(emb2)
             ttnn.deallocate(emb2)
             pos2_u32 = ttnn.typecast(self._v2_rope_pos2, ttnn.uint32)
             cos2 = ttnn.embedding(pos2_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
@@ -1772,9 +1805,10 @@ class Qwen4Transformer:
             hx, c0 = self.layers[0].verify_two(hx, cos2, sin2, pos2_1d, self._v2_page_table)
             ple_x0, ple_x1 = None, None
             if self.layers[1].ple is not None and ple_emb2 is not None:
+                hx = self._stream_tiles(hx)
                 hx_ple, ple_x0, ple_x1 = self.layers[1].ple.forward_traced_v2_ondevice(hx, self._v2_ple_emb)
                 ttnn.deallocate(hx)
-                hx = hx_ple
+                hx = self._streams_from_tiles(hx_ple)
             cands = [(self.layers[0], c0)]
             qsa_dctx_v2 = None
             if self._qsa_active():
@@ -1783,7 +1817,7 @@ class Qwen4Transformer:
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
-                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else None
+                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else self._after_last_layer()
                 hx, ci, hn_cur = self.layers[idx].verify_two(
                     hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc,
                     qsa_decode_ctx=qsa_dctx_v2,
@@ -1792,7 +1826,8 @@ class Qwen4Transformer:
             ttnn.deallocate(cos2); ttnn.deallocate(sin2)
 
             # 3. Final mixer (exact FP32-acc matmul for zero KL delta!) + full 248K LM head + TileArgmax + FusedCommitAll
-            h_last, _ = self.final_mixer.mix(hx)
+            h_last = self._final_mix(hx, hn_cur)
+            hx = self._stream_tiles(hx)
             targets_u32 = self.lm_head.forward_argmax_device(h_last)  # [1, 1, 2] uint32
             ttnn.deallocate(h_last)
             targets_i32 = ttnn.reshape(ttnn.typecast(targets_u32, ttnn.int32), [1, 2])
@@ -1832,7 +1867,7 @@ class Qwen4Transformer:
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=mtp_pos_1d, page_table=self._page_table,
-                qsa_decode_ctx=qsa_dctx_mtp,
+                qsa_decode_ctx=qsa_dctx_mtp, hc_decode=self._hc_decode,
             )
             ttnn.deallocate(mtp_emb); ttnn.deallocate(sel_hyper); ttnn.deallocate(mtp_pos_1d)
             ttnn.deallocate(mtp_cos); ttnn.deallocate(mtp_sin); ttnn.deallocate(mtp_rpos_u32)
@@ -2010,7 +2045,7 @@ class Qwen4Transformer:
             L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
             emb2_3d = ttnn.embedding(self._v2_tokens, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
             emb2 = ttnn.reshape(emb2_3d, [1, 1, 2, self.args.dim])
-            hx = ttnn.concat([emb2] * self.args.hc_count, dim=1, memory_config=L1)
+            hx = self._streams_from_embedding(emb2)
             ttnn.deallocate(emb2)
             pos2_u32 = ttnn.typecast(self._v2_rope_pos2, ttnn.uint32)
             cos2 = ttnn.embedding(pos2_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
@@ -2021,9 +2056,10 @@ class Qwen4Transformer:
             hx, c0 = self.layers[0].verify_two(hx, cos2, sin2, pos2_1d, self._v2_page_table)
             ple_x0, ple_x1 = None, None
             if self.layers[1].ple is not None and ple_emb2 is not None:
+                hx = self._stream_tiles(hx)
                 hx_ple, ple_x0, ple_x1 = self.layers[1].ple.forward_traced_v2_ondevice(hx, self._v2_ple_emb)
                 ttnn.deallocate(hx)
-                hx = hx_ple
+                hx = self._streams_from_tiles(hx_ple)
             cands = [(self.layers[0], c0)]
             qsa_dctx_v2 = None
             if self._qsa_active():
@@ -2032,7 +2068,7 @@ class Qwen4Transformer:
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
-                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else None
+                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else self._after_last_layer()
                 hx, ci, hn_cur = self.layers[idx].verify_two(
                     hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc,
                     qsa_decode_ctx=qsa_dctx_v2,
@@ -2042,7 +2078,8 @@ class Qwen4Transformer:
             ttnn.deallocate(sin2)
 
             # Final mixer + 248K LM head + on-device exact integer Gumbel-max sampler
-            h_last, _ = self.final_mixer.mix(hx)
+            h_last = self._final_mix(hx, hn_cur)
+            hx = self._stream_tiles(hx)
             targets_u32 = self.lm_head.forward_gumbel_device(
                 h_last, self._v2g_params_tgt, self._v2g_pos_dummy, self._v2g_pen_table
             )
@@ -2093,7 +2130,7 @@ class Qwen4Transformer:
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=mtp_pos_1d, page_table=self._page_table,
-                qsa_decode_ctx=qsa_dctx_mtpg,
+                qsa_decode_ctx=qsa_dctx_mtpg, hc_decode=self._hc_decode,
             )
             ttnn.deallocate(mtp_emb)
             ttnn.deallocate(sel_hyper)
@@ -2219,7 +2256,7 @@ class Qwen4Transformer:
             L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
             emb2_3d = ttnn.embedding(self._v2_tokens, self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
             emb2 = ttnn.reshape(emb2_3d, [1, 1, 2, self.args.dim])
-            hx = ttnn.concat([emb2] * self.args.hc_count, dim=1, memory_config=L1)
+            hx = self._streams_from_embedding(emb2)
             ttnn.deallocate(emb2)
             pos2_u32 = ttnn.typecast(self._v2_rope_pos2, ttnn.uint32)
             cos2 = ttnn.embedding(pos2_u32, self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
@@ -2230,9 +2267,10 @@ class Qwen4Transformer:
             hx, c0 = self.layers[0].verify_two(hx, cos2, sin2, pos2_1d, self._v2_page_table)
             ple_x0, ple_x1 = None, None
             if self.layers[1].ple is not None and ple_emb2 is not None:
+                hx = self._stream_tiles(hx)
                 hx_ple, ple_x0, ple_x1 = self.layers[1].ple.forward_traced_v2_ondevice(hx, self._v2_ple_emb)
                 ttnn.deallocate(hx)
-                hx = hx_ple
+                hx = self._streams_from_tiles(hx_ple)
             cands = [(self.layers[0], c0)]
             qsa_dctx_v2s = None
             if self._qsa_active():
@@ -2241,7 +2279,7 @@ class Qwen4Transformer:
             hn_cur = None
             n_layers = len(self.layers)
             for idx in range(1, n_layers):
-                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else None
+                nxt_hc = self.layers[idx + 1].attn_hc if (idx + 1) < n_layers else self._after_last_layer()
                 hx, ci, hn_cur = self.layers[idx].verify_two(
                     hx, cos2, sin2, pos2_1d, self._v2_page_table, hn_in=hn_cur, next_attn_hc=nxt_hc,
                     qsa_decode_ctx=qsa_dctx_v2s,
@@ -2250,7 +2288,8 @@ class Qwen4Transformer:
             ttnn.deallocate(cos2)
             ttnn.deallocate(sin2)
 
-            h_last, _ = self.final_mixer.mix(hx)
+            h_last = self._final_mix(hx, hn_cur)
+            hx = self._stream_tiles(hx)
             chunks = self.lm_head.forward_chunks_device(h_last)
             ttnn.deallocate(h_last)
             if len(chunks) == 1:
@@ -2300,7 +2339,7 @@ class Qwen4Transformer:
             draft_h = mtp.forward_hidden(
                 mtp_emb, sel_hyper, mtp_cos, mtp_sin,
                 mode="decode", valid_len=1, position_tensor=self._v2s_mtp_pos_i32, page_table=self._page_table,
-                qsa_decode_ctx=qsa_dctx_mtps,
+                qsa_decode_ctx=qsa_dctx_mtps, hc_decode=self._hc_decode,
             )
             ttnn.deallocate(mtp_emb)
             ttnn.deallocate(sel_hyper)
@@ -2495,6 +2534,8 @@ class Qwen4Transformer:
 
         Returns (t0, t1, t2, accepted_count, next_draft1, next_draft2).
         """
+        if self._hc_decode is not None:
+            raise ValueError("QWEN4_HC_DECODE_FUSED=1 does not support chained drafts yet")
         if getattr(self, "_v3_tokens", None) is None:
             self._init_v3_buffers()
 
@@ -2896,7 +2937,7 @@ class Qwen4Transformer:
         L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         emb_3d = ttnn.embedding(bufs["tok"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1)
         emb_4d = ttnn.reshape(emb_3d, [1, 1, bucket, self.args.dim])
-        hx = ttnn.concat([emb_4d] * self.args.hc_count, dim=1, memory_config=L1)
+        hx = self._streams_from_embedding(emb_4d)
         ttnn.deallocate(emb_4d)
 
         cos_b = ttnn.reshape(
@@ -2915,11 +2956,12 @@ class Qwen4Transformer:
             hx, cos_b, sin_b, pos_i32, pt_b, batch=bucket, hn_in=None, next_attn_hc=None,
         )
         if self.layers[1].ple is not None:
+            hx = self._stream_tiles(hx)
             hx_ple = self.layers[1].ple.forward_traced_batched(
                 hx, bufs["ple_emb"], bufs["ple_r0"], bufs["ple_r1"], bufs["ple_r2"], bufs["ple_gvn_out"],
             )
             ttnn.deallocate(hx)
-            hx = hx_ple
+            hx = self._streams_from_tiles(hx_ple)
 
         qsa_dctx = self._batched_qsa_ctx(
             qsa_key, pt_b, pos_i32, bufs["pos_u32"], bucket,
@@ -2928,15 +2970,15 @@ class Qwen4Transformer:
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
-            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
+            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else self._after_last_layer()
             hx, hn_next = self.layers[idx].decode_batched(
                 hx, cos_b, sin_b, pos_i32, pt_b, batch=bucket, hn_in=hn_next, next_attn_hc=next_hc,
                 qsa_decode_ctx=qsa_dctx,
             )
         ttnn.deallocate(cos_b); ttnn.deallocate(sin_b)
 
-        h_last, _ = self.final_mixer.mix(hx)
-        ttnn.deallocate(hx)
+        h_last = self._final_mix(hx, hn_next)
+        hc_decode_fused.free(hx)
         chunks = self.lm_head.forward_chunks_device(h_last)
         ttnn.deallocate(h_last)
         rm_chunks = []
@@ -3169,7 +3211,7 @@ class Qwen4Transformer:
     def _run_b2_mtp_verify_body(self, bufs: dict, qsa_key=(False, 0)):
         L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         emb4 = ttnn.reshape(ttnn.embedding(bufs["tok4"], self._embed_dev, layout=ttnn.TILE_LAYOUT, memory_config=L1), [1, 1, 4, self.args.dim])
-        hx = ttnn.concat([emb4] * self.args.hc_count, dim=1, memory_config=L1)
+        hx = self._streams_from_embedding(emb4)
         ttnn.deallocate(emb4)
         cos4 = ttnn.reshape(ttnn.embedding(bufs["pos4_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 4, 64])
         sin4 = ttnn.reshape(ttnn.embedding(bufs["pos4_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 4, 64])
@@ -3180,11 +3222,12 @@ class Qwen4Transformer:
             shadow_rec=s0_rec, shadow_conv=s0_conv, hn_in=None, next_attn_hc=None,
         )
         if self.layers[1].ple is not None:
+            hx = self._stream_tiles(hx)
             hx_ple = self.layers[1].ple.forward_traced_batched(
                 hx, bufs["ple_emb4"], bufs["ple_r0"], bufs["ple_r1"], bufs["ple_r2"], bufs["ple_gvn4"],
             )
             ttnn.deallocate(hx)
-            hx = hx_ple
+            hx = self._streams_from_tiles(hx_ple)
         qsa_dctx = self._batched_qsa_ctx(
             qsa_key, bufs["pt4"], bufs["pos4"], bufs["pos4_u32"], 4,
             self._qsa_scratch and self._qsa_scratch.b2_mtp_slot_ids, [(0, 0b0011), (2, 0b1100)], bufs["v_split"],
@@ -3192,7 +3235,7 @@ class Qwen4Transformer:
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
-            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else None
+            next_hc = self.layers[idx + 1].attn_hc if idx + 1 < n_layers else self._after_last_layer()
             if self.layers[idx].is_full_attention:
                 sr = sc = None
             else:
@@ -3203,8 +3246,9 @@ class Qwen4Transformer:
                 qsa_decode_ctx=qsa_dctx,
             )
         ttnn.deallocate(cos4); ttnn.deallocate(sin4)
+        hx = self._stream_tiles(hx)
         ttnn.copy(hx, bufs["hx4_out"])
-        h_last, _ = self.final_mixer.mix(hx)
+        h_last = self._final_mix(hx, hn_next)
         ttnn.deallocate(hx)
         chunks = self.lm_head.forward_chunks_device(h_last)
         ttnn.deallocate(h_last)
@@ -3226,7 +3270,7 @@ class Qwen4Transformer:
                 qsa_key, bufs["d_pt2"], bufs["d_pos2"], bufs["d_pos2_u32"], 2,
                 self._qsa_scratch and self._qsa_scratch.batched_slot_ids[2], [(0, 0b0001), (1, 0b0010)], bufs["d_split"],
             )
-        draft_h = mtp.forward_hidden_batched(emb2, bufs["d_hx2"], cos2, sin2, bufs["d_pos2"], bufs["d_pt2"], batch=2, qsa_decode_ctx=qsa_dctx_m)
+        draft_h = mtp.forward_hidden_batched(emb2, bufs["d_hx2"], cos2, sin2, bufs["d_pos2"], bufs["d_pt2"], batch=2, qsa_decode_ctx=qsa_dctx_m, hc_decode=self._hc_decode)
         ttnn.deallocate(emb2); ttnn.deallocate(cos2); ttnn.deallocate(sin2)
         draft_logits = self.lm_head.forward_draft_logits_device(draft_h, num_chunks=3)
         ttnn.deallocate(draft_h)

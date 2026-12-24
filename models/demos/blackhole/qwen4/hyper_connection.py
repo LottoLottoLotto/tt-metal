@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 import ttnn
 from models.common.modules.moe.tt_moe_local import decode_program_config
+from models.demos.blackhole.qwen4 import hc_decode_fused
 from models.demos.blackhole.qwen4.hc_prefill_kernels import (
     hc_prefill_combine,
     hc_prefill_mix_reduce,
@@ -187,6 +188,8 @@ class Qwen4HyperConnection:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG if dev is not None else None,
             )
 
+        # QWEN4_HC_DECODE_FUSED=1: decode runs hc_decode_fused.py on its own weights; those above stay for prefill.
+        self.fused_site = hc_decode_fused.HCSite(device, state_dict, prefix) if hc_decode_fused.enabled() else None
         self.norm_w = _cached_tensor(hc_cache, "norm_w", device, _build_norm)
         self.norm_w_rm = _cached_tensor(hc_cache, "norm_w_rm", device, _build_norm_rm)
         self.w_down_inj = _cached_tensor(hc_cache, "w_down_inj", device, _build_down_inj)
@@ -200,14 +203,17 @@ class Qwen4HyperConnection:
         self.w_up = _cached_tensor(hc_cache, w_up_cache_name, device, _build_up)
         # Batched [1, 4, 256, 2048] view of w_up for bit-identical zero-slice/zero-concat prefill HC mix.
         # (w_down stays on 2D/1D mcast linear to avoid Reuse-factory TF32 partial-reload bug 1c1ca93cb0.)
-        _w_up_4d = ttnn.reshape(self.w_up, [1, 1, hc_lowrank, self.hc_hidden_size])
-        _w_up_slices = [
-            ttnn.slice(_w_up_4d, [0, 0, 0, s * hidden_size], [1, 1, hc_lowrank, (s + 1) * hidden_size], memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            for s in range(hc_count)
-        ]
-        self.w_up_4 = ttnn.concat(_w_up_slices, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        for _sl in _w_up_slices:
-            ttnn.deallocate(_sl)
+        # Only prefill without QWEN4_HC_STREAM uses it; the fused decode weights take its DRAM.
+        self.w_up_4 = None
+        if self.fused_site is None:
+            _w_up_4d = ttnn.reshape(self.w_up, [1, 1, hc_lowrank, self.hc_hidden_size])
+            _w_up_slices = [
+                ttnn.slice(_w_up_4d, [0, 0, 0, s * hidden_size], [1, 1, hc_lowrank, (s + 1) * hidden_size], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                for s in range(hc_count)
+            ]
+            self.w_up_4 = ttnn.concat(_w_up_slices, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for _sl in _w_up_slices:
+                ttnn.deallocate(_sl)
 
         # 110-core 1D multicast decode program configs (grid 11x10 on Blackhole P150)
         grid = device.compute_with_storage_grid_size()
@@ -239,7 +245,13 @@ class Qwen4HyperConnection:
         hyper_x: ttnn.Tensor,
         memory_config: ttnn.MemoryConfig | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
-        """hyper_x: [1, 4, rows, 2048] -> (mixed_input [1, 1, rows, 2048], inj_raw [1, 1, rows, 32] or None)."""
+        """hyper_x: [1, 4, rows, 2048] -> (mixed_input [1, 1, rows, 2048], inj_raw [1, 1, rows, 32] or None).
+
+        With a fused decode stream (hc_decode_fused.HCStream) the stream itself stands for the gates it holds; the same
+        in the three methods below.
+        """
+        if isinstance(hyper_x, hc_decode_fused.HCStream):
+            return hyper_x.step(site=self.fused_site), hyper_x
         rows = int(hyper_x.shape[-2])
         is_decode = rows <= 32
         mc = memory_config if memory_config is not None else (
@@ -344,6 +356,11 @@ class Qwen4HyperConnection:
             return mixed, inj_raw
         else:
             # Prefill (rows > 32): fused 110-core DRAM-streaming pack4 + mix_reduce
+            if self.w_up_4 is None:
+                raise RuntimeError(
+                    f"QWEN4_HC_DECODE_FUSED=1 has no weights for the unstreamed prefill of {rows} rows: it needs "
+                    "QWEN4_HC_STREAM=1, a prefill length that program takes, and its free L1"
+                )
             use_pf_fused = (rows % 32 == 0 and self.hc_count == 4 and self.hidden_size == 2048 and mc == ttnn.DRAM_MEMORY_CONFIG)
             if use_pf_fused:
                 hn8 = hc_prefill_pack4(hn4)
@@ -407,6 +424,8 @@ class Qwen4HyperConnection:
 
     def mix_from_hn(self, hn: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Fast 2-op HC mix consuming pre-normalized hn from hc_combine_rmsnorm (deallocates hn)."""
+        if isinstance(hn, tuple):  # combine_and_rmsnorm of a fused stream has run the whole mix
+            return hn
         low_act, inj_raw = hc_down_silu(hn, self.w_down_inj, use_combine=self.use_combine)
         mixed = hc_up_mix(low_act, self.w_up, hn)
         ttnn.deallocate(low_act)
@@ -421,6 +440,8 @@ class Qwen4HyperConnection:
         next_hc: "Qwen4HyperConnection",
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Fused 64-core combine + next HC's rmsnorm_pack -> (hyper_out [1,4,M,2048], hn_next [1,32,M,256])."""
+        if isinstance(hyper_x, hc_decode_fused.HCStream):
+            return hyper_x, (hyper_x.step(y=block_out, site=next_hc.fused_site), hyper_x)
         return hc_combine_rmsnorm(hyper_x, block_out, inj_raw, next_hc.norm_w_rm, eps=next_hc.eps, split_k=32)
 
     def combine(
@@ -431,6 +452,9 @@ class Qwen4HyperConnection:
         memory_config: ttnn.MemoryConfig | None = None,
     ) -> ttnn.Tensor:
         """hyper_x: [1, 4, rows, 2048], block_out: [1, 1, rows, 2048], inj_raw: [1, 1, rows, 32] -> [1, 4, rows, 2048]."""
+        if isinstance(hyper_x, hc_decode_fused.HCStream):
+            hyper_x.step(y=block_out)
+            return hyper_x
         rows = int(hyper_x.shape[-2])
         if rows <= 16 and memory_config is None:
             inj_tile_idx = 8 if int(inj_raw.shape[-1]) >= 288 else 0
