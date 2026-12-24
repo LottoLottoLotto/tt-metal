@@ -6,6 +6,9 @@
 //  * the operands of chunk c arrive in this core's L1 ring from gdn_prefill_prep_kernel.cpp, which documents the hand-off;
 //  * the initial state is read straight from, and the final state (the SFPU FLOAT32 -> BF16 typecast) written straight
 //    to, the live row-major L1 shards. Each core touches only its own head's rows.
+// STATE_FP32=1 changes bits: the state update S * dl + k_dec^T @ v_new runs in one SFPU pass on full FLOAT32 operands. On
+// the FPU every operand is cut toward zero to 10 (SrcB) or 9 (SrcA) fraction bits, once per 32 tokens, which shrinks the
+// state of heads with almost no decay by half over 90K tokens.
 #include <cstdint>
 #include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_TRISC)
@@ -17,6 +20,24 @@
 #include "api/compute/bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
+#if STATE_FP32
+#include "api/compute/cb_api.h"
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpu/ckernel_sfpu_converter.h"
+// DEST tile 0 = tile 0 * scale + tile 2, called per face.
+static void state_update_face(uint32_t scale_bits) {
+    using namespace sfpi;
+    constexpr int kTileRows = 32;  // DEST rows of one tile in SFPU strides
+    const vFloat scale = ckernel::sfpu::Converter::as_float(scale_bits);
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; ++d) {
+        dst_reg[0] = dst_reg[0] * scale + dst_reg[2 * kTileRows];
+        dst_reg++;
+    }
+}
+#endif
+#endif
 #endif
 
 namespace gdn_scan {
@@ -30,6 +51,7 @@ constexpr uint32_t kK = 4, kV = 4, kKV = kK * kV;
 constexpr uint32_t vbeta = 25, kd = 26, qdecay = 27, intra = 28, kdect = 29, dl = 30, tinv = 31;
 constexpr uint32_t s_in = 0, s_a = 1, s_b = 2, kds = 3, qds = 4, diff = 5, vnew = 6, iv = 7, supd = 8, sdl = 9, out = 16;
 constexpr uint32_t s_last = 10;  // the buffer of s_b, unpacked to DEST at full precision
+[[maybe_unused]] constexpr uint32_t s_a_full = 12;  // the same view of s_a, only with STATE_FP32
 constexpr uint32_t s_out = 11;
 // The last chunk writes s_b's buffer, so it must not read it.
 static_assert(kChunks % 2 == 0 || kChunks == 1);
@@ -82,6 +104,45 @@ FORCE_INLINE void row_times_state(uint32_t a, uint32_t s, uint32_t cb) {
             for (uint32_t r = 0; r < kK; ++r) matmul_tiles(a, s, r, r * kV + t + c, c);
     });
 }
+#if STATE_FP32
+// next = s * dl + supd, two tiles per DEST window (0, 1 = state, 2, 3 = update). supd and the full views of s_a and s_b
+// unpack straight to DEST. Those views are never waited for or popped: each buffer holds exactly one state, so their read
+// pointers stay at its start, and the caller has waited on s itself. The BF16 initial state loses nothing through SrcA.
+FORCE_INLINE void update_state(uint32_t s, uint32_t next) {
+    const uint32_t full = s == s_a ? s_a_full : s == s_b ? s_last : s_in;
+    cb_wait_front(dl, 1);
+    cb_wait_front(supd, kKV);
+    UNPACK(asm volatile("fence");)  // the ring slot was written by another core
+    [[maybe_unused]] const uint32_t scale_bits = read_tile_value(dl, 0, 0);
+    reconfig_data_format_srca(full);
+    copy_tile_to_dst_init_short(full);
+    MATH((SFPU_UNARY_INIT(identity)));
+    cb_reserve_back(next, kKV);
+    for (uint32_t t = 0; t < kKV; t += 2) {
+        tile_regs_acquire();
+        if (s == s_in) {
+            reconfig_data_format_srca(s_in);
+            copy_tile_to_dst_init_short(s_in);
+        }
+        for (uint32_t j = 0; j < 2; ++j) copy_tile(full, t + j, j);
+        if (s == s_in) {
+            reconfig_data_format_srca(supd);
+            copy_tile_to_dst_init_short(supd);
+        }
+        for (uint32_t j = 0; j < 2; ++j) copy_tile(supd, t + j, 2 + j);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(state_update_face, 0, VectorMode::RC, scale_bits)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(state_update_face, 1, VectorMode::RC, scale_bits)));
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < 2; ++j) pack_tile(j, next);
+        tile_regs_release();
+    }
+    cb_push_back(next, kKV);
+    cb_pop_front(dl, 1);
+    cb_pop_front(supd, kKV);
+    cb_pop_front(s, kKV);
+}
+#endif
 FORCE_INLINE void step(uint32_t s, uint32_t next) {
     cb_wait_front(kd, kK);
     cb_wait_front(qdecay, kK);
@@ -92,12 +153,14 @@ FORCE_INLINE void step(uint32_t s, uint32_t next) {
     row_times_state(qdecay, s, qds);
     cb_pop_front(kd, kK);
     cb_pop_front(qdecay, kK);
+#if !STATE_FP32
     cb_wait_front(dl, 1);
     reconfig_data_format(s, dl);
     mul_tiles_bcast_scalar_init_short(s, dl);
     emit(sdl, kKV, [&](uint32_t t) { for (uint32_t j = 0; j < 4; ++j) mul_tiles_bcast_scalar(s, dl, t + j, 0, j); });
     cb_pop_front(dl, 1);
     cb_pop_front(s, kKV);
+#endif
     // v_new = T_inv @ (v_beta - kd @ S)
     cb_wait_front(vbeta, kV);
     cb_wait_front(kds, kV);
@@ -132,11 +195,15 @@ FORCE_INLINE void step(uint32_t s, uint32_t next) {
     emit(out, kV, [&](uint32_t t) { for (uint32_t j = 0; j < 4; ++j) add_tiles(qds, iv, t + j, t + j, j); });
     cb_pop_front(qds, kV);
     cb_pop_front(iv, kV);
+#if STATE_FP32
+    update_state(s, next);
+#else
     cb_wait_front(sdl, kKV);
     cb_wait_front(supd, kKV);
     emit(next, kKV, [&](uint32_t t) { for (uint32_t j = 0; j < 4; ++j) add_tiles(sdl, supd, t + j, t + j, j); });
     cb_pop_front(sdl, kKV);
     cb_pop_front(supd, kKV);
+#endif
 }
 }  // namespace
 #endif

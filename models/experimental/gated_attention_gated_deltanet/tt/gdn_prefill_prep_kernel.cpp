@@ -188,6 +188,9 @@ void prep() {
     exp_of(decay, dexp, VectorMode::C);
     transposed(decay, drow, 0, n);
     need(t1, n);
+#if STATE_FP32
+    exp_of(t1, o_dl, VectorMode::C);  // exp(sum of g) at full precision; the product below cuts both factors first
+#endif
     sub(t1, decay, t2);
     drop(t1, n);
     drop(g, n);
@@ -270,7 +273,13 @@ void prep() {
         mm(nd, 1, t2, t1);
         switch (m) {
             case 2: need(qk, n); mul(qk, lmask, 1, o_intra, n); drop(qk, n); drop(lmask, n); break;
-            case 3: mul(dfac, dexp, 1, o_dl, n); drop(dfac, n); drop(dexp, n); break;
+            case 3:
+#if !STATE_FP32
+                mul(dfac, dexp, 1, o_dl, n);
+#endif
+                drop(dfac, n);
+                drop(dexp, n);
+                break;
             case 4: need(sq, nw); transposed(sq, o_kdect, 0, kW); break;
             case 5: transposed(sq, o_kdect, kW, kW); drop(sq, nw); break;
             default: break;

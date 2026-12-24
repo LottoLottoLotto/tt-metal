@@ -5,6 +5,7 @@ QWEN4_GDN_MM_CFG=1      explicit program configs for the qkv, gate and output pr
 QWEN4_GDN_FIR_DIRECT=1  causal convolution straight from the projection output and the live L1 history
 QWEN4_GDN_FAST_RULE=1   decay/beta, chunk preparation and chunk scan, reading and writing the live L1 state
 QWEN4_GDN_L1=1          short-lived activations in interleaved L1 (needs the three flags above)
+QWEN4_GDN_STATE_FP32=1  NOT EXACT: the fused rule's state update in full FLOAT32 (needs QWEN4_GDN_FAST_RULE)
 """
 from functools import lru_cache
 import os
@@ -209,8 +210,12 @@ _SCAN = [(x, y) for x in (2, 5, 8) for y in range(10)] + [(10, 4), (10, 5)]  # v
 _PREP = [(x, y) for y in range(10) for x in range(11) if (x, y) not in _SCAN]
 
 
+def state_fp32():
+    return enabled("QWEN4_GDN_STATE_FP32")
+
+
 def _rule_cbs():
-    f32 = ttnn.float32
+    f32, full = ttnn.float32, state_fp32()
     ranges = lambda cores: ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
     prep, scan = ranges(_PREP), ranges(_SCAN)
     # The hand-off ring comes first and covers every core: producers address it by their own copy's address.
@@ -221,14 +226,19 @@ def _rule_cbs():
     cbs += [_cb(i, 4 * b, prep, f32) for i in (13, 14, 15)] + [_cb(10, 8 * b, prep, f32)]
     cbs += [_cb(i, 2 * b, prep, f32) for i in (11, 12)] + [_cb(i, b, prep, f32) for i in (17, 18, 19, 20, 21, 22, 23, 24)]
     cbs += [_cb(0, 16, scan), _cb(11, 16, scan), _cb(16, 8, scan, f32)]
-    cbs += [_cb(i, 4, scan, f32) for i in (3, 4, 5, 6, 7)] + [_cb(i, 16, scan, f32) for i in (1, 8, 9)]
-    state = _cb(2, 16, scan, f32)  # shared with 10, its full-precision view
-    state.format_descriptors = [*state.format_descriptors, *_cb(10, 16, scan, f32).format_descriptors]
-    return prep, scan, cbs + [state]
+    cbs += [_cb(i, 4, scan, f32) for i in (3, 4, 5, 6, 7)] + [_cb(i, 16, scan, f32) for i in ((8,) if full else (1, 8, 9))]
+    # The second index of a state buffer is its full-precision view.
+    for index, view in ((2, 10), (1, 12)) if full else ((2, 10),):
+        state = _cb(index, 16, scan, f32)
+        state.format_descriptors = [*state.format_descriptors, *_cb(view, 16, scan, f32).format_descriptors]
+        cbs.append(state)
+    return prep, scan, cbs
 
 
 def rule_supported(device, state, ab_weight, scale, bias, heads, tokens, valid_len):
     """Decided before the convolution touches the live history: a refusal leaves both states to the stock path."""
+    if state_fp32() and not enabled("QWEN4_GDN_FAST_RULE"):
+        raise RuntimeError("QWEN4_GDN_STATE_FP32=1 needs QWEN4_GDN_FAST_RULE=1: the stock chunk rule has no such mode")
     if not enabled("QWEN4_GDN_FAST_RULE") or not on_grid(device) or heads != (16, 128, 32, 128):
         return False
     if os.environ.get("QWEN_GDN_FP32_G", "1") != "1" or os.environ.get("QWEN4_GDN_PREFILL_PHASED", "1") == "0":
@@ -284,6 +294,8 @@ def chunk_rule(q, k, v, g, beta, state, tokens, valid_len):
     device, chunks = q.device(), tokens // 32
     o = _empty((32, tokens, 128), ttnn.float32, device)
     prep, scan, cbs = _rule_cbs()
+    full = state_fp32()
+    defines, to_dest = [("STATE_FP32", str(int(full)))], (8, 10, 12) if full else (10,)
     shard = state.memory_config().shard_spec
     shard_rows = int(shard.shape[0])
     named = [("batch", _BATCH), ("chunks", chunks), ("depth", _DEPTH), ("producers", len(_PREP)),
@@ -296,14 +308,14 @@ def chunk_rule(q, k, v, g, beta, state, tokens, valid_len):
                   for c in ttnn.corerange_to_cores(shard.grid, row_wise=True)]
         args = [(ttnn.CoreCoord(*c), [head, head * 128 % shard_rows, *owners[
             head * 128 // shard_rows:(head * 128 + 127) // shard_rows + 1]]) for head, c in enumerate(_SCAN)]
-        return scan, named, args, _compute(ttnn.MathFidelity.HiFi4, True, (10,)), []
+        return scan, named, args, _compute(ttnn.MathFidelity.HiFi4, True, to_dest), defines
 
     kernels = _kernels(
-        "gdn_prefill_prep_kernel.cpp", chunks, [*(int(t.buffer_address()) for t in (q, k, v, g, beta)), int(valid_len)],
+        "gdn_prefill_prep_kernel.cpp", (chunks, full), [*(int(t.buffer_address()) for t in (q, k, v, g, beta)), int(valid_len)],
         where(_SCAN), lambda: (prep, named, [(ttnn.CoreCoord(*c), [i]) for i, c in enumerate(_PREP)],
-                               _compute(ttnn.MathFidelity.HiFi4, True), []))
+                               _compute(ttnn.MathFidelity.HiFi4, True), defines))
     live = [shard_rows, int(state.buffer_address())]
-    kernels = [*kernels, *_kernels("gdn_prefill_scan_kernel.cpp", (chunks, shard_rows, str(shard.grid)),
+    kernels = [*kernels, *_kernels("gdn_prefill_scan_kernel.cpp", (chunks, shard_rows, str(shard.grid), full),
                                    [*live, *where(_PREP)], [*live, int(o.buffer_address())], scan_build)]
     semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=_core_set(), initial_value=0) for i in (0, 1)]
     ttnn.generic_op([q, k, v, g, beta, state, o], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=semaphores))
