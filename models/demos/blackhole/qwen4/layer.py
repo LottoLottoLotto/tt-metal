@@ -24,6 +24,7 @@ from models.demos.blackhole.qwen36.tt.gdn.batched_decode import (
     forward_batched_verify_b2 as gdn_forward_batched_verify_b2,
 )
 from models.demos.blackhole.qwen36.tt.moe import Qwen36MoE
+from models.demos.blackhole.qwen4.hc_decode_fused import free, HCStream
 from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection
 from models.demos.blackhole.qwen4.ple import Qwen4PLELayer
 from models.demos.blackhole.qwen4.qsa_indexer import Qwen4QSAIndexer
@@ -194,6 +195,9 @@ class Qwen4DecoderLayer:
 
         # 1. Optional PLE injection (layer 1 only)
         if not skip_ple and self.ple is not None and ple_embeddings_cpu is not None:
+            stream = hyper_x if isinstance(hyper_x, HCStream) else None
+            if stream is not None:
+                hyper_x = stream.tiles()
             hyper_next = self.ple.forward(
                 hyper_x,
                 ple_embeddings_cpu,
@@ -202,6 +206,9 @@ class Qwen4DecoderLayer:
             )
             ttnn.deallocate(hyper_x)
             hyper_x = hyper_next
+            if stream is not None:
+                hyper_x = stream.shared.load(hyper_next)
+                ttnn.deallocate(hyper_next)
 
         # 2. Attention Hyper-Connection mix -> [1, 1, rows, 2048]
         # Note: ttnn.reshape between [1, 1, rows, D] and [1, rows, D] aliases the same
@@ -256,9 +263,9 @@ class Qwen4DecoderLayer:
             hyper_mid, mlp_in, mlp_inj = streamed
         else:
             hyper_mid = self.attn_hc.combine(hyper_x, attn_out_4d, attn_inj)
-        ttnn.deallocate(hyper_x)
+        free(hyper_x)
         ttnn.deallocate(attn_out_4d)
-        ttnn.deallocate(attn_inj)
+        free(attn_inj)
         if streamed is None:
             mlp_in, mlp_inj = self.mlp_hc.mix(hyper_mid)
 
@@ -273,9 +280,9 @@ class Qwen4DecoderLayer:
             hyper_out, next_premixed = streamed[0], (streamed[1], streamed[2])
         else:
             hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
-        ttnn.deallocate(hyper_mid)
+        free(hyper_mid)
         ttnn.deallocate(mlp_out)
-        ttnn.deallocate(mlp_inj)
+        free(mlp_inj)
         if next_attn_hc is not None:
             return hyper_out, next_premixed
         return hyper_out
@@ -317,9 +324,9 @@ class Qwen4DecoderLayer:
         attn_out_4d = ttnn.reshape(attn_out_3d, [1, 1, 1, self.args.dim])
 
         hyper_mid, hn_mlp = self.attn_hc.combine_and_rmsnorm(hyper_x, attn_out_4d, attn_inj, self.mlp_hc)
-        ttnn.deallocate(hyper_x)
+        free(hyper_x)
         ttnn.deallocate(attn_out_4d)
-        ttnn.deallocate(attn_inj)
+        free(attn_inj)
 
         mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
         mlp_out = self.feed_forward.forward(mlp_in, mode="decode")
@@ -330,9 +337,9 @@ class Qwen4DecoderLayer:
         else:
             hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
             hn_next = None
-        ttnn.deallocate(hyper_mid)
+        free(hyper_mid)
         ttnn.deallocate(mlp_out)
-        ttnn.deallocate(mlp_inj)
+        free(mlp_inj)
         return hyper_out, hn_next
 
     def decode_batched(
@@ -371,9 +378,9 @@ class Qwen4DecoderLayer:
         ttnn.deallocate(attn_in_4d)
 
         hyper_mid, hn_mlp = self.attn_hc.combine_and_rmsnorm(hyper_x, attn_out_4d, attn_inj, self.mlp_hc)
-        ttnn.deallocate(hyper_x)
+        free(hyper_x)
         ttnn.deallocate(attn_out_4d)
-        ttnn.deallocate(attn_inj)
+        free(attn_inj)
 
         mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
         mlp_out = self.feed_forward._forward_routed(mlp_in, batch)
@@ -384,9 +391,9 @@ class Qwen4DecoderLayer:
         else:
             hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
             hn_next = None
-        ttnn.deallocate(hyper_mid)
+        free(hyper_mid)
         ttnn.deallocate(mlp_out)
-        ttnn.deallocate(mlp_inj)
+        free(mlp_inj)
         return hyper_out, hn_next
 
     def decode_batched_verify_b2(
@@ -428,9 +435,9 @@ class Qwen4DecoderLayer:
         ttnn.deallocate(attn_in_4d)
 
         hyper_mid, hn_mlp = self.attn_hc.combine_and_rmsnorm(hyper_x, attn_out_4d, attn_inj, self.mlp_hc)
-        ttnn.deallocate(hyper_x)
+        free(hyper_x)
         ttnn.deallocate(attn_out_4d)
-        ttnn.deallocate(attn_inj)
+        free(attn_inj)
 
         mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
         mlp_out = self.feed_forward._forward_routed(mlp_in, 4)
@@ -441,9 +448,9 @@ class Qwen4DecoderLayer:
         else:
             hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
             hn_next = None
-        ttnn.deallocate(hyper_mid)
+        free(hyper_mid)
         ttnn.deallocate(mlp_out)
-        ttnn.deallocate(mlp_inj)
+        free(mlp_inj)
         return hyper_out, hn_next
 
     def verify_two(
@@ -492,9 +499,9 @@ class Qwen4DecoderLayer:
 
         # Fused attn_hc.combine + mlp_hc.rmsnorm_pack!
         hyper_mid, hn_mlp = self.attn_hc.combine_and_rmsnorm(hyper_x, attn_out_4d, attn_inj, self.mlp_hc)
-        ttnn.deallocate(hyper_x)
+        free(hyper_x)
         ttnn.deallocate(attn_out_4d)
-        ttnn.deallocate(attn_inj)
+        free(attn_inj)
 
         mlp_in, mlp_inj = self.mlp_hc.mix_from_hn(hn_mlp)
         mlp_out = self.feed_forward.forward(mlp_in, mode="decode")
@@ -505,9 +512,9 @@ class Qwen4DecoderLayer:
         else:
             hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
             hn_next = None
-        ttnn.deallocate(hyper_mid)
+        free(hyper_mid)
         ttnn.deallocate(mlp_out)
-        ttnn.deallocate(mlp_inj)
+        free(mlp_inj)
         if next_attn_hc is not None or hn_in is not None:
             return hyper_out, candidates, hn_next
         return hyper_out, candidates
@@ -535,17 +542,17 @@ class Qwen4DecoderLayer:
         attn_out_4d = ttnn.reshape(attn_out_3d, [1, 1, rows, self.args.dim])
 
         hyper_mid = self.attn_hc.combine(hyper_x, attn_out_4d, attn_inj)
-        ttnn.deallocate(hyper_x)
+        free(hyper_x)
         ttnn.deallocate(attn_out_4d)
-        ttnn.deallocate(attn_inj)
+        free(attn_inj)
 
         mlp_in, mlp_inj = self.mlp_hc.mix(hyper_mid)
         mlp_out = self.feed_forward.forward(mlp_in, mode="decode")
         ttnn.deallocate(mlp_in)
 
         hyper_out = self.mlp_hc.combine(hyper_mid, mlp_out, mlp_inj)
-        ttnn.deallocate(hyper_mid)
+        free(hyper_mid)
         ttnn.deallocate(mlp_out)
-        ttnn.deallocate(mlp_inj)
+        free(mlp_inj)
         return hyper_out
 

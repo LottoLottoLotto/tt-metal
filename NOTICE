@@ -27,6 +27,20 @@ License available at: https://llvm.org/LICENSE.txt
 
 ================================================================================
 
+This project includes modified portions of olofj/tt-metal
+(https://github.com/olofj/tt-metal, commit dcc2c0c43584),
+Copyright 2026 Olof Johansson <olof@lixom.net>, licensed under the Apache License,
+Version 2.0, in the following files:
+
+  models/demos/blackhole/qwen4/hc_decode_fused.py
+      (from models/demos/blackhole/qwen4_a3b/tt/fused/hc.py)
+  models/demos/blackhole/qwen4/hc_olof/hc_{place.hpp,load,work_*,norm_*,coll_*}
+      (from models/demos/blackhole/qwen4_a3b/tt/fused/kernels/)
+
+Each file names its changes.
+
+================================================================================
+
 Third-Party Dependencies:
 
 The following separate and independent dependencies are utilized by this
