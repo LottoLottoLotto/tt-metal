@@ -25,15 +25,21 @@
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpu/ckernel_sfpu_converter.h"
-// DEST tile 0 = tile 0 * scale + tile 2, called per face.
-static void state_update_face(uint32_t scale_bits) {
+// DEST tiles 0, 1 = tiles 0, 1 * scale + tiles 2, 3. One call for all eight faces; two vectors at a time hide the latency
+// of the multiply-add.
+static void state_update_tiles(uint32_t scale_bits) {
     using namespace sfpi;
-    constexpr int kTileRows = 32;  // DEST rows of one tile in SFPU strides
+    constexpr int kUpdate = 2 * 32;  // two tiles further, in SFPU strides
     const vFloat scale = ckernel::sfpu::Converter::as_float(scale_bits);
 #pragma GCC unroll 8
-    for (int d = 0; d < 8; ++d) {
-        dst_reg[0] = dst_reg[0] * scale + dst_reg[2 * kTileRows];
-        dst_reg++;
+    for (int i = 0; i < 2 * 32; i += 2) {
+        vFloat a = dst_reg[0], b = dst_reg[1];
+        vFloat ua = dst_reg[kUpdate], ub = dst_reg[kUpdate + 1];
+        a = a * scale + ua;
+        b = b * scale + ub;
+        dst_reg[0] = a;
+        dst_reg[1] = b;
+        dst_reg += 2;
     }
 }
 #endif
@@ -130,8 +136,7 @@ FORCE_INLINE void update_state(uint32_t s, uint32_t next) {
             copy_tile_to_dst_init_short(supd);
         }
         for (uint32_t j = 0; j < 2; ++j) copy_tile(supd, t + j, 2 + j);
-        MATH((_llk_math_eltwise_unary_sfpu_params_(state_update_face, 0, VectorMode::RC, scale_bits)));
-        MATH((_llk_math_eltwise_unary_sfpu_params_(state_update_face, 1, VectorMode::RC, scale_bits)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(state_update_tiles, 0, VectorMode::None, scale_bits)));
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t j = 0; j < 2; ++j) pack_tile(j, next);
