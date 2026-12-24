@@ -268,7 +268,7 @@ class Qwen4Transformer:
         self._dec_rope_pos1 = None
         self._v2_rope_pos2 = None
         self._batched_gdn_states = []  # list of (layer, bat_rec [cap,32,128,128], bat_conv [cap,3,8192])
-        self._batched_traces = {}      # bucket, or (bucket, qsa key) -> trace_id
+        self._batched_traces = {}      # bucket -> trace_id
         self._batched_bufs = {}        # bucket -> dict of persistent device IO buffers
 
         self.seq_pos = 0
@@ -608,18 +608,12 @@ class Qwen4Transformer:
                     ttnn.release_trace(self.device, tid)
             self._batched_traces.clear()
             for _bufs in getattr(self, "_batched_bufs", {}).values():
-                for _chunks in _bufs["logits_rm"].values():
-                    for _c in _chunks:
+                if _bufs.get("logits_rm") is not None:
+                    for _c in _bufs["logits_rm"]:
                         ttnn.deallocate(_c)
-                _bufs["logits_rm"] = {}
+                    _bufs["logits_rm"] = None
         if getattr(self, "_b2_mtp_bufs", None) is not None:
             _b2b = self._b2_mtp_bufs
-            for _set in _b2b["parked"].values():
-                for _k in ("v_trace_id", "d_trace_id"):
-                    ttnn.release_trace(self.device, _set[_k])
-                for _c in (*_set["v_chunks"], _set["d_logits_rm"]):
-                    ttnn.deallocate(_c)
-            _b2b["parked"] = {}
             for _k in ("v_trace_id", "d_trace_id"):
                 _tid = _b2b.get(_k)
                 if _tid is not None:
@@ -2893,7 +2887,7 @@ class Qwen4Transformer:
                 dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
             ),
             "split": self._split_buffers(bucket),
-            "logits_rm": {},  # trace key -> output chunks
+            "logits_rm": None,
         }
         self._batched_bufs[bucket] = bufs
         return bufs
@@ -2988,8 +2982,7 @@ class Qwen4Transformer:
                     or getattr(self, "_v2s_trace_captured", False)
                     or getattr(self, "_v2g_trace_captured", False)
                     or getattr(self, "_v3_trace_captured", False)
-                    # With QWEN4_MULTI_SPARSE the dense and the sparse trace of one batch size live side by side.
-                    or any(not self._multi_sparse or key[0] != bucket for key in self._batched_traces)
+                    or bool(self._batched_traces)
                     or (getattr(self, "_b2_mtp_bufs", None) is not None and self._b2_mtp_bufs.get("v_trace_id") is not None)
                 ):
                     self.release_traces()
@@ -3002,11 +2995,13 @@ class Qwen4Transformer:
                 ttnn.synchronize_device(self.device)
                 for c in warm_chunks:
                     ttnn.deallocate(c)
-                for c in bufs["logits_rm"].pop(trace_key, ()):
-                    ttnn.deallocate(c)
+                if bufs["logits_rm"] is not None:
+                    for c in bufs["logits_rm"]:
+                        ttnn.deallocate(c)
+                    bufs["logits_rm"] = None
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
-                    bufs["logits_rm"][trace_key] = self._run_batched_body(bucket, bufs, qsa_key)
+                    bufs["logits_rm"] = self._run_batched_body(bucket, bufs, qsa_key)
                 finally:
                     ttnn.end_trace_capture(self.device, tid, cq_id=0)
                 self._batched_traces[trace_key] = tid
@@ -3057,7 +3052,7 @@ class Qwen4Transformer:
 
             if use_trace:
                 ttnn.execute_trace(self.device, self._batched_traces[trace_key], cq_id=0, blocking=False)
-                out_chunks = bufs["logits_rm"][trace_key]
+                out_chunks = bufs["logits_rm"]
             else:
                 out_chunks = self._run_batched_body(bucket, bufs, qsa_key)
 
@@ -3163,7 +3158,6 @@ class Qwen4Transformer:
             "d_hx2": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 2, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
             "v_split": self._split_buffers(4),
             "d_split": self._split_buffers(2),
-            "parked": {},  # qsa key -> live traces and outputs of the other attention mode
             "v_trace_id": None,
             "v_chunks": None,
             "d_trace_id": None,
@@ -3263,14 +3257,6 @@ class Qwen4Transformer:
         for slot in (0, 1):
             self.reset_slot(slot)
 
-    @staticmethod
-    def _swap_b2_traces(bufs: dict, qsa_key) -> None:
-        """Keep the live traces of the current attention mode and bring up those of qsa_key, if they were captured."""
-        names = ("v_trace_id", "v_chunks", "d_trace_id", "d_logits_rm")
-        bufs["parked"][bufs["qsa_key"]] = {n: bufs[n] for n in names}
-        bufs.update(bufs["parked"].pop(qsa_key, dict.fromkeys(names)))
-        bufs["qsa_key"] = qsa_key
-
     def verify_batched_b2_mtp1(
         self,
         cur_toks: list[int],
@@ -3302,8 +3288,6 @@ class Qwen4Transformer:
         sparse = self._sparse_slots(positions[:2])
         qsa_key = self._batched_qsa_key([int(p) + 1 for p in positions[:2]], sparse)
         self._bind_batched_gdn_states(True)
-        if self._multi_sparse and bufs["v_trace_id"] is not None and bufs["qsa_key"] != qsa_key:
-            self._swap_b2_traces(bufs, qsa_key)
         try:
             if use_trace and (bufs["v_trace_id"] is None or (self._qsa_enabled and bufs.get("qsa_key") != qsa_key)):
                 if (
@@ -3340,24 +3324,24 @@ class Qwen4Transformer:
                     ttnn.end_trace_capture(self.device, did, cq_id=0)
                 bufs["d_trace_id"] = did
                 bufs["qsa_key"] = qsa_key
-                if not bufs["rb_traces"]:  # the same for both attention modes
-                    # Copy live slot [0,1] into shadows first so rb_traces warmup is a 100% identity no-op!
+                bufs["rb_traces"] = {}
+                # Copy live slot [0,1] into shadows first so rb_traces warmup is a 100% identity no-op!
+                for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
+                    copy_state_rows(bat_rec, s_rec, [0, 1], [0, 1])
+                    copy_state_rows(bat_conv, s_conv, [0, 1], [0, 1])
+                for mask_key, rslots in ((1, [0]), (2, [1]), (3, [0, 1])):
                     for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
-                        copy_state_rows(bat_rec, s_rec, [0, 1], [0, 1])
-                        copy_state_rows(bat_conv, s_conv, [0, 1], [0, 1])
-                    for mask_key, rslots in ((1, [0]), (2, [1]), (3, [0, 1])):
+                        copy_state_rows(s_rec, bat_rec, rslots, rslots)
+                        copy_state_rows(s_conv, bat_conv, rslots, rslots)
+                    ttnn.synchronize_device(self.device)
+                    rid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    try:
                         for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
                             copy_state_rows(s_rec, bat_rec, rslots, rslots)
                             copy_state_rows(s_conv, bat_conv, rslots, rslots)
-                        ttnn.synchronize_device(self.device)
-                        rid = ttnn.begin_trace_capture(self.device, cq_id=0)
-                        try:
-                            for (_layer, bat_rec, bat_conv), (s_rec, s_conv) in zip(self._batched_gdn_states, bufs["shadows"]):
-                                copy_state_rows(s_rec, bat_rec, rslots, rslots)
-                                copy_state_rows(s_conv, bat_conv, rslots, rslots)
-                        finally:
-                            ttnn.end_trace_capture(self.device, rid, cq_id=0)
-                        bufs["rb_traces"][mask_key] = rid
+                    finally:
+                        ttnn.end_trace_capture(self.device, rid, cq_id=0)
+                    bufs["rb_traces"][mask_key] = rid
 
             _prof = os.environ.get("QWEN4_PROFILE_STEP", "0") == "1"
             if _prof:
