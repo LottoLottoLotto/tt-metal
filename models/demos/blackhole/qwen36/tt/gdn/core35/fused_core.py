@@ -27,9 +27,7 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import PerCoreRuntime
 _ROOT = "models/demos/blackhole/qwen36/tt/gdn/core35/"
 _RECURRENT = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/compute/recurrent_gated_delta_rule.cpp"
 # QWEN4_GDN_DECODE_V2=1: core_recurrence_v2.cpp, the same operations and bits in fewer DEST passes, 1..4 rows.
-# QWEN4_GDN_DECODE_V2_FULL_SYNC=1: 8 instead of 4 tiles per pass (same bits; math and packing no longer overlap).
 _V2 = os.environ.get("QWEN4_GDN_DECODE_V2", "0") == "1"
-_V2_FULL_SYNC = os.environ.get("QWEN4_GDN_DECODE_V2_FULL_SYNC", "0") == "1"
 _KT, _VT_LOCAL, _VT = 4, 2, 4
 _KEY_HEADS, _VALUE_HEADS = 16, 32
 _QKV_WIDTH = (2 * _KEY_HEADS + _VALUE_HEADS) * 128
@@ -190,8 +188,6 @@ class FusedGdnCore:
         source = _RECURRENT
         if _V2:
             source, ct[2], verify = _ROOT + "core_recurrence_v2.cpp", T, []
-            if _V2_FULL_SYNC:
-                rec_cfg.dst_full_sync_en, verify = True, [("FULL_SYNC", "1")]
         compute = ttnn.KernelDescriptor(
             kernel_source=source, core_ranges=rec_set, compile_time_args=ct, defines=verify,
             config=rec_cfg,

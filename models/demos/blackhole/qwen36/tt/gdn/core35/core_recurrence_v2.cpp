@@ -9,8 +9,6 @@
 //
 // The state update stays as r7.1 made it: decay in FP32, state * decay and + outer as two separate FP32 operations
 // (never a fused multiply-add), one round-to-nearest-even to BF16 per row.
-//
-// FULL_SYNC (define) = the compute config has dst_full_sync_en: 8 FP32 DEST tiles per acquire instead of 4.
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -48,11 +46,7 @@ constexpr uint32_t EPS_BITS = get_compile_time_arg_val(4);
 constexpr uint32_t kv = Kt * Vt;
 static_assert(T >= 1 && T <= 4);
 
-#ifdef FULL_SYNC
-constexpr uint32_t D = 8;
-#else
-constexpr uint32_t D = 4;
-#endif
+constexpr uint32_t D = 4;  // FP32 DEST tiles per acquire (half sync; 8 with full sync was slower on the card)
 
 inline void wait(uint32_t cb, uint32_t count) { CircularBuffer(cb).wait_front(count); }
 inline void pop(uint32_t cb, uint32_t count) { CircularBuffer(cb).pop_front(count); }
