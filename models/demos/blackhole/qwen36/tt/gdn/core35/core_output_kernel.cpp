@@ -50,7 +50,12 @@ constexpr uint32_t kValueHeads = get_named_compile_time_arg_val("value_heads");
 constexpr uint32_t kSourcesPerCore = 2;
 static_assert(kQkvWidth == (2 * kKeyHeads + kValueHeads) * 128);
 static_assert(kKeyHeads * kGqa == kValueHeads);
-static_assert(kNumTokens >= 1 && kNumTokens * kSourcesPerCore <= 4, "one frontend pass: <= 4 (source, token) slots");
+static_assert(kNumTokens >= 1 && kNumTokens * kSourcesPerCore <= 8, "one frontend pass: <= 8 (source, token) slots");
+// Tile row of (slot, dim) in the frontend tiles: every second row up to 4 slots, every row up to 8. The frontend is
+// elementwise, so the row does not change any value.
+constexpr uint32_t front_row(uint32_t slot, uint32_t dim) {
+    return kNumTokens <= 2 ? 8 * slot + 2 * dim : 4 * slot + dim;
+}
 // Recurrence inbox per token: q (4 dim rows), k (4), v (the V-half's 2), 64 B each; output inbox per token: the
 // two V-halves' 2 rows each.
 constexpr uint32_t kRecInboxTokenBytes = get_named_compile_time_arg_val("rec_inbox_token_bytes");
@@ -154,7 +159,7 @@ void kernel_main() {
                 const uint32_t input = source(s, token, tap);
                 const uint32_t tile = input_dst + tap * kTileBytes;
                 for (uint32_t dim_tile = 0; dim_tile < 4; ++dim_tile) {
-                    const uint32_t row = 8 * slot + 2 * dim_tile;
+                    const uint32_t row = front_row(slot, dim_tile);
                     noc_async_write(input + dim_tile * 64, get_noc_addr(tile + tile_row_offset(row, false)),
                                     kHalfRowBytes);
                     noc_async_write(input + dim_tile * 64 + 32, get_noc_addr(tile + tile_row_offset(row, true)),
@@ -204,7 +209,7 @@ void kernel_main() {
                 const uint32_t dims = kind < 2 ? 4 : 2;
                 const uint32_t base = inbox + token * kRecInboxTokenBytes + kind * 4 * 64;
                 for (uint32_t d = 0; d < dims; ++d) {
-                    const uint32_t row = 8 * slot + 2 * (first_dim + d);
+                    const uint32_t row = front_row(slot, first_dim + d);
                     const uint64_t dst = get_noc_addr(xy & 0xffff, xy >> 16, base + d * 64);
                     noc_async_write(front_src + tile_row_offset(row, false), dst, kHalfRowBytes);
                     noc_async_write(front_src + tile_row_offset(row, true), dst + 32, kHalfRowBytes);
