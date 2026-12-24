@@ -71,10 +71,10 @@ def recurrent_forward(gdn, x, mode="recurrent", chunk_size=None, valid_len=None,
     persistent_recurrent_state = gdn.recurrent_state
     recurrent_input = persistent_recurrent_state
     recurrent_row_dram = None
-    fast_rule = mode == "chunk" and x.shape[0] == 1 and rule_supported(
+    fast_rule = mode == "chunk" and rule_supported(
         gdn.device, persistent_recurrent_state, w.prefill_ab_weight, w.A_neg, w.dt_bias,
         (gdn.num_heads, gdn.head_k_dim, gdn.num_v_heads, gdn.head_v_dim), int(T), valid_len,
-    )
+    ) and x.shape[0] == 1
     if mode == "chunk" and persistent_recurrent_state.layout == ttnn.ROW_MAJOR_LAYOUT and not fast_rule:
         # The legacy prefill kernel still consumes tiles. This one-time
         # prefill-boundary conversion is not present on the decode path.

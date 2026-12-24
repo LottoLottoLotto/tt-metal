@@ -235,27 +235,36 @@ def _rule_cbs():
     return prep, scan, cbs
 
 
-def rule_supported(device, state, ab_weight, scale, bias, heads, tokens, valid_len):
+def rule_supported(*args):
     """Decided before the convolution touches the live history: a refusal leaves both states to the stock path."""
-    if state_fp32() and not enabled("QWEN4_GDN_FAST_RULE"):
-        raise RuntimeError("QWEN4_GDN_STATE_FP32=1 needs QWEN4_GDN_FAST_RULE=1: the stock chunk rule has no such mode")
-    if not enabled("QWEN4_GDN_FAST_RULE") or not on_grid(device) or heads != (16, 128, 32, 128):
-        return False
+    refusal = _rule_refusal(*args)
+    if refusal and state_fp32():
+        # The stock rule computes a different, drifting state: one prompt must never mix the two.
+        raise RuntimeError(f"QWEN4_GDN_STATE_FP32=1 needs the fused prefill rule, which cannot run: {refusal}")
+    return not refusal
+
+
+def _rule_refusal(device, state, ab_weight, scale, bias, heads, tokens, valid_len):
+    """Why the fused rule cannot run, or None."""
+    if not enabled("QWEN4_GDN_FAST_RULE"):
+        return "QWEN4_GDN_FAST_RULE is not 1"
+    if not on_grid(device) or heads != (16, 128, 32, 128):
+        return f"grid or head layout {heads}"
     if os.environ.get("QWEN_GDN_FP32_G", "1") != "1" or os.environ.get("QWEN4_GDN_PREFILL_PHASED", "1") == "0":
-        return False
+        return "QWEN_GDN_FP32_G or QWEN4_GDN_PREFILL_PHASED is off"
     if not 64 <= tokens <= 2048 or tokens % 64 or not isinstance(valid_len, int) or not 1 <= valid_len <= tokens:
-        return False
+        return f"{tokens} tokens, {valid_len} valid"
     if scale is None or bias is None or any(
             t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.memory_config() != ttnn.DRAM_MEMORY_CONFIG
             or int(t.shape[-1]) != 32 for t in (scale, bias)):
-        return False
+        return "decay scale or bias tensor"
     if state is None or tuple(state.shape) != (1, 32, 128, 128) or state.dtype != ttnn.bfloat16:
-        return False
+        return "recurrent state shape or dtype"
     mc = state.memory_config()
     if (state.layout != ttnn.ROW_MAJOR_LAYOUT or mc.buffer_type != ttnn.BufferType.L1
             or mc.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED or int(mc.shard_spec.shape[1]) != 128
             or mc.shard_spec.orientation != ttnn.ShardOrientation.ROW_MAJOR or int(mc.shard_spec.shape[0]) < 32):
-        return False
+        return "recurrent state layout"
     if ab_weight is None:
         raise RuntimeError("QWEN4_GDN_FAST_RULE=1 must be set when the weights are loaded: the [a | b] projection is missing")
     prep, scan, cbs = _rule_cbs()
@@ -263,8 +272,8 @@ def rule_supported(device, state, ab_weight, scale, bias, heads, tokens, valid_l
     free = l1_free(device)
     if free < need:
         print(f"[GDN] fused prefill rule skipped: {free} B of L1 free per core, {need} B needed", flush=True)
-        return False
-    return True
+        return f"{free} B of L1 free per core, {need} B needed"
+    return None
 
 
 def scalars(ab, bias, scale, tokens):

@@ -189,7 +189,7 @@ void prep() {
     transposed(decay, drow, 0, n);
     need(t1, n);
 #if STATE_FP32
-    exp_of(t1, o_dl, VectorMode::C);  // exp(sum of g) at full precision; the product below cuts both factors first
+    exp_of(t1, o_dl, VectorMode::C);  // exp(sum of g) in FLOAT32 (the sum itself is an FPU result); case 3 cuts both factors near 1
 #endif
     sub(t1, decay, t2);
     drop(t1, n);
