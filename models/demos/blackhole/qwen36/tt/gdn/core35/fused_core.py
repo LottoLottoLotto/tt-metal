@@ -16,6 +16,7 @@ Arithmetic is that of the three unfused programs, op for op:
 Data moves core to core through a shared L1 inbox with two semaphores (each consumed back to zero every run):
 frontend -> recurrence (q/k/v rows; a/b are read in place from the mega row) and recurrence -> output (o rows).
 """
+import os
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,10 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import PerCoreRuntime
 
 _ROOT = "models/demos/blackhole/qwen36/tt/gdn/core35/"
 _RECURRENT = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/compute/recurrent_gated_delta_rule.cpp"
+# QWEN4_GDN_DECODE_V2=1: core_recurrence_v2.cpp, the same operations and bits in fewer DEST passes, 1..4 rows.
+# QWEN4_GDN_DECODE_V2_FULL_SYNC=1: 8 instead of 4 tiles per pass (same bits; math and packing no longer overlap).
+_V2 = os.environ.get("QWEN4_GDN_DECODE_V2", "0") == "1"
+_V2_FULL_SYNC = os.environ.get("QWEN4_GDN_DECODE_V2_FULL_SYNC", "0") == "1"
 _KT, _VT_LOCAL, _VT = 4, 2, 4
 _KEY_HEADS, _VALUE_HEADS = 16, 32
 _QKV_WIDTH = (2 * _KEY_HEADS + _VALUE_HEADS) * 128
@@ -33,7 +38,7 @@ _GATE_TILE = _A_TILE + 2
 _MEGA_TILES = _GATE_TILE + _VALUE_HEADS * 4
 _REC_INBOX_TOKEN_BYTES = (2 * _KT + _VT_LOCAL) * 64
 _OUT_INBOX_TOKEN_BYTES = 2 * _VT_LOCAL * 64
-_INBOX_ROWS = 8  # per-core shard of the shared inbox: 8 x 128 BF16 = 2 KiB (>= 2 tokens x 640 B)
+_INBOX_ROWS = 8  # per-core shard of the shared inbox: 8 x 128 BF16 = 2 KiB (>= 2 tokens x 640 B); twice that for 3-4 tokens
 
 
 def _f32_bits(value):
@@ -88,15 +93,15 @@ def supports(device, cfg_heads, head_dims, mega_dims):
 
 
 class FusedGdnCore:
-    """One layer's fused core for one token count (1: decode, 2: MTP-1 verify)."""
+    """One layer's fused core for one token count (1: decode, 2: MTP-1 verify; 3 and 4 with QWEN4_GDN_DECODE_V2)."""
 
     _shared_inbox = {}
     _shared_output = {}
     _shared_zero_bias = {}
 
     def __init__(self, device, num_tokens):
-        if num_tokens not in (1, 2):
-            raise ValueError("fused GDN core supports T=1 decode and T=2 verification")
+        if num_tokens not in ((1, 2, 3, 4) if _V2 else (1, 2)):
+            raise ValueError("fused GDN core supports T=1 decode and T=2 verification (T=3, 4 with QWEN4_GDN_DECODE_V2)")
         self.device = device
         self.num_tokens = num_tokens
         self.rec, self.out = _placement()
@@ -104,17 +109,18 @@ class FusedGdnCore:
         self.out_list = [self.out[h] for h in range(_VALUE_HEADS)]
         all_cores = self.rec_list + self.out_list
         key = id(device)
-        inbox = type(self)._shared_inbox.get(key)
+        inbox_rows = _INBOX_ROWS if num_tokens <= 2 else 2 * _INBOX_ROWS
+        inbox = type(self)._shared_inbox.get((key, inbox_rows))
         if inbox is None:
             mc = ttnn.MemoryConfig(
                 ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
-                ttnn.ShardSpec(_ranges(_REC_RANGES + _OUT_RANGES), [_INBOX_ROWS, 128], ttnn.ShardOrientation.ROW_MAJOR),
+                ttnn.ShardSpec(_ranges(_REC_RANGES + _OUT_RANGES), [inbox_rows, 128], ttnn.ShardOrientation.ROW_MAJOR),
             )
             inbox = ttnn.from_torch(
-                torch.zeros(1, 1, len(all_cores) * _INBOX_ROWS, 128, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                torch.zeros(1, 1, len(all_cores) * inbox_rows, 128, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=mc,
             )
-            type(self)._shared_inbox[key] = inbox
+            type(self)._shared_inbox[(key, inbox_rows)] = inbox
         self.inbox = inbox
         # Layers run sequentially and o_proj consumes the prepared rows right away: one output per token count
         # (zero padding rows, as the native output buffers).
@@ -181,8 +187,13 @@ class FusedGdnCore:
         rec_cfg.unpack_to_dest_mode = [
             ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 25 else ttnn.UnpackToDestMode.Default for i in range(64)
         ]
+        source = _RECURRENT
+        if _V2:
+            source, ct[2], verify = _ROOT + "core_recurrence_v2.cpp", T, []
+            if _V2_FULL_SYNC:
+                rec_cfg.dst_full_sync_en, verify = True, [("FULL_SYNC", "1")]
         compute = ttnn.KernelDescriptor(
-            kernel_source=_RECURRENT, core_ranges=rec_set, compile_time_args=ct, defines=verify,
+            kernel_source=source, core_ranges=rec_set, compile_time_args=ct, defines=verify,
             config=rec_cfg,
         )
         tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
@@ -203,6 +214,17 @@ class FusedGdnCore:
         rec_cbs += [rcb((i,), n) for i, n in (
             (16, vt), (18, kv), (19, vt), (20, vt), (21, vt), (22, kt), (23, kv), (24, kv),
             (6, 1), (7, 1), (26, 1), (27, kt), (28, 1), (29, 1), (30, kt), (31, kt))] + [ttnn.CBDescriptor(total_size=4096, core_ranges=rec_set, format_descriptors=[ttnn.CBFormatDescriptor(25, ttnn.float32, 4096, tile)])]
+
+        if _V2:
+            # Operand and per-row scalar buffers hold all T rows. The new states form a ring of T; for T >= 2 the writer
+            # reads them there, through buffer 17 on the same memory (each reader needs its own counters).
+            rec_cbs = [rcb((i,), n) for i, n in (
+                (0, T * kt), (1, T * kt), (2, T * vt), (3, T), (4, T), (5, kv), (6, 1), (7, 1), (8, kv), (9, T),
+                (16, T * vt), (18, kv), (19, vt), (20, vt), (21, vt), (22, T * kt), (23, kv), (26, 1),
+                (27, 2 * T * kt), (28, 2 * T), (29, 3 * T), (30, T * kt), (31, T * kt))]
+            rec_cbs += [rcb((24,), kv), rcb((17,), kv)] if T == 1 else [rcb((24, 17), T * kv)]
+            rec_cbs.append(ttnn.CBDescriptor(total_size=T * 4096, core_ranges=rec_set, format_descriptors=[
+                ttnn.CBFormatDescriptor(25, ttnn.float32, 4096, tile)]))
 
         # ---- output / frontend workers
 
@@ -282,7 +304,7 @@ class FusedGdnCore:
         """The FIR weight tiles every output core's frontend pass consumes, built once from the layer's taps/bias:
         tile 5c + p (p = tap 0..3, 4 = bias) of core c has, on row 8 * slot + 2 * dim (slot = source * T + token),
         that source's row-0 weights for channels 32 dim .. 32 dim + 31 and zeros elsewhere -- the tiles
-        native_frontend_kernel.cpp assembles per launch."""
+        native_frontend_kernel.cpp assembles per launch. T = 3, 4: row 4 * slot + dim (core_output_kernel.cpp)."""
         key = tuple(int(t.buffer_address()) for t in (*taps, bias))
         if getattr(self, "_weights_key", None) == key:
             return self._weights
@@ -295,7 +317,7 @@ class FusedGdnCore:
                     for token in range(T):
                         slot = s * T + token
                         for d in range(4):
-                            arranged[h * 5 + p, 8 * slot + 2 * d] = rows[p][w * 128 + 32 * d: w * 128 + 32 * d + 32]
+                            arranged[h * 5 + p, 8 * slot + 2 * d if T <= 2 else 4 * slot + d] = rows[p][w * 128 + 32 * d: w * 128 + 32 * d + 32]
         self._weights = ttnn.from_torch(arranged.reshape(1, 1, _VALUE_HEADS * 5 * 32, 32), dtype=ttnn.bfloat16,
                                         layout=ttnn.TILE_LAYOUT, device=self.device,
                                         memory_config=ttnn.DRAM_MEMORY_CONFIG)
