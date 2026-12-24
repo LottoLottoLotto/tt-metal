@@ -757,6 +757,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
         limit = model.args.max_seq_len
         if self.max_batch_size > 1 and self.mtp is not None:
             model.warm_b2_mtp(self.mtp)  # first: it allocates buffers that stay
+        if model.warm_multi_sparse(self.mtp):
+            logger.info("[Qwen4 vLLM] Batched steps with sparse rows warmed before trace capture")
         for qsa in (False, True) if model._qsa_scratch is not None else (False,):
             for bucket in (64, 128, 256, 512, 1024, 1280, 1536, 1792, 2048):
                 for tokens in (bucket, bucket - 1, 2048 + bucket - 1):  # full, padded, padded second chunk
@@ -1104,6 +1106,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 model._slot_req_rope.pop(slot, None)
             else:
                 model._slot_req_rope[slot] = model.rope.request_table()
+            model.set_slot_index(slot, plen if is_final else None)
             # Keep live state in active L1 lazily; flush to DRAM only when switching slots or entering B>=2
             self._active_l1_slot = slot
             self._active_l1_dirty = True
@@ -1152,6 +1155,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             for dst, src in enumerate(remap_list)
             if int(src) in old_rd
         }
+        old_iu = dict(model._slot_index_upto)
+        model._slot_index_upto = {dst: old_iu[int(src)] for dst, src in enumerate(remap_list) if int(src) in old_iu}
         old_rr = dict(model._slot_req_rope)
         model._slot_req_rope = {
             dst: old_rr[int(src)]
@@ -1285,6 +1290,8 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 if to_zero:
                     self.mtp.zero_kv_blocks(to_zero)
         model.seq_pos = int(position)
+        if self.max_batch_size > 1:
+            model.begin_solo_step()
         if request is not None:
             from collections import Counter
 
@@ -1331,6 +1338,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 self._per_req_draft_dist[req_id] = next_qd
             self._last_draft_dist = next_qd
             if self.max_batch_size > 1:
+                model.end_solo_step()
                 self._active_l1_dirty = True
             return emitted, [int(next_draft)]
 
@@ -1344,6 +1352,7 @@ class Qwen4ForCausalLM(SupportsMultiModal):
             int(committed_token), int(drafts[0]), self.mtp, use_trace=True
         )
         if self.max_batch_size > 1:
+            model.end_solo_step()
             self._active_l1_dirty = True
         emitted = [t0, t1] if accepted else [t0]
         return emitted, [next_draft]
@@ -1487,15 +1496,18 @@ class Qwen4ForCausalLM(SupportsMultiModal):
                 if page_table is not None:
                     model.set_page_table_row(page_table[0])
                 model.seq_pos = pos_list[0]
+                model.begin_solo_step()
                 tok = tok_list[0]
                 if self._fast_topk_enabled and use_tr:
                     self._last_topk_payload = model.decode_step(
                         tok, use_trace=True, return_token_only=False, return_topk=self._fast_topk_k
                     )
+                    model.end_solo_step()
                     self._active_l1_dirty = True
                     return [self._topk_sentinel]
                 self._last_topk_payload = None
                 logits = model.decode_step(tok, use_trace=use_tr, return_token_only=False)
+                model.end_solo_step()
                 self._active_l1_dirty = True
                 return [logits.reshape(1, 1, -1)]
 

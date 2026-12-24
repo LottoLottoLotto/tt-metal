@@ -58,18 +58,37 @@ void kernel_main() {
 
     const int32_t* pt_ptr = reinterpret_cast<const int32_t*>(pt_l1);
     const volatile int32_t* pos_ptr = reinterpret_cast<const volatile int32_t*>(pos_l1);
+#ifdef QSA_GUARD_ROWS
+    // Dense and sparse rows in one batch: only the rows of this lane count, an idle lane scans block 0, and no page
+    // table entry can lead outside the cache.
+    const uint32_t row_mask = get_arg_val<uint32_t>(8), num_blocks = get_arg_val<uint32_t>(9);
+    int32_t max_pos = -1;
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        if (((row_mask >> r) & 1u) && pos_ptr[r] > max_pos) max_pos = pos_ptr[r];
+    }
+    const uint32_t n_blocks_avail = ((static_cast<uint32_t>(max_pos + 1) >> 2) + 15u) >> 4;
+    const auto block_of = [&](uint32_t lb) {
+        const uint32_t pb = lb < n_blocks_avail ? static_cast<uint32_t>(pt_ptr[lb]) : 0u;
+        return pb < num_blocks ? pb : 0u;
+    };
+#else
     int32_t max_pos = pos_ptr[0];
     for (uint32_t r = 1u; r < num_rows; ++r) {
         if (pos_ptr[r] > max_pos) max_pos = pos_ptr[r];
     }
     uint32_t n_blocks_avail = ((static_cast<uint32_t>(max_pos + 1) >> 2) + 15u) >> 4;
     if (n_blocks_avail == 0u) n_blocks_avail = 1u;
+#endif
 
     for (uint32_t ch = chunk_start; ch < chunk_end; ++ch) {
         uint32_t lb0 = ch * 2u;
         uint32_t lb1 = lb0 + 1u;
+#ifdef QSA_GUARD_ROWS
+        const uint32_t pb0 = block_of(lb0), pb1 = block_of(lb1);
+#else
         uint32_t pb0 = (lb0 < n_blocks_avail) ? static_cast<uint32_t>(pt_ptr[lb0]) : static_cast<uint32_t>(pt_ptr[0]);
         uint32_t pb1 = (lb1 < n_blocks_avail) ? static_cast<uint32_t>(pt_ptr[lb1]) : pb0;
+#endif
 
         cb_reserve_back(cb_k, 4);
         uint32_t k_l1 = get_write_ptr(cb_k);

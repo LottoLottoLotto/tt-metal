@@ -27,6 +27,32 @@ PAGE_FLOATS = 1024  # 32 pages per row for scores_dram
 SCRATCH_BLOCKS_PER_ROW = 33  # 33 * 64 = 2,112 slots (2,048 selected + up to 3 tail)
 
 
+def merge_sparse_rows(sparse_out: ttnn.Tensor, dense_out: ttnn.Tensor, dense_positions: ttnn.Tensor) -> None:
+    """Overwrite the rows of dense_out [1, B, 16, 256] whose dense position is -1 with those of sparse_out, bit for bit."""
+    batch, tiles = int(dense_out.shape[1]), int(dense_out.shape[3]) // 32
+    tile_bytes = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}[dense_out.dtype]
+    if (sparse_out.dtype != dense_out.dtype or tuple(sparse_out.shape) != tuple(dense_out.shape) or int(dense_out.shape[2]) > 32
+            or any(t.layout != ttnn.TILE_LAYOUT or t.memory_config() != ttnn.DRAM_MEMORY_CONFIG for t in (sparse_out, dense_out))):
+        raise ValueError(f"merge_sparse_rows: {sparse_out.shape} {sparse_out.dtype} into {dense_out.shape} {dense_out.dtype}")
+    cores = [ttnn.CoreCoord(r, 0) for r in range(batch)]
+    cset = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    tensors = [sparse_out, dense_out, dense_positions]
+    ct = [0, tiles, tile_bytes]
+    for t in tensors:
+        ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    addresses = [t.buffer_address() for t in tensors]
+    size = tiles * tile_bytes
+    ttnn.generic_op(tensors, ttnn.ProgramDescriptor(
+        kernels=[ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "qsa_merge_rows_kernel.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cset, compile_time_args=ct, runtime_args=[(c, [*addresses, r]) for r, c in enumerate(cores)],
+            config=ttnn.ReaderConfigDescriptor(),
+        )],
+        semaphores=[],
+        cbs=[ttnn.CBDescriptor(total_size=size, core_ranges=cset, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, size)])],
+    ))
+
+
 class Qwen4QSASharedScratch:
     """Shared device scratch buffers reused sequentially across all 11 sparse attention layers."""
 
@@ -487,6 +513,28 @@ class Qwen4QSAIndexer:
         ttnn.generic_op(tensors, ttnn.ProgramDescriptor(kernels=[kdesc], semaphores=[], cbs=[cb0, cb1]))
         ttnn.deallocate(qk)
 
+    def batched_decode_hook(self, normed_x, ctx):
+        """Index step of one batched decode layer. Returns the attention hook of batched_decode_forward, None = dense.
+
+        ctx is built by Qwen4Transformer._batched_qsa_ctx. Its last entry is None when all rows attend the same way;
+        otherwise it holds the positions of the dense rows (-1 for the sparse ones), and `positions` those of the sparse."""
+        if ctx is None:
+            return None
+        cos, sin, page_table, positions, rope_positions, shared, rows, use_sparse, max_groups, slot_ids, pt_groups, dense_positions = ctx
+        self.decode_step_update(normed_x, cos, sin, page_table, positions, rope_positions, shared, M=rows, slot_ids=slot_ids, compute_q=use_sparse)
+        if not use_sparse:
+            return None
+
+        def hook(k_cache, v_cache):
+            self.scan_select_and_gather(
+                k_cache, v_cache, page_table, positions, shared, M=rows, max_visible_groups=max_groups, pt_groups=pt_groups,
+                guard_rows=dense_positions is not None,
+            )
+            sparse = shared.scratch_k, shared.scratch_v, ttnn.reshape(shared.scratch_pos[rows], [rows]), shared.scratch_page_tables[rows]
+            return sparse, dense_positions
+
+        return hook
+
     def scan_select_and_gather(
         self,
         k_cache: ttnn.Tensor,
@@ -497,9 +545,11 @@ class Qwen4QSAIndexer:
         M: int,
         max_visible_groups: int,
         pt_groups: list[tuple[int, int]] | None = None,
+        guard_rows: bool = False,
     ):
         """Run 110c FPU-sum indexer scan -> parallel deterministic radix top-512 -> 110c bit-exact BFP8 KV gather.
-        pt_groups: list of (pt_row, row_mask) pairs; default [(0, (1<<M)-1)] for shared page_table (solo M=1/2)."""
+        pt_groups: list of (pt_row, row_mask) pairs; default [(0, (1<<M)-1)] for shared page_table (solo M=1/2).
+        guard_rows: rows may be idle (position -1) or much shorter than others; see QSA_GUARD_ROWS in the scan reader."""
         max_pages = int(page_table.shape[-1])
         n_chunks_total = max(1, (max_visible_groups + 31) // 32)
         grid = self.device.compute_with_storage_grid_size()
@@ -534,6 +584,7 @@ class Qwen4QSAIndexer:
                     shared.q_idx_tile.buffer_address(), shared.wsum_tt.buffer_address(),
                     self.paged_idx_k_cache.buffer_address(), page_table.buffer_address(),
                     pos_tensor.buffer_address(), cur, cur + cnt, pt_row_idx,
+                    *((row_mask, self.num_blocks) if guard_rows else ()),
                 ]))
                 rt_c.append((coords[i], [cnt]))
                 rt_w.append((coords[i], [shared.scores_dram.buffer_address(), cur, cur + cnt, row_mask]))
@@ -542,7 +593,7 @@ class Qwen4QSAIndexer:
                 [shared.q_idx_tile, shared.wsum_tt, self.paged_idx_k_cache, page_table, pos_tensor, shared.scores_dram],
                 ttnn.ProgramDescriptor(
                     kernels=[
-                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_scan_fast_reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_r, runtime_args=rt_r, config=ttnn.ReaderConfigDescriptor()),
+                        ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_scan_fast_reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_r, runtime_args=rt_r, defines=[("QSA_GUARD_ROWS", "1")] if guard_rows else [], config=ttnn.ReaderConfigDescriptor()),
                         ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_scan_fast_compute.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_c, runtime_args=rt_c, config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False)),
                         ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "qsa_indexer_scan_fast_writer.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cset, compile_time_args=ct_w, runtime_args=rt_w, config=ttnn.WriterConfigDescriptor()),
                     ],

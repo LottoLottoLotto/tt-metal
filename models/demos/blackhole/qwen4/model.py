@@ -22,6 +22,9 @@ from models.demos.blackhole.qwen4.row_window import row_window
 from models.demos.blackhole.qwen4.weight_mapping import LazyQwen4MoeStateDict
 
 
+QSA_DEPTH_BUCKETS = (2048, 8192, 16384, 32768, 65536, 131072)  # visible groups per compiled sparse decode step
+
+
 class Qwen4Transformer:
     """Single-P150 Qwen4-35B-A3B model supporting prefill + autoregressive decode."""
 
@@ -169,6 +172,12 @@ class Qwen4Transformer:
         self._qsa_threshold = int(os.environ.get("QWEN4_QSA_THRESHOLD", "2052"))
         # With the switch at or above the context length no decode step may run sparse or touch the index.
         self._qsa_decode_reachable = _qsa_on and self._qsa_threshold < int(args.max_seq_len)
+        # Batched decode with sparse and dense rows. A request decodes sparse if its prompt reached the switch with a complete
+        # index; that is fixed at its last prefill chunk and kept for the whole answer, whoever shares the batch.
+        self._multi_sparse = os.environ.get("QWEN4_MULTI_SPARSE", "0") == "1"
+        if self._multi_sparse and not (self._qsa_decode_reachable and self._qsa_threshold > 2052 and os.environ.get("QWEN4_QSA_LAZY", "1") == "1"):
+            raise ValueError("QWEN4_MULTI_SPARSE=1 needs QWEN4_QSA_DECODE=1, QWEN4_QSA_LAZY=1 and a QWEN4_QSA_THRESHOLD above 2052 and below the context")
+        self._slot_index_upto: dict[int, int] = {}  # sparse requests only: slot -> tokens covered by index keys
         # Prompt chunks that end beyond this many tokens use sparse attention (0 = off). Needs the index from token 0.
         self._sparse_prefill_threshold = int(os.environ.get("QWEN4_SPARSE_PREFILL_THRESHOLD", "0"))
         if self._sparse_prefill_threshold > 0 and not _qsa_on:
@@ -442,9 +451,16 @@ class Qwen4Transformer:
         self._allocate_paged_kv_caches(num_blocks=num_blocks)
         return self._paged_kv_caches
 
+    def _check_blocks(self, page_table: torch.Tensor) -> None:
+        """A block outside the pool would silently write over other device buffers."""
+        lo, hi = int(page_table.min()), int(page_table.max())
+        if lo < 0 or hi >= self._num_kv_blocks:
+            raise ValueError(f"page table blocks {lo}..{hi} are outside the KV pool of {self._num_kv_blocks} blocks")
+
     def set_page_table_row(self, page_table_row: torch.Tensor) -> None:
         """Update live paged-KV page tables from vLLM scheduler's block indices."""
         row = torch.as_tensor(page_table_row, dtype=torch.int32, device="cpu").reshape(-1)
+        self._check_blocks(row)
         w = self._page_table_width
         if row.numel() < w:
             row = torch.cat([row, torch.zeros(w - row.numel(), dtype=torch.int32)], dim=0)
@@ -842,8 +858,12 @@ class Qwen4Transformer:
     def _qsa_depth_bucket(self, pos: int) -> tuple[bool, int]:
         if not self._qsa_decode_reachable or not self._qsa_active() or pos < self._qsa_threshold:
             return False, 0
+        return self._sparse_depth_key(pos)
+
+    @staticmethod
+    def _sparse_depth_key(pos: int) -> tuple[bool, int]:
         vis_g = (pos + 1) // 4
-        for b in (2048, 8192, 16384, 32768, 65536, 131072):
+        for b in QSA_DEPTH_BUCKETS:
             if vis_g <= b:
                 return True, b
         return True, 131072
@@ -854,6 +874,89 @@ class Qwen4Transformer:
         if not self._qsa_active():
             return ("off", 0)
         return self._qsa_depth_bucket(pos)
+
+    # QWEN4_MULTI_SPARSE: which slots decode sparse. A slot has an entry in _slot_index_upto only if its request is sparse.
+    def set_slot_index(self, slot: int, tokens: int | None) -> None:
+        """Fix the choice of a slot's request after its last prefill chunk of `tokens`; None while its prefill is running."""
+        if tokens is None or not (self._multi_sparse and self._qsa_index_active):
+            self._slot_index_upto.pop(slot, None)
+            return
+        if self._qsa_index_upto != tokens:
+            raise RuntimeError(f"slot {slot}: the sparse index covers {self._qsa_index_upto} of {tokens} prompt tokens")
+        self._slot_index_upto[slot] = int(tokens)
+
+    def _sparse_slots(self, positions) -> list[bool]:
+        """Per slot 0, 1, ...: does it decode sparse at this position? Raises if its index has a hole before it."""
+        out = []
+        for slot, pos in enumerate(positions):
+            upto = self._slot_index_upto.get(slot) if self._multi_sparse and int(pos) >= 0 else None
+            if upto is not None and int(pos) > upto:
+                raise RuntimeError(f"slot {slot}: sparse decode at {int(pos)}, but the index only covers {upto} tokens")
+            out.append(upto is not None)
+        return out
+
+    def begin_solo_step(self) -> None:
+        """Before a single-user step of slot 0 in a multi-client model: take over the choice made for its request."""
+        if self._multi_sparse:
+            self._qsa_index_active = self._sparse_slots([self.seq_pos])[0]
+
+    def end_solo_step(self) -> None:
+        if 0 in self._slot_index_upto:
+            self._slot_index_upto[0] = self.seq_pos
+
+    def _batched_qsa_key(self, positions, sparse: list[bool]) -> tuple[bool, int]:
+        if not self._multi_sparse:
+            return self._qsa_depth_bucket(max((int(p) for p in positions if int(p) >= 0), default=0)) if self._qsa_enabled else (False, 0)
+        return self._sparse_depth_key(max(int(p) for p, s in zip(positions, sparse) if s)) if any(sparse) else (False, 0)
+
+    def _batched_qsa_ctx(self, qsa_key, page_table, positions, rope_positions, rows: int, slot_ids, pt_groups, split):
+        """Context of Qwen4QSAIndexer.batched_decode_hook, None = plain dense attention without index work."""
+        use_sparse, max_groups = qsa_key
+        dense_positions = None
+        if self._multi_sparse:
+            if not use_sparse:
+                return None
+            dense_positions, positions = split
+        elif not self._qsa_decode_reachable:
+            return None
+        return (self._cos_dev, self._sin_dev, page_table, positions, rope_positions, self._qsa_scratch, rows, use_sparse, max_groups,
+                slot_ids, pt_groups, dense_positions)
+
+    def _split_buffers(self, rows: int):
+        """Positions of the dense and of the sparse rows of a batch, -1 for the others."""
+        if not self._multi_sparse:
+            return None
+        return tuple(ttnn.from_torch(torch.full((rows,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                     device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for _ in range(2))
+
+    @staticmethod
+    def _stage_split(split, positions, sparse: list[bool]) -> None:
+        for buffer, wanted in zip(split, (False, True)):
+            row = torch.tensor([int(p) if s is wanted else -1 for p, s in zip(positions, sparse)], dtype=torch.int32)
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(row, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), buffer)
+
+    def warm_multi_sparse(self, mtp=None) -> bool:
+        """Build the programs of every batched step with sparse rows before trace capture. All rows are idle."""
+        if not self._multi_sparse or not self._batched_gdn_states:
+            return False
+        first, last = (self._sparse_depth_key(p)[1] for p in (self._qsa_threshold, self.args.max_seq_len - 1))
+        keys = [(True, b) for b in QSA_DEPTH_BUCKETS if first <= b <= last]
+        self._bind_batched_gdn_states(True)
+        try:
+            for key in keys:
+                for bucket in (2, 4):
+                    if bucket <= self._batched_capacity:
+                        for t in self._run_batched_body(bucket, self._ensure_batched_bucket_bufs(bucket), key):
+                            ttnn.deallocate(t)
+                if mtp is not None:
+                    bufs = self._ensure_b2_mtp_bufs()
+                    for t in (*self._run_b2_mtp_verify_body(bufs, key), self._run_b2_mtp_draft_body(bufs, mtp, key)):
+                        ttnn.deallocate(t)
+        finally:
+            self._bind_batched_gdn_states(False)
+        for slot in (0, 1):
+            self.reset_slot(slot)
+        return True
 
     def _compute_logits_cpu(self, h_last: ttnn.Tensor) -> torch.Tensor:
         """h_last: [1, 1, 1, 2048] BF16 TILE -> [vocab_size] FP32 CPU tensor."""
@@ -2783,6 +2886,7 @@ class Qwen4Transformer:
                 torch.zeros(1, self.args.hc_count, bucket, self.args.dim, dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM,
             ),
+            "split": self._split_buffers(bucket),
             "logits_rm": None,
         }
         self._batched_bufs[bucket] = bufs
@@ -2817,15 +2921,10 @@ class Qwen4Transformer:
             ttnn.deallocate(hx)
             hx = hx_ple
 
-        qsa_dctx = None
-        if self._qsa_decode_reachable:
-            use_sp, max_vg = qsa_key
-            pt_groups = [(r, 1 << r) for r in range(bucket)]
-            qsa_dctx = (
-                self._cos_dev, self._sin_dev, pt_b, pos_i32, bufs["pos_u32"],
-                self._qsa_scratch, bucket, use_sp, max_vg,
-                self._qsa_scratch.batched_slot_ids[bucket], pt_groups,
-            )
+        qsa_dctx = self._batched_qsa_ctx(
+            qsa_key, pt_b, pos_i32, bufs["pos_u32"], bucket,
+            self._qsa_scratch and self._qsa_scratch.batched_slot_ids[bucket], [(r, 1 << r) for r in range(bucket)], bufs["split"],
+        )
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
@@ -2869,9 +2968,10 @@ class Qwen4Transformer:
         if not self._batched_gdn_states or bucket > self._batched_capacity:
             self.init_batched_slots(max(bucket, 4))
         bufs = self._ensure_batched_bucket_bufs(bucket)
+        self._check_blocks(page_table_rows[:bucket])
+        sparse = self._sparse_slots(positions)
+        qsa_key = self._batched_qsa_key(positions, sparse)
         self._bind_batched_gdn_states(True)
-        max_pos_b = max((int(p) for p in positions if int(p) >= 0), default=0)
-        qsa_key = self._qsa_depth_bucket(max_pos_b) if self._qsa_enabled else (False, 0)
         trace_key = (bucket, qsa_key) if self._qsa_enabled else bucket
         try:
             # Capture trace on a no-op all-(-1) pass so capture never mutates any live slot state!
@@ -2888,6 +2988,8 @@ class Qwen4Transformer:
                     self.release_traces()
                 noop_pos = ttnn.from_torch(torch.full((bucket,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.copy_host_to_device_tensor(noop_pos, bufs["pos_i32"])
+                if qsa_key[0] and self._multi_sparse:
+                    self._stage_split(bufs["split"], [-1] * bucket, [False] * bucket)
                 # Eager warmup (builds program descriptors outside trace)
                 warm_chunks = self._run_batched_body(bucket, bufs, qsa_key)
                 ttnn.synchronize_device(self.device)
@@ -2925,6 +3027,8 @@ class Qwen4Transformer:
                 ttnn.from_torch(page_table_rows[:bucket, :self._page_table_width].to(torch.int32).contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT),
                 bufs["page_table"],
             )
+            if qsa_key[0] and self._multi_sparse:
+                self._stage_split(bufs["split"], positions, sparse)
 
             if self.ple_table is not None:
                 ple_rows = []
@@ -2958,6 +3062,9 @@ class Qwen4Transformer:
 
             # Read back logits + PLE gvn_out
             logit_parts = [ttnn.to_torch(ch).reshape(bucket, -1) for ch in out_chunks]
+            for s, is_sparse in enumerate(sparse):
+                if is_sparse:
+                    self._slot_index_upto[s] = int(positions[s]) + 1
             if not use_trace:
                 for ch in out_chunks:
                     ttnn.deallocate(ch)
@@ -3049,6 +3156,8 @@ class Qwen4Transformer:
             "d_pos2_u32": ttnn.from_torch(torch.zeros(1, 2, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
             "d_pt2": ttnn.from_torch(torch.zeros(2, W, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=DRAM),
             "d_hx2": ttnn.from_torch(torch.zeros(1, self.args.hc_count, 2, self.args.dim, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=DRAM),
+            "v_split": self._split_buffers(4),
+            "d_split": self._split_buffers(2),
             "v_trace_id": None,
             "v_chunks": None,
             "d_trace_id": None,
@@ -3076,14 +3185,10 @@ class Qwen4Transformer:
             )
             ttnn.deallocate(hx)
             hx = hx_ple
-        qsa_dctx = None
-        if self._qsa_decode_reachable:
-            use_sp, max_vg = qsa_key
-            qsa_dctx = (
-                self._cos_dev, self._sin_dev, bufs["pt4"], bufs["pos4"], bufs["pos4_u32"],
-                self._qsa_scratch, 4, use_sp, max_vg,
-                self._qsa_scratch.b2_mtp_slot_ids, [(0, 0b0011), (2, 0b1100)],
-            )
+        qsa_dctx = self._batched_qsa_ctx(
+            qsa_key, bufs["pt4"], bufs["pos4"], bufs["pos4_u32"], 4,
+            self._qsa_scratch and self._qsa_scratch.b2_mtp_slot_ids, [(0, 0b0011), (2, 0b1100)], bufs["v_split"],
+        )
         hn_next = None
         n_layers = len(self.layers)
         for idx in range(1, n_layers):
@@ -3116,12 +3221,10 @@ class Qwen4Transformer:
         cos2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._cos_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
         sin2 = ttnn.reshape(ttnn.embedding(bufs["d_pos2_u32"], self._sin_dev, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), [1, 1, 2, 64])
         qsa_dctx_m = None
-        if self._qsa_decode_reachable and getattr(mtp.layer, "qsa_indexer", None) is not None:
-            use_sp, max_vg = qsa_key
-            qsa_dctx_m = (
-                self._cos_dev, self._sin_dev, bufs["d_pt2"], bufs["d_pos2"], bufs["d_pos2_u32"],
-                self._qsa_scratch, 2, use_sp, max_vg,
-                self._qsa_scratch.batched_slot_ids[2], [(0, 0b0001), (1, 0b0010)],
+        if getattr(mtp.layer, "qsa_indexer", None) is not None:
+            qsa_dctx_m = self._batched_qsa_ctx(
+                qsa_key, bufs["d_pt2"], bufs["d_pos2"], bufs["d_pos2_u32"], 2,
+                self._qsa_scratch and self._qsa_scratch.batched_slot_ids[2], [(0, 0b0001), (1, 0b0010)], bufs["d_split"],
             )
         draft_h = mtp.forward_hidden_batched(emb2, bufs["d_hx2"], cos2, sin2, bufs["d_pos2"], bufs["d_pt2"], batch=2, qsa_decode_ctx=qsa_dctx_m)
         ttnn.deallocate(emb2); ttnn.deallocate(cos2); ttnn.deallocate(sin2)
@@ -3132,9 +3235,9 @@ class Qwen4Transformer:
         return rm
 
     def warm_b2_mtp(self, mtp) -> None:
-        """Build the dense programs of ``verify_batched_b2_mtp1`` before trace capture; the sparse QSA variant is still
-        built in the request that first needs it, after all traces are released. The staging buffers start at position
-        -1 (no KV write), and slots 0 and 1 are zeroed again afterwards."""
+        """Build the dense programs of ``verify_batched_b2_mtp1`` before trace capture; warm_multi_sparse builds the ones
+        with sparse rows. The staging buffers start at position -1 (no KV write), and slots 0 and 1 are zeroed again
+        afterwards."""
         from models.demos.blackhole.qwen36.tt.batch_state import copy_state_rows
 
         bufs = self._ensure_b2_mtp_bufs()
@@ -3181,9 +3284,10 @@ class Qwen4Transformer:
         if not self._batched_gdn_states or self._batched_capacity < 2:
             self.init_batched_slots(max(4, self._batched_capacity))
         bufs = self._ensure_b2_mtp_bufs()
+        self._check_blocks(page_table_rows[:2])
+        sparse = self._sparse_slots(positions[:2])
+        qsa_key = self._batched_qsa_key([int(p) + 1 for p in positions[:2]], sparse)
         self._bind_batched_gdn_states(True)
-        max_pos_b2 = max(int(positions[0]) + 1, int(positions[1]) + 1)
-        qsa_key = self._qsa_depth_bucket(max_pos_b2) if self._qsa_enabled else (False, 0)
         try:
             if use_trace and (bufs["v_trace_id"] is None or (self._qsa_enabled and bufs.get("qsa_key") != qsa_key)):
                 if (
@@ -3198,6 +3302,9 @@ class Qwen4Transformer:
                     self.release_traces()
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((4,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4"])
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((2,), -1, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2"])
+                if qsa_key[0] and self._multi_sparse:
+                    self._stage_split(bufs["v_split"], [-1] * 4, [False] * 4)
+                    self._stage_split(bufs["d_split"], [-1] * 2, [False] * 2)
                 wc = self._run_b2_mtp_verify_body(bufs, qsa_key)
                 wd = self._run_b2_mtp_draft_body(bufs, mtp, qsa_key)
                 ttnn.synchronize_device(self.device)
@@ -3256,6 +3363,8 @@ class Qwen4Transformer:
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([p0, p0 + 1, p1, p1 + 1], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[rp0, rp0 + 1, rp1, rp1 + 1]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pos4_u32"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt4_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["pt4"])
+            if qsa_key[0] and self._multi_sparse:
+                self._stage_split(bufs["v_split"], [p0, p0 + 1, p1, p1 + 1], [sparse[0], sparse[0], sparse[1], sparse[1]])
 
             if self.ple_table is not None:
                 pe0 = self.ple_table.lookup(torch.tensor([[c0, d0]], dtype=torch.long), slot=1, update_cache=False).reshape(2, self.args.dim).to(torch.bfloat16)
@@ -3422,6 +3531,8 @@ class Qwen4Transformer:
 
             for s, (c_tok, d_tok) in enumerate(((c0, d0), (c1, d1))):
                 acc = accepted_list[s]
+                if sparse[s]:
+                    self._slot_index_upto[s] = (p0, p1)[s] + 1 + int(bool(acc))
                 if self.layers[1].ple is not None and gvn4_cpu is not None:
                     ring_s = self.layers[1].ple._slot_rings[s]
                     if acc:
@@ -3442,6 +3553,8 @@ class Qwen4Transformer:
             mtp_rpos_list = [max(0, mtp_pos_list[0] + rd0), max(0, mtp_pos_list[1] + rd1)]
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([mtp_rpos_list], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pos2_u32"])
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt2_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), bufs["d_pt2"])
+            if qsa_key[0] and self._multi_sparse:
+                self._stage_split(bufs["d_split"], mtp_pos_list, sparse)
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(sel_hx2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), bufs["d_hx2"])
 
             if use_trace:
