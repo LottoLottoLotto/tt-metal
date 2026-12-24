@@ -367,15 +367,8 @@ class Qwen4MTPDrafter:
         # Match solo forward_hidden (which uses layer.forward mode='decode': unfused attn_hc.combine + mlp_hc.mix)
         from models.demos.blackhole.qwen36.tt.attention.batched import batched_decode_forward as attn_batched_forward
         attn_in_4d, attn_inj = self.layer.attn_hc.mix(hyper_x)
-        qsa_hook = None
-        if getattr(self.layer, "qsa_indexer", None) is not None and qsa_decode_ctx is not None:
-            cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M_qsa, use_sparse, max_vis_g, slot_ids, pt_groups = qsa_decode_ctx
-            self.layer.qsa_indexer.decode_step_update(attn_in_4d, cos_dev, sin_dev, pt_qsa, pos_qsa, rpos_qsa, shared, M=M_qsa, slot_ids=slot_ids, compute_q=use_sparse)
-            if use_sparse:
-                def _qsa_hook(kc, vc, _idx=self.layer.qsa_indexer, _pt=pt_qsa, _pos=pos_qsa, _sh=shared, _m=M_qsa, _mvg=max_vis_g, _ptg=pt_groups):
-                    _idx.scan_select_and_gather(kc, vc, _pt, _pos, _sh, M=_m, max_visible_groups=_mvg, pt_groups=_ptg)
-                    return _sh.scratch_k, _sh.scratch_v, ttnn.reshape(_sh.scratch_pos[_m], [_m]), _sh.scratch_page_tables[_m]
-                qsa_hook = _qsa_hook
+        indexer = getattr(self.layer, "qsa_indexer", None)
+        qsa_hook = indexer.batched_decode_hook(attn_in_4d, qsa_decode_ctx) if indexer is not None else None
         attn_out_4d = attn_batched_forward(
             self.layer.attention, attn_in_4d, cos, sin, position_tensor, page_table,
             qsa_sparse_hook=qsa_hook,

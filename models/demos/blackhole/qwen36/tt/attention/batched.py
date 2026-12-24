@@ -144,6 +144,43 @@ def _apply_partial_rope_exact(x, cos, sin, n_heads, batch, rope_dim=64):
     return result
 
 
+def _batched_sdpa(q, sdpa_k, sdpa_v, sdpa_pos, sdpa_pt):
+    """[1, B, H, 256] output of B independent rows; rows at position -1 are undefined. q is kept."""
+    batch, heads = int(q.shape[1]), int(q.shape[2])
+    sdpa_cfg = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(8, 8),
+        q_chunk_size=32, k_chunk_size=64, exp_approx_mode=False,
+    )
+    if batch <= 2:
+        output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+            q, sdpa_k, sdpa_v,
+            cur_pos_tensor=sdpa_pos, page_table_tensor=sdpa_pt,
+            is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
+            program_config=sdpa_cfg,
+        )
+    else:
+        # Split B>2 into B=2 chunks so every (row, kv_head) gets the exact same split-K
+        # worker count and reduction tree as single-user r4 (bit-identical max_abs=0.0 at all depths).
+        parts = []
+        for start in range(0, batch, 2):
+            end = min(start + 2, batch)
+            q_sub = ttnn.slice(q, (0, start, 0, 0), (1, end, heads, 256), memory_config=_DRAM)
+            pos_sub = ttnn.slice(sdpa_pos, (start,), (end,), memory_config=_DRAM)
+            pt_sub = ttnn.slice(sdpa_pt, (start, 0), (end, int(sdpa_pt.shape[1])), memory_config=_DRAM)
+            out_sub = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q_sub, sdpa_k, sdpa_v,
+                cur_pos_tensor=pos_sub, page_table_tensor=pt_sub,
+                is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
+                program_config=sdpa_cfg,
+            )
+            ttnn.deallocate(q_sub); ttnn.deallocate(pos_sub); ttnn.deallocate(pt_sub)
+            parts.append(out_sub)
+        output = ttnn.concat(parts, dim=1, memory_config=_DRAM)
+        for p_t in parts:
+            ttnn.deallocate(p_t)
+    return output
+
+
 def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, verify_b2: bool = False, qsa_sparse_hook=None):
     """Return BF16 DRAM [1,1,B,2048]; inactive rows are exactly zero.
 
@@ -151,6 +188,8 @@ def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, 
     are mutated; -1 positions leave their pages untouched. Distinct live rows
     must not share a writable physical page (the serving allocator owns that
     invariant). All position/page-table reads occur on device and are traceable.
+    qsa_sparse_hook(k_cache, v_cache) returns the (k, v, positions, page_table) of
+    the sparse rows and, if the batch also has dense rows, their positions.
     """
     batch = _validate(attention, x, cos, sin, position_tensor, page_table)
     config, weights = attention.config, attention.weights
@@ -216,41 +255,17 @@ def batched_decode_forward(attention, x, cos, sin, position_tensor, page_table, 
                 cache, sharded, update_idxs_tensor=position_tensor, page_table=page_table,
             )
             ttnn.deallocate(sharded)
-    sdpa_cfg = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(8, 8),
-        q_chunk_size=32, k_chunk_size=64, exp_approx_mode=False,
-    )
-    if qsa_sparse_hook is not None:
-        sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = qsa_sparse_hook(attention.paged_kv_cache_key, attention.paged_kv_cache_value)
+    if qsa_sparse_hook is None:
+        output = _batched_sdpa(q, attention.paged_kv_cache_key, attention.paged_kv_cache_value, position_tensor, page_table)
     else:
-        sdpa_k, sdpa_v, sdpa_pos, sdpa_pt = attention.paged_kv_cache_key, attention.paged_kv_cache_value, position_tensor, page_table
-    if batch <= 2:
-        output = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-            q, sdpa_k, sdpa_v,
-            cur_pos_tensor=sdpa_pos, page_table_tensor=sdpa_pt,
-            is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
-            program_config=sdpa_cfg,
-        )
-    else:
-        # Split B>2 into B=2 chunks so every (row, kv_head) gets the exact same split-K
-        # worker count and reduction tree as single-user r4 (bit-identical max_abs=0.0 at all depths).
-        parts = []
-        for start in range(0, batch, 2):
-            end = min(start + 2, batch)
-            q_sub = ttnn.slice(q, (0, start, 0, 0), (1, end, heads, 256), memory_config=_DRAM)
-            pos_sub = ttnn.slice(sdpa_pos, (start,), (end,), memory_config=_DRAM)
-            pt_sub = ttnn.slice(sdpa_pt, (start, 0), (end, int(sdpa_pt.shape[1])), memory_config=_DRAM)
-            out_sub = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-                q_sub, sdpa_k, sdpa_v,
-                cur_pos_tensor=pos_sub, page_table_tensor=pt_sub,
-                is_causal=True, scale=256 ** -0.5, memory_config=_DRAM,
-                program_config=sdpa_cfg,
-            )
-            ttnn.deallocate(q_sub); ttnn.deallocate(pos_sub); ttnn.deallocate(pt_sub)
-            parts.append(out_sub)
-        output = ttnn.concat(parts, dim=1, memory_config=_DRAM)
-        for p_t in parts:
-            ttnn.deallocate(p_t)
+        sparse, dense_positions = qsa_sparse_hook(attention.paged_kv_cache_key, attention.paged_kv_cache_value)
+        output = _batched_sdpa(q, *sparse)
+        if dense_positions is not None:
+            from models.demos.blackhole.qwen4.qsa_indexer import merge_sparse_rows
+            sparse_out = output
+            output = _batched_sdpa(q, attention.paged_kv_cache_key, attention.paged_kv_cache_value, dense_positions, page_table)
+            merge_sparse_rows(sparse_out, output, dense_positions)
+            ttnn.deallocate(sparse_out)
     ttnn.deallocate(q)
     sigmoid_gate = ttnn.sigmoid(gate, memory_config=_DRAM)
     ttnn.deallocate(gate)
