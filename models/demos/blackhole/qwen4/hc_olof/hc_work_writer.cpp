@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: © 2026 Olof Johansson <olof@lixom.net>
 // SPDX-License-Identifier: Apache-2.0
-// Changed from olofj/tt-metal dcc2c0c43584: profiler header, 8-row tiles for 3 and 4 rows, zeroes the page of x.
+// Changed from olofj/tt-metal dcc2c0c43584: profiler header, 8-row tiles for 3 and 4 rows, zeroes the page of x, four
+// "landed" flags per packet.
 //
 // Fused hyper-connection step, worker core of column tile j, writer (BRISC, NOC1) (tt/fused/hc.py).
 // 0. Clears the "landed" flags of the two multicasts it will wait for; fills the ones column for the sums.
 // 1. has_write: the updated stream page (cb_Xo, 512 B) back to its L1 page.
 // 2. Its 4 sums of squares to the norm core's cb_part: row j % 32, columns 0..3 of tile j / 32; raises sem_q.
-// 3. Waits for the norm core's multicast of the 4 scalars (flag in the last word), hands cb_inv to compute.
+// 3. Waits for the norm core's multicast of the 4 scalars (flags: hc_place.hpp), hands cb_inv to compute.
 // 4. Its partial tiles (cb_po, fp32 1x32) to the collectors' cb_part: column tile n is row j % 32 of the tile
 //    2 (n % kpc) + j / 32 of collector n / kpc (the inject partial: tiles 2, 3 of the norm core), so that the
 //    receiver adds the workers with one matmul by a row of ones; raises sem_p there.
-// 5. Waits for the collectors' multicasts of m (one flag each), hands cb_m to compute.
+// 5. Waits for collector 0's multicast of m (one packet: the flags of its last segment cover all), hands cb_m to compute.
 // 6. Writes its output tile: the decode rows of tile j of x (step 0 zeroed the page).
 // Common runtime args: stream address, out address, then the placement table (hc_place.hpp), which gives j.
 // rows = 2: the activation tiles are 8x32 with decode row t in tile row t (hc_work_reader.cpp). The sums of
@@ -40,7 +41,7 @@ constexpr uint32_t out_es = get_named_compile_time_arg_val("out_es");  // bytes 
 constexpr uint32_t out_l1 = get_named_compile_time_arg_val("out_l1");
 constexpr uint32_t R = get_named_compile_time_arg_val("rows");  // decode rows: 1 .. 4
 constexpr uint32_t TR = R == 1 ? 1 : 8;  // rows of an activation tile (his: 16 for 3 and 4 rows)
-constexpr uint32_t INV_FLAG = R == 4 ? 31 : 15;                 // the landed word of cb_inv (16 scalars at 4 rows)
+constexpr uint32_t INV_BYTES = 128;                             // of cb_inv: 4 scalars a decode row, then the flags
 constexpr uint32_t TB = 128 * TR, MT = 64 * TR;                 // bytes of an fp32 activation tile, of a tile of m
 constexpr uint32_t ND = 8, HC = 4, XPAGE = HC * TB;
 // two rows: decode row 1 of x goes to row 0 of a tensor of its own (for a sublayer that runs once per row)
@@ -73,8 +74,8 @@ void kernel_main() {
     }
     constexpr uint32_t nx = hc_nx, ny = hc_ny;
 
-    volatile tt_l1_ptr uint32_t* inv_flag = words(get_write_ptr(cb_inv)) + INV_FLAG;
-    const uint32_t m_base = get_write_ptr(cb_m);
+    const uint32_t inv_end = get_write_ptr(cb_inv) + INV_BYTES;
+    const uint32_t m_end = get_write_ptr(cb_m) + NC * (KPC + 1) * MT;
     if constexpr (has_norm) {
         // x is a new tensor each time: zero the whole page now, the rows follow at the end (barriers lie in between)
         static_assert(out_l1 && out_es == 2);
@@ -83,10 +84,8 @@ void kernel_main() {
         noc.write_zeros_l1_barrier();
         const InterleavedAddrGen<false> page = {.bank_base_address = out_addr, .page_size = 2048};
         noc_async_write(get_write_ptr(cb_zero), page.get_noc_addr(j), 2048);
-        *inv_flag = 0;
-        for (uint32_t c = 0; c < NC; ++c) {
-            words(m_base + (c + 1) * (KPC + 1) * MT)[-1] = 0;
-        }
+        hc_flags_set(inv_end, 0);
+        hc_flags_set(m_end, 0);
         // bf16 1.0 in column 0 of all 32 rows (faces 0 and 2); the sums only use column 0 of the product
         cb_reserve_back(cb_ones, 1);
         volatile tt_l1_ptr uint32_t* p = words(get_write_ptr(cb_ones));
@@ -121,8 +120,7 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("W_iv");
-            while (*inv_flag != MAGIC) {
-            }
+            hc_flags_wait(inv_end, MAGIC);
         }
         cb_reserve_back(cb_inv, 1);
         cb_push_back(cb_inv, 1);
@@ -161,10 +159,7 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("W_ms");
-            for (uint32_t c = 0; c < NC; ++c) {
-                while (words(m_base + (c + 1) * (KPC + 1) * MT)[-1] != MAGIC) {
-                }
-            }
+            hc_flags_wait(m_end, MAGIC);
         }
         cb_reserve_back(cb_m, NC * (KPC + 1));
         cb_push_back(cb_m, NC * (KPC + 1));

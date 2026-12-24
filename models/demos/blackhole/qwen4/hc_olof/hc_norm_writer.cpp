@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Olof Johansson <olof@lixom.net>
 // SPDX-License-Identifier: Apache-2.0
-// Changed from olofj/tt-metal dcc2c0c43584: SDK names only (hc_compat.hpp), for image 192022a02cbf.
+// Changed from olofj/tt-metal dcc2c0c43584: SDK names, for image 192022a02cbf; four "landed" flags, the signal to collector 0.
 //
 // Fused hyper-connection step, norm core, data movement (BRISC) (tt/fused/hc.py).
 // 1. Fills the 1x32 row of ones (the in0 of the adding matmuls).
 // 2. Waits until every worker wrote its sums of squares into cb_part (sem_q), hands tiles 0, 1 to compute.
-// 3. Multicasts the 4 scalars into every core's cb_inv (same L1 address); the last word of the 64 B is the
-//    "landed" flag the workers wait for.
+// 3. Multicasts the 4 scalars into every core's cb_inv (same L1 address), 128 B with the "landed" flags
+//    (hc_place.hpp) the workers wait for. When every core has acknowledged it, raises collector 0's sem_p: its
+//    multicast must not be in flight together with this one.
 // 4. has_inj: waits for the inject partials (sem_p), hands tiles 2, 3 to compute; writes the 4 stream gates
 //    (fp32) into the gate page, which the workers of the next step read.
 // Common runtime arg: gate page address. The grid's multicast rectangle comes from hc_place.hpp.
@@ -23,7 +24,7 @@ constexpr uint32_t has_inj = get_named_compile_time_arg_val("has_inj");
 constexpr uint32_t n_workers = get_named_compile_time_arg_val("n_workers");
 constexpr uint32_t MAGIC = get_named_compile_time_arg_val("magic");
 constexpr uint32_t R = get_named_compile_time_arg_val("rows");
-constexpr uint32_t INV_FLAG = R == 4 ? 31 : 15, INV_BYTES = R == 4 ? 128 : 64;  // 4 scalars a decode row, a flag
+constexpr uint32_t INV_BYTES = 128;  // 4 scalars a decode row (at most 64 B), then the flags
 
 void kernel_main() {
     const uint32_t inj_addr = get_common_arg_val<uint32_t>(0);
@@ -45,9 +46,10 @@ void kernel_main() {
     {
         DeviceZoneScopedN("N_mc");
         const uint32_t src = get_read_ptr(cb_invo);
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src)[INV_FLAG] = MAGIC;
+        hc_flags_set(src + INV_BYTES, MAGIC);
         noc_async_write_multicast(src, hc_grid_mcast(get_write_ptr(cb_inv)), INV_BYTES, hc_dests);
         noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(hc_cx[0], hc_cy[0], get_semaphore(sem_p)), 1);
     }
     if constexpr (has_inj) {
         {

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Olof Johansson <olof@lixom.net>
 // SPDX-License-Identifier: Apache-2.0
-// Changed from olofj/tt-metal dcc2c0c43584: hc_trid_barrier, for image 192022a02cbf.
+// Changed from olofj/tt-metal dcc2c0c43584: hc_trid_barrier, for image 192022a02cbf; the "landed" flags.
 //
 // Placement of the fused hyper-connection step (tt/fused/hc.py HCStream), fixed per device. No kernel takes a
 // per-core runtime argument: a kernel finds its role from its own logical coordinates. The worker kernels get,
@@ -68,6 +68,21 @@ inline __attribute__((always_inline)) void hc_trid_barrier(uint32_t trid) {
     while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
     }
     noc_async_read_barrier_with_trid(trid);
+}
+
+// "Landed" flags of a packet that ends at L1 address `end`. Blackhole writes a packet to L1 in four streams, one per 16 bytes
+// in turn, and only keeps the order within a stream (NoC/Ordering.md). So the last word alone proves nothing: there is one
+// flag in each of the last four 16-byte units, words -1, -5, -9 and -13. When all four are in, so is everything before them.
+inline __attribute__((always_inline)) void hc_flags_set(uint32_t end, uint32_t value) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(end)[-1 - 4 * static_cast<int32_t>(i)] = value;
+    }
+}
+inline __attribute__((always_inline)) void hc_flags_wait(uint32_t end, uint32_t value) {
+    for (uint32_t i = 0; i < 4; ++i) {
+        while (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(end)[-1 - 4 * static_cast<int32_t>(i)] != value) {
+        }
+    }
 }
 
 // The number c of this collector core.

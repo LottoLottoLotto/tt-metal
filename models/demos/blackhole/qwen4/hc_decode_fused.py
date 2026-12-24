@@ -33,7 +33,7 @@ N_DN, N_IJ, N_UP = HC * ND, HC, HC * ND  # weight tiles per worker
 BANKS = 8
 MAX_ROWS = 4
 X_PAGE = HC * 32 * 4 * 8  # bytes of a stream page: 4 tiles of 8x32 fp32; one row uses the first 512
-MAGIC = 0x600DF1A6  # "data landed" flag in the last word of a multicast
+MAGIC = 0x600DF1A6  # value of the "landed" flags at the end of a multicast (hc_place.hpp)
 _KERNELS = Path(__file__).resolve().parent / "hc_olof"
 
 CB_INV, CB_M, CB_PART = 0, 1, 2  # on every core, at the same L1 address
@@ -289,7 +289,7 @@ def _run(shared, rows, y, site, x):
     ]
     fp = 128 * tr  # bytes of an fp32 activation tile
     cbs = [
-        _cb(p.everywhere, 1, CB_INV, f32, 128 if rows == 4 else 64),
+        _cb(p.everywhere, 1, CB_INV, f32, 128),
         _cb(p.everywhere, p.nc * (kpc + 1), CB_M, bf, 64 * tr, tiny),
         _cb(p.everywhere, max(rows * 2 * kpc, 4), CB_PART, f32, 4096, t32),
         _cb(p.workers, HC, CB_X, f32, fp, tiny),

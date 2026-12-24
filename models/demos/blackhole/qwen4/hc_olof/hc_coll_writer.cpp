@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: © 2026 Olof Johansson <olof@lixom.net>
 // SPDX-License-Identifier: Apache-2.0
-// Changed from olofj/tt-metal dcc2c0c43584: profiler header, 8-row tiles for 3 and 4 rows.
+// Changed from olofj/tt-metal dcc2c0c43584: profiler header, 8-row tiles for 3 and 4 rows, one multicast of m instead of two.
 //
 // Fused hyper-connection step, collector core c, data movement (BRISC) (tt/fused/hc.py).
 // 1. Fills the 1x32 row of ones (the in0 of the collector's adding matmul).
-// 2. Waits until every worker wrote its partial tiles into cb_part (sem_p), hands them to compute.
+// 2. Waits until every worker wrote its partial tiles into cb_part (sem_p), hands them to compute. Collector 0 also
+//    waits for the norm core there: its multicast has then landed everywhere.
 // 3. Its kpc tiles of m (bf16 1x32) and a flag tile are segment c of every core's cb_m (same L1 address); the
-//    last word of the flag tile is the "landed" flag the workers wait for. Collector 0 multicasts its segment.
-//    The others write theirs into collector 0's cb_m, and collector 0 multicasts those segments in one piece
-//    when their flags are in: multicasts of m from several cores would run one after the other.
+//    flag tile ends with the "landed" flags (hc_place.hpp) the workers wait for. Every collector writes its segment into
+//    collector 0's cb_m, and collector 0 multicasts all of them in one packet when their flags are in. His version
+//    sent segment 0 on its own first: two path-reserving multicasts could then be in flight at once, which the
+//    Blackhole NoC documentation forbids (possible hang).
 // No runtime args: c and the grid's multicast rectangle come from hc_place.hpp.
 #include <cstdint>
 
@@ -26,16 +28,14 @@ constexpr uint32_t R = get_named_compile_time_arg_val("rows");  // decode rows: 
 constexpr uint32_t TR = R == 1 ? 1 : 8;  // rows of an activation tile (his: 16 for 3 and 4 rows)
 constexpr uint32_t MT = 64 * TR;                                // bytes of a tile of m: 1x32, or TRx32 (row t)
 constexpr uint32_t SEG = (KPC + 1) * MT;
+static_assert(NC * SEG <= NOC_MAX_BURST_SIZE, "m must go out as one packet");
 
 void kernel_main() {
     const uint32_t c = hc_collector();
     const uint32_t m_base = get_write_ptr(cb_m);  // same L1 address on every core
-    auto landed = [m_base](uint32_t k) {          // the flag of segment k
-        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(m_base + (k + 1) * SEG) - 1;
-    };
     if (c == 0) {  // long before a collector has a sum
-        for (uint32_t k = 1; k < NC; ++k) {
-            *landed(k) = 0;
+        for (uint32_t k = 0; k < NC; ++k) {
+            hc_flags_set(m_base + (k + 1) * SEG, 0);
         }
     }
     cb_reserve_back(cb_row1, R);
@@ -59,7 +59,7 @@ void kernel_main() {
     cb_push_back(cb_row1, R);
     {
         DeviceZoneScopedN("C_p");
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p)), n_workers);
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p)), n_workers + (c == 0));
     }
     cb_reserve_back(cb_part, 2 * KPC * R);
     cb_push_back(cb_part, 2 * KPC * R);
@@ -67,18 +67,13 @@ void kernel_main() {
     {
         DeviceZoneScopedN("C_mc");
         const uint32_t src = get_read_ptr(cb_mo);  // kpc tiles, then room for the flag tile
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + SEG)[-1] = MAGIC;
-        if (c != 0) {
-            noc_async_write(src, get_noc_addr(hc_cx[0], hc_cy[0], m_base + c * SEG), SEG);
-        } else {
-            noc_async_write_multicast(src, hc_grid_mcast(m_base), SEG, hc_dests);
-            if constexpr (NC > 1) {
-                for (uint32_t k = 1; k < NC; ++k) {
-                    while (*landed(k) != MAGIC) {
-                    }
-                }
-                noc_async_write_multicast(m_base + SEG, hc_grid_mcast(m_base + SEG), (NC - 1) * SEG, hc_dests);
+        hc_flags_set(src + SEG, MAGIC);
+        noc_async_write(src, get_noc_addr(hc_cx[0], hc_cy[0], m_base + c * SEG), SEG);
+        if (c == 0) {
+            for (uint32_t k = 0; k < NC; ++k) {
+                hc_flags_wait(m_base + (k + 1) * SEG, MAGIC);
             }
+            noc_async_write_multicast(m_base, hc_grid_mcast(m_base), NC * SEG, hc_dests);
         }
         noc_async_write_barrier();
     }
