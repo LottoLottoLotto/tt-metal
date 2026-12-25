@@ -882,6 +882,19 @@ class Qwen4Transformer:
             return ("off", 0)
         return self._qsa_depth_bucket(pos)
 
+    def _release_before_new_sparse_size(self, qsa_key) -> None:
+        """Call before the first, untraced cycle of a depth size. Start-up only runs the size at the switch; a deeper one can
+        build programs, and their buffers must not land in memory that a live trace writes on its next replay."""
+        if not isinstance(qsa_key, tuple) or qsa_key[0] is not True:
+            return
+        b2 = getattr(self, "_b2_mtp_bufs", None)
+        if (
+            any(getattr(self, f"_{n}_captured", False) for n in ("trace", "v2_trace", "v2s_trace", "v2g_trace", "v3_trace"))
+            or self._batched_traces
+            or (b2 is not None and b2.get("v_trace_id") is not None)
+        ):
+            self.release_traces()
+
     # QWEN4_MULTI_SPARSE: which slots decode sparse. A slot has an entry in _slot_index_upto only if its request is sparse.
     def set_slot_index(self, slot: int, tokens: int | None) -> None:
         """Fix the choice of a slot's request after its last prefill chunk of `tokens`; None while its prefill is running."""
@@ -1572,6 +1585,7 @@ class Qwen4Transformer:
             if warm_key not in warmed:
                 # First call for this mode: run unified body eagerly once to populate
                 # the program cache before trace capture (executes real token, no extra state mutation).
+                self._release_before_new_sparse_size(qsa_key)
                 h_last_w, chunks_w = self._run_unified_m1_body(on_device_argmax=return_token_only)
                 ttnn.synchronize_device(self.device)
                 warmed.add(warm_key)
@@ -1889,6 +1903,7 @@ class Qwen4Transformer:
             v2_warmed = set()
             self._v2_warmed_keys = v2_warmed
         if use_trace and v2_qsa_key not in v2_warmed:
+            self._release_before_new_sparse_size(v2_qsa_key)
             _run_mega_cycle()
             ttnn.synchronize_device(self.device)
             v2_warmed.add(v2_qsa_key)
@@ -2160,6 +2175,7 @@ class Qwen4Transformer:
             v2g_warmed = set()
             self._v2g_warmed_keys = v2g_warmed
         if use_trace and v2g_qsa_key not in v2g_warmed:
+            self._release_before_new_sparse_size(v2g_qsa_key)
             _run_gumbel_mega_cycle()
             ttnn.synchronize_device(self.device)
             v2g_warmed.add(v2g_qsa_key)
@@ -2360,6 +2376,8 @@ class Qwen4Transformer:
             v2s_warmed = set()
             self._v2s_warmed_keys = v2s_warmed
         v2s_eager_warm = bool(use_trace and v2s_qsa_key not in v2s_warmed)
+        if v2s_eager_warm:
+            self._release_before_new_sparse_size(v2s_qsa_key)
         if use_trace and self._v2s_trace_captured and self._v2s_trace_qsa_key != v2s_qsa_key:
             if self._v2s_trace_s1_id is not None:
                 ttnn.release_trace(self.device, self._v2s_trace_s1_id)
