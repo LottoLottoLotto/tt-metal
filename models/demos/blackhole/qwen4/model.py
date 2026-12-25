@@ -18,7 +18,7 @@ from models.demos.blackhole.qwen4.hyper_connection import Qwen4HyperConnection, 
 from models.demos.blackhole.qwen4.layer import Qwen4DecoderLayer
 from models.demos.blackhole.qwen4.lm_head import Qwen4FastLMHead
 from models.demos.blackhole.qwen4.ple import HostNGramTable
-from models.demos.blackhole.qwen4.qsa_indexer import Qwen4QSASharedScratch
+from models.demos.blackhole.qwen4.qsa_indexer import MAX_GROUPS, Qwen4QSASharedScratch
 from models.demos.blackhole.qwen4.row_window import row_window
 from models.demos.blackhole.qwen4.weight_mapping import LazyQwen4MoeStateDict
 
@@ -192,6 +192,11 @@ class Qwen4Transformer:
         elif self._sparse_prefill_threshold >= int(args.max_seq_len):
             self._sparse_prefill_off(f"the threshold is not below the context length {int(args.max_seq_len)}")
         self._qsa_enabled = self._qsa_decode_reachable or self._sparse_prefill_threshold > 0
+        if self._qsa_enabled:
+            # A scan writes the scores of a whole depth size; beyond the score buffer they would land in other device buffers.
+            need = max(self._sparse_depth_key(int(args.max_seq_len) - 1)[1], int(args.max_seq_len) // 4)
+            if MAX_GROUPS < need:
+                raise ValueError(f"QWEN4_QSA_MAX_GROUPS={MAX_GROUPS} is too small for a context of {int(args.max_seq_len)} tokens: set at least {need}")
         self._qsa_lazy = (
             self._qsa_enabled
             and self._qsa_threshold > 2052
